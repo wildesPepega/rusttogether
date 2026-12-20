@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText, guestAvatar, Seen } from '../js/ui.js';
+import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText, guestAvatar, Seen, routeFor } from '../js/ui.js';
 
 test('isLink tells links from search words', () => {
   for (const s of ['https://youtu.be/jNQXAC9IVRw', 'youtube.com/watch?v=jNQXAC9IVRw', 'www.youtube.com/playlist?list=PL1', 'm.youtube.com/shorts/abc', 'http://example.com']) {
@@ -87,4 +87,15 @@ test('Seen reports each key once', () => {
   assert.equal(s.fresh('b'), true);
   assert.equal(s.fresh(1), true);
   assert.equal(s.fresh('1'), false, 'keys compare as strings');
+});
+
+test('soft navigation stays under the configured base and leaves OAuth and external links alone', () => {
+  const base = 'https://kino.test/watch/';
+  const route = (path) => routeFor(new URL(path, base), new URL(base));
+  assert.equal(route('./'), 'dashboard');
+  assert.equal(route('admin'), 'admin');
+  assert.equal(route('r/Ab_C-42'), 'room');
+  for (const path of ['auth/login?next=r/Ab', 'https://else.test/watch/admin', '/admin', 'r/', 'r/a/b', 'r/a%2Fb', 'api/me']) {
+    assert.equal(route(path), null, path);
+  }
 });

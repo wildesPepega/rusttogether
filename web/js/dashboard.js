@@ -1,10 +1,9 @@
 import { api, el, clear, copyText, toast, brand, confirmDialog, avatar, leave } from './api.js';
 import { icon } from './icons.js';
 
-const app = document.getElementById('app');
 const NOTE_COLORS = ['mint', 'peach', 'rose', 'green'];
 
-function header(me) {
+function header(me, refresh) {
   return el('header', { class: 'topbar' },
     brand(),
     me && me.logged_in
@@ -12,17 +11,18 @@ function header(me) {
         avatar(me),
         el('span', { text: me.name }),
         me.admin ? el('a', { class: 'button small accent', href: 'admin' }, icon('shield'), 'Admin') : null,
-        el('button', { class: 'small', onclick: logout, title: 'Abmelden' }, icon('logout'), 'Abmelden'))
+        el('button', { class: 'small', onclick: () => logout(refresh), title: 'Abmelden' }, icon('logout'), 'Abmelden'))
       : null);
 }
 
-async function logout() {
+async function logout(refresh) {
   try {
     await api('auth/logout', { method: 'POST' });
   } catch (e) {
     toast(e.message, { kind: 'error' });
+    return;
   }
-  location.reload();
+  refresh();
 }
 
 function note(color, tilt, ...children) {
@@ -156,7 +156,7 @@ function sharedNote(room, i) {
       el('a', { class: 'button primary small', href: room.invite_url }, icon('door'), 'Beitreten')));
 }
 
-async function roomsView(me) {
+async function roomsView(me, signal) {
   const list = el('ul', { class: 'rooms' });
   const sharedList = el('ul', { class: 'rooms' });
   const sharedBox = el('div', { class: 'hidden' }, el('h2', {}, 'Räume anderer WatchMaster'), sharedList);
@@ -192,7 +192,10 @@ async function roomsView(me) {
     } catch (e) { toast(e.message, { kind: 'error' }); }
   });
   await reload();
-  setInterval(reload, 30000);
+  if (!signal.aborted) {
+    const timer = setInterval(reload, 30000);
+    signal.addEventListener('abort', () => clearInterval(timer), { once: true });
+  }
   return [
     intro(`Hey ${me.name}!`, 'Du bist WatchMaster. Leg einen Raum an und schick den Link an deine Leute.'),
     el('div', { class: 'stack' },
@@ -212,7 +215,7 @@ function footer() {
     el('span', { class: 'sticker' }, 'BETA'));
 }
 
-async function main() {
+export async function mount(app, { signal, refresh }) {
   let me;
   try {
     me = await api('api/me');
@@ -220,12 +223,11 @@ async function main() {
     clear(app).append(el('p', { class: 'error center' }, `Server nicht erreichbar: ${e.message}`));
     return;
   }
-  const parts = [header(me)];
+  if (signal.aborted) return;
+  const parts = [header(me, refresh)];
   if (!me.logged_in) parts.push(...loginView());
   else if (!me.can_create) parts.push(...noPermissionView(me));
-  else parts.push(...await roomsView(me));
+  else parts.push(...await roomsView(me, signal));
   parts.push(footer());
   clear(app).append(...parts);
 }
-
-main();

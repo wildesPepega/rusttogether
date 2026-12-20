@@ -5,8 +5,6 @@ import { formatTime } from './sync.js';
 import { icon } from './icons.js';
 import { controlsHidden, storyboardTile, chapterAt } from './ui.js';
 
-const shaka = window.shaka;
-
 export const CATEGORY_COLORS = {
   sponsor: '#00d400',
   selfpromo: '#ffff00',
@@ -65,6 +63,10 @@ function withToken(uri, token) {
 
 export class Player {
   constructor(root) {
+    const shaka = window.shaka;
+    shaka.polyfill.installAll();
+    if (!shaka.Player.isBrowserSupported()) throw new Error('unsupported');
+    this.events = new AbortController();
     this.root = root;
     this.handlers = {};
     this.token = '';
@@ -92,8 +94,6 @@ export class Player {
     this.buildControls();
     clear(root).append(this.video, this.reactions, this.badges, this.notice, this.overlay, this.controls, this.menu, this.reactMenu);
 
-    shaka.polyfill.installAll();
-    this.supported = shaka.Player.isBrowserSupported();
     this.shaka = new shaka.Player();
     this.ready = this.shaka.attach(this.video);
     this.shaka.configure({
@@ -120,8 +120,18 @@ export class Player {
     this.video.addEventListener('timeupdate', () => this.applyMuteSegments());
     this.video.addEventListener('ended', () => this.emit('ended'));
     this.video.addEventListener('canplay', () => this.emit('canplay'));
-    document.addEventListener('fullscreenchange', () => this.updateUi());
-    setInterval(() => this.updateUi(), 250);
+    document.addEventListener('fullscreenchange', () => this.updateUi(), { signal: this.events.signal });
+    this.uiTimer = setInterval(() => this.updateUi(), 250);
+  }
+
+  destroy() {
+    this.events.abort();
+    clearInterval(this.uiTimer);
+    clearInterval(this.idleTimer);
+    this.loadSeq++;
+    this.handlers = {};
+    this.video.pause();
+    this.shaka.destroy().catch(() => {});
   }
 
   on(name, cb) {
@@ -189,12 +199,12 @@ export class Player {
       if (e.key === 'Escape' && (this.menuOpen || this.reactOpen)) { this.closeMenu(); this.closeReact(); return; }
       const t = e.target;
       if (!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'))) wake();
-    });
+    }, { signal: this.events.signal });
     document.addEventListener('pointerdown', (e) => {
       if (this.menuOpen && !this.menu.contains(e.target) && !this.btnGear.contains(e.target)) this.closeMenu();
       if (this.reactOpen && !this.reactMenu.contains(e.target) && !this.btnReact.contains(e.target)) this.closeReact();
-    });
-    setInterval(() => this.updateIdle(), 300);
+    }, { signal: this.events.signal });
+    this.idleTimer = setInterval(() => this.updateIdle(), 300);
   }
 
   get menuOpen() {
@@ -460,6 +470,7 @@ export class Player {
     this.extras = { chapters: [], storyboard: null, sheetUrl: null };
     this.renderChapters();
     await this.ready;
+    if (seq !== this.loadSeq) return false;
     const q = new URLSearchParams({ t: token, v: codecs.v.join(','), a: codecs.a.join(',') });
     const url = new URL(`media/${videoId}/manifest.mpd?${q}`, document.baseURI).toString();
     await this.shaka.load(url, start || 0);

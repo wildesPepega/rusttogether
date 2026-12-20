@@ -519,6 +519,7 @@ async fn discord_session_identifies_owner() {
     let w = a.welcome().await;
     assert_eq!(w["owner"], true);
     assert_eq!(w["name"], "Paul");
+    assert_eq!(w["members"][0]["admin"], false);
     assert!(w["invite"].as_str().unwrap().ends_with("/r/invitetoken123"));
     assert_eq!(w["members"][0]["avatar"], "http://localhost:8080/avatar/4242/0123456789abcdef0123456789abcdef");
     // a foreign page must not borrow the owner's cookie
@@ -526,6 +527,35 @@ async fn discord_session_identifies_owner() {
     let w = b.welcome().await;
     assert_eq!(w["owner"], false);
     assert_eq!(w["name"], "Gast");
+}
+
+#[tokio::test]
+async fn admin_badge_comes_only_from_the_discord_session() {
+    let e = env().await;
+    let now = rusttogether::util::now_unix() as i64;
+    let session = rusttogether::db::SessionRow {
+        id: "admin_login".into(),
+        discord_id: rusttogether::auth::session::ADMIN_ID,
+        name: "Paul".into(),
+        avatar: None,
+        access_token: "a".into(),
+        refresh_token: "r".into(),
+        token_expires: now + 3600,
+        can_create: true,
+        role_checked_at: now,
+        expires_at: now + 3600,
+    };
+    e.state.db.call(move |c| q::insert_session(c, &session)).await.unwrap();
+    let mut guest = Client::connect(&e, &e.token, "Admin", "ca").await;
+    assert_eq!(guest.welcome().await["members"][0]["admin"], false);
+    let mut admin = connect_with(&e, "rt_session=admin_login", "http://localhost:8080").await;
+    let welcome = admin.welcome().await;
+    assert_eq!(welcome["owner"], false);
+    assert_eq!(welcome["members"][1]["admin"], true);
+    let update = guest.expect(2000, is("members")).await;
+    assert_eq!(update["members"], welcome["members"]);
+    let mut other = connect_with(&e, "rt_session=admin_login", "https://evil.example").await;
+    assert_eq!(other.welcome().await["members"][2]["admin"], false);
 }
 
 #[tokio::test]

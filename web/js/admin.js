@@ -1,7 +1,5 @@
-import { api, avatar, brand, clear, confirmDialog, el, leave, toast } from './api.js';
+import { animateEscape, api, avatar, brand, clear, closeDialog, confirmDialog, el, leave, toast } from './api.js';
 import { icon } from './icons.js';
-
-const app = document.getElementById('app');
 
 function card(color, symbol, title, ...content) {
   return el('section', { class: `note ${color}` }, el('span', { class: 'pin' }),
@@ -141,16 +139,33 @@ function cleanup({ settings, limits, rooms }) {
     form, el('p', { class: 'small muted' }, 'Der Server prüft Videos jede Minute und Räume stündlich sowie beim Start.'));
 }
 
-async function main() {
-  const header = el('header', { class: 'topbar' }, brand(), el('span', { class: 'spacer' }),
-    el('a', { class: 'button small', href: './' }, icon('arrow-left'), 'Räume'));
+async function fill(container) {
   try {
     const data = await api('api/admin');
-    clear(app).append(header, el('h1', {}, 'Verwaltung'),
-      el('main', { class: 'admin-grid' }, watchmasters(data), cleanup(data)));
+    clear(container).append(watchmasters(data), cleanup(data));
   } catch (e) {
-    clear(app).append(header, el('p', { class: 'error center' }, e.message));
+    clear(container).append(el('p', { class: 'error center' }, e.message));
   }
 }
 
-main();
+export function mount(app) {
+  const header = el('header', { class: 'topbar' }, brand(), el('span', { class: 'spacer' }),
+    el('a', { class: 'button small', href: './' }, icon('arrow-left'), 'Räume'));
+  const grid = el('main', { class: 'admin-grid' });
+  clear(app).append(header, el('h1', {}, 'Verwaltung'), grid);
+  return fill(grid);
+}
+
+/** Keep the room, playing video and current tab mounted while managing the server. */
+export function openAdmin(app) {
+  const grid = el('div', { class: 'admin-grid' }, el('p', { role: 'status' }, 'Lädt…'));
+  const dialog = animateEscape(el('dialog', { class: 'admin-modal', 'aria-labelledby': 'admin-title' },
+    el('div', { class: 'row admin-head' },
+      el('h2', { id: 'admin-title' }, icon('shield'), ' Verwaltung'),
+      el('button', { class: 'small', onclick: () => closeDialog(dialog) }, icon('close'), 'Zurück zum Raum')),
+    grid, el('div', { class: 'admin-toasts', 'aria-live': 'polite' })));
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  app.append(dialog);
+  dialog.showModal();
+  fill(grid);
+}

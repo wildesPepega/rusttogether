@@ -101,7 +101,7 @@ export async function copyText(text) {
 }
 
 export function toast(message, { actionLabel, onAction, timeout = 5000, kind = 'info' } = {}) {
-  const box = document.getElementById('toasts') || document.body.appendChild(el('div', { id: 'toasts' }));
+  const box = document.querySelector('.admin-modal[open] .admin-toasts') || document.getElementById('toasts') || document.body.appendChild(el('div', { id: 'toasts' }));
   const t = el('div', { class: `toast toast-${kind}`, role: 'status' }, el('span', { text: message }));
   if (actionLabel) {
     t.append(el('button', {

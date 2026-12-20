@@ -2,6 +2,7 @@ import { api, el, clear, copyText, toast, brand, confirmDialog, closeDialog, ani
 import { estimateOffset, expectedPosition, formatTime, decideSync } from './sync.js';
 import { Player, pickCodecs, CATEGORY_NAMES } from './player.js';
 import { icon } from './icons.js';
+import { openAdmin } from './admin.js';
 import { tokenize, stackZeroWidth, completeEmote, nameColor } from './chat.js';
 import { isLink, formatViews, waitingText, guestAvatar, Seen } from './ui.js';
 
@@ -9,1186 +10,1225 @@ const BAN_MESSAGE = 'Du wurdest aus diesem Raum entfernt.';
 const RECONNECT_DELAYS = [1, 2, 5, 10];
 const ALL_CATEGORIES = Object.keys(CATEGORY_NAMES);
 const STATE_LABELS = { loading: 'lädt', ready: 'bereit', playing: 'schaut', buffering: 'puffert' };
-/** Keys already shown, so re-renders animate only what is new. */
-const seen = { members: new Seen(), queue: new Seen(), history: new Seen() };
 const STATE_ICONS = { loading: 'spinner', ready: 'check', playing: 'play', buffering: 'spinner' };
 const RECENT_REACTIONS = 'rt_recent_reactions';
 const CHAT_KEEP = 150;
 const LOG_KEEP = 200;
 
-const app = document.getElementById('app');
-const st = {
-  token: location.pathname.split('/').filter(Boolean).pop(),
-  me: null,
-  roomName: '',
-  ws: null,
-  welcomed: false,
-  everWelcomed: false,
-  fatal: false,
-  attempt: 0,
-  you: null,
-  owner: false,
-  name: '',
-  room: null,
-  members: [],
-  playback: null,
-  current: null,
-  queue: [],
-  history: [],
-  media: new Map(),
-  segments: [],
-  segVideo: null,
-  invite: null,
-  mediaToken: '',
-  tokenExp: 0,
-  samples: [],
-  offset: 0,
-  codecs: null,
-  ui: null,
-  player: null,
-  reported: null,
-  lastSeekAt: 0,
-  seekLead: 0.5,
-  seekStartedAt: 0,
-  unread: 0,
-  activeTab: 'queue',
-  pingTimer: null,
-  tokenTimer: null,
-  chatLines: [],
-  emotes: new Map(),
-  emoteNames: [],
-  completion: null,
-};
+// Each visit owns its socket, timers and UI, including callbacks still awaiting a reply.
+export function mount(app, { signal, refresh, changeScene }) {
+  /** Keys already shown, so re-renders animate only what is new. */
+  const seen = { members: new Seen(), queue: new Seen(), history: new Seen() };
+  const visit = new AbortController();
+  let syncTimer;
+  let pingBurst;
+  let resyncTimer;
+  signal.addEventListener('abort', teardown, { once: true });
 
-function randomId() {
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  const a = new Uint8Array(22);
-  crypto.getRandomValues(a);
-  return [...a].map((x) => chars[x % chars.length]).join('');
-}
-
-function clientId() {
-  let id = localStorage.getItem('rt_client_id');
-  if (!id || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
-    id = randomId();
-    localStorage.setItem('rt_client_id', id);
-  }
-  return id;
-}
-
-function tabId() {
-  let id = sessionStorage.getItem('rt_tab_id');
-  if (!id) {
-    id = randomId();
-    sessionStorage.setItem('rt_tab_id', id);
-  }
-  return id;
-}
-
-function serverNow() {
-  return Date.now() / 1000 + st.offset;
-}
-
-function send(msg) {
-  if (st.ws && st.ws.readyState === WebSocket.OPEN) st.ws.send(JSON.stringify(msg));
-}
-
-function watchUrl(video) {
-  return `https://www.youtube.com/watch?v=${video}`;
-}
-
-// ---------- full-page states ----------
-
-function pageShell(...children) {
-  return el('div', { class: 'gate-wrap' },
-    el('header', { class: 'topbar' }, brand()),
-    el('div', { class: 'intro' }), ...children);
-}
-
-/** Ends the visit: no reconnects, no video, no timers. */
-function teardown() {
-  st.fatal = true;
-  const ws = st.ws;
-  st.ws = null;
-  if (ws) {
-    ws.onclose = null;
-    ws.close(1000);
-  }
-  if (st.player) st.player.unload();
-  st.player = null;
-  clearInterval(st.pingTimer);
-  clearTimeout(st.tokenTimer);
-}
-
-function fatal(title, text) {
-  teardown();
-  clear(app).append(pageShell(
-    el('section', { class: 'note rose tilt-l center' },
-      el('span', { class: 'pin' }),
-      el('h2', {}, title),
-      text ? el('p', {}, text) : null,
-      el('a', { class: 'button primary', href: './' }, 'Zur Startseite'))));
-}
-
-function leaveRoom() {
-  const name = (st.room && st.room.name) || st.roomName;
-  teardown();
-  const watchMaster = st.me && st.me.can_create;
-  clear(app).append(pageShell(
-    el('section', { class: 'note mint tilt-l center' },
-      el('span', { class: 'pin' }),
-      el('span', { class: 'doodle' }, icon('door')),
-      el('h2', {}, 'Du hast den Raum verlassen'),
-      el('p', {}, name ? `„${name}“ läuft ohne dich weiter. ` : '', 'Mit dem Einladungslink kommst du jederzeit zurück.'),
-      el('div', { class: 'row center-row' },
-        el('button', { class: 'primary', onclick: () => location.reload() }, icon('door'), 'Wieder beitreten'),
-        watchMaster ? el('a', { class: 'button', href: './' }, 'Zu meinen Räumen') : null))));
-}
-
-/** Discord login that comes back to this room. */
-function discordLoginUrl() {
-  return `auth/login?next=${encodeURIComponent(`r/${st.token}`)}`;
-}
-
-async function discordLogout() {
-  try { await api('auth/logout', { method: 'POST' }); } catch (e) { toast(e.message, { kind: 'error' }); return; }
-  location.reload();
-}
-
-function nameGate(error) {
-  const input = el('input', { name: 'name', maxlength: 32, autocomplete: 'nickname', placeholder: 'Dein Name', required: true });
-  input.value = localStorage.getItem('rt_name') || '';
-  const preview = el('img', { class: 'avatar big', alt: '' });
-  const dice = el('button', {
-    type: 'button', class: 'round accent', title: 'Zufälligen Namen erzeugen', 'aria-label': 'Zufälligen Namen erzeugen',
-    onclick: async () => {
-      try {
-        input.value = (await api('api/random-name')).name;
-        input.dispatchEvent(new Event('input'));
-        dice.classList.remove('rolled');
-        void dice.offsetWidth;
-        dice.classList.add('rolled');
-      } catch (e) { toast(e.message, { kind: 'error' }); }
-    },
-  }, icon('dice'));
-  const form = el('form', { class: 'gate' },
-    el('p', { class: 'muted' }, 'Du wurdest eingeladen in'),
-    el('h1', {}, st.roomName ? `„${st.roomName}“` : 'Raum beitreten'),
-    el('label', { for: 'gate-name' }, 'Wie sollen dich die anderen nennen?'),
-    el('div', { class: 'gate-name' }, preview, input, dice),
-    error ? el('p', { class: 'error' }, error) : null,
-    el('button', { class: 'primary big wide', type: 'submit' }, icon('door'), 'Beitreten'),
-    el('p', { class: 'muted small' }, 'Kein Konto nötig. Dieser Browser merkt sich deinen Namen.'),
-    el('div', { class: 'gate-alt' },
-      el('span', { class: 'or' }, 'Optional'),
-      el('a', { class: 'button small discord', href: discordLoginUrl() }, icon('discord'), 'Mit Discord anmelden'),
-      el('p', { class: 'muted tiny' }, 'Im Raum sehen die anderen deinen Discord-Namen und dein Profilbild.')));
-  input.id = 'gate-name';
-  const updatePreview = () => { preview.src = guestAvatar(input.value.trim() || '?'); };
-  input.addEventListener('input', updatePreview);
-  updatePreview();
-  form.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    localStorage.setItem('rt_name', input.value.trim());
-    connect();
-  });
-  clear(app).append(pageShell(
-    el('section', { class: 'note mint tilt-l' },
-      el('span', { class: 'pin' }),
-      el('span', { class: 'doodle' }, icon('popcorn')),
-      form)));
-  input.focus();
-}
-
-// ---------- connection ----------
-
-function wsUrl() {
-  const u = new URL(`ws/${encodeURIComponent(st.token)}`, document.baseURI);
-  u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
-  return u.toString();
-}
-
-function connect() {
-  if (st.fatal) return;
-  st.welcomed = false;
-  const ws = new WebSocket(wsUrl());
-  st.ws = ws;
-  ws.onopen = () => {
-    ws.send(JSON.stringify({
-      t: 'hello',
-      name: st.me && st.me.logged_in ? null : localStorage.getItem('rt_name'),
-      client_id: clientId(),
-      tab_id: tabId(),
-    }));
-  };
-  ws.onmessage = (ev) => {
-    let msg;
-    try { msg = JSON.parse(ev.data); } catch { return; }
-    handle(msg);
-  };
-  ws.onclose = () => {
-    if (st.ws !== ws || st.fatal) return;
-    clearInterval(st.pingTimer);
-    if (st.ui) st.ui.conn.classList.remove('hidden');
-    scheduleReconnect();
-  };
-}
-
-async function scheduleReconnect() {
-  const delay = RECONNECT_DELAYS[Math.min(st.attempt, RECONNECT_DELAYS.length - 1)];
-  st.attempt++;
-  await new Promise((r) => setTimeout(r, delay * 1000));
-  try {
-    await api(`api/join/${encodeURIComponent(st.token)}`);
-  } catch (e) {
-    if (e.status === 404) {
-      fatal('Raum nicht gefunden', 'Diesen Raum gibt es nicht (mehr). Frag nach einem neuen Link.');
-      return;
-    }
-  }
-  connect();
-}
-
-function startPings() {
-  clearInterval(st.pingTimer);
-  let n = 0;
-  const burst = setInterval(() => {
-    send({ t: 'ping', c: Date.now() / 1000 });
-    if (++n >= 5) clearInterval(burst);
-  }, 200);
-  st.pingTimer = setInterval(() => send({ t: 'ping', c: Date.now() / 1000 }), 10000);
-}
-
-function scheduleTokenRefresh() {
-  clearTimeout(st.tokenTimer);
-  const ms = Math.max(60, st.tokenExp - Date.now() / 1000 - 3600) * 1000;
-  st.tokenTimer = setTimeout(() => send({ t: 'refresh_token' }), Math.min(ms, 2 ** 31 - 1));
-}
-
-// ---------- messages ----------
-
-function handle(m) {
-  switch (m.t) {
-    case 'welcome': return onWelcome(m);
-    case 'pong': {
-      st.samples.push({ c0: m.c, s: m.s, c1: Date.now() / 1000 });
-      if (st.samples.length > 15) st.samples.shift();
-      st.offset = estimateOffset(st.samples);
-      return;
-    }
-    case 'playback':
-      st.playback = m.playback;
-      st.current = m.current;
-      renderNow();
-      syncPlayer(true);
-      return;
-    case 'queue': st.queue = m.queue; renderQueue(); return;
-    case 'history': st.history = m.history; renderHistory(); return;
-    case 'members': st.members = m.members; renderMembers(); renderNow(); return;
-    case 'chat': addChat(m.line); return;
-    case 'log': addLog(m.line); return;
-    case 'reaction': {
-      const e = st.emotes.get(m.emote);
-      if (e && st.player) st.player.react(`emote/${e.id}`, m.from);
-      return;
-    }
-    case 'segments':
-      st.segments = m.segments;
-      st.segVideo = m.video;
-      if (st.player) st.player.setSegments(m.segments, st.playback && st.playback.duration);
-      return;
-    case 'media':
-      st.media.set(m.video, m.status);
-      renderQueue();
-      renderNow();
-      if (st.current && st.current.video === m.video) syncPlayer(true);
-      return;
-    case 'skipped': {
-      const len = Math.round(m.to - m.from);
-      toast(`${CATEGORY_NAMES[m.category] || m.category} übersprungen (${len} s)`, {
-        actionLabel: 'Rückgängig',
-        onAction: () => send({ t: 'undo_skip', uuid: m.uuid }),
-        timeout: 8000,
-      });
-      return;
-    }
-    case 'token':
-      st.mediaToken = m.media_token;
-      st.tokenExp = m.token_exp;
-      if (st.player) st.player.token = m.media_token;
-      scheduleTokenRefresh();
-      return;
-    case 'invite': {
-      st.invite = m.url;
-      try {
-        const u = new URL(m.url);
-        st.token = u.pathname.split('/').filter(Boolean).pop();
-        history.replaceState(null, '', u.pathname);
-      } catch { /* keep old */ }
-      renderSettings();
-      return;
-    }
-    case 'room': st.room = m.room; renderTitle(); renderSettings(); return;
-    case 'renamed':
-      st.name = m.name;
-      if (!(st.me && st.me.logged_in)) localStorage.setItem('rt_name', m.name);
-      renderMembers();
-      return;
-    case 'kicked': return fatal('Du wurdest aus dem Raum entfernt.', null);
-    case 'deleted': return fatal('Dieser Raum wurde gelöscht.', null);
-    case 'error':
-      if (!st.welcomed) {
-        if (m.message === BAN_MESSAGE) return fatal(BAN_MESSAGE, null);
-        st.fatal = false;
-        st.ws.onclose = null;
-        st.ws.close();
-        return nameGate(m.message);
-      }
-      toast(m.message, { kind: 'error' });
-      return;
-    default:
-  }
-}
-
-function onWelcome(m) {
-  st.welcomed = true;
-  st.attempt = 0;
-  st.you = m.you;
-  st.owner = m.owner;
-  st.name = m.name;
-  st.room = m.room;
-  st.members = m.members;
-  st.playback = m.playback;
-  st.current = m.current;
-  st.queue = m.queue;
-  st.history = m.history;
-  st.mediaToken = m.media_token;
-  st.tokenExp = m.token_exp;
-  st.media = new Map(m.media.map((e) => [e.video, e.status]));
-  st.segments = m.segments;
-  st.segVideo = m.current ? m.current.video : null;
-  st.invite = m.invite || st.invite;
-  st.offset = m.server_time - Date.now() / 1000;
-  st.samples = [];
-  st.reported = null;
-  if (!st.ui) buildUi();
-  st.ui.conn.classList.add('hidden');
-  if (st.player) st.player.token = st.mediaToken;
-  st.chatLines = m.chat.slice(-CHAT_KEEP);
-  renderChat();
-  clear(st.ui.logList);
-  for (const line of (m.log || []).slice(-LOG_KEEP)) addLog(line);
-  st.unread = 0;
-  renderTitle();
-  renderAll();
-  startPings();
-  scheduleTokenRefresh();
-  if (st.player && st.player.loaded) st.player.loaded = null; // reload with the new token/state
-  syncPlayer(true);
-}
-
-// ---------- UI ----------
-
-const TABS = [
-  ['queue', 'queue', 'Liste'],
-  ['chat', 'chat', 'Chat'],
-  ['log', 'log', 'Log'],
-  ['members', 'users', 'Leute'],
-  ['history', 'history', 'Verlauf'],
-];
-
-function tabButton([id, ic, label]) {
-  return el('button', { class: 'tab', role: 'tab', dataset: { tab: id }, onclick: () => showTab(id) },
-    icon(ic), el('span', {}, label), el('span', { class: 'count hidden' }));
-}
-
-function showTab(id) {
-  st.activeTab = id;
-  for (const b of st.ui.tabs.querySelectorAll('.tab')) {
-    const on = b.dataset.tab === id;
-    b.classList.toggle('active', on);
-    b.setAttribute('aria-selected', on ? 'true' : 'false');
-  }
-  for (const p of st.ui.panels.children) p.classList.toggle('hidden', p.dataset.panel !== id);
-  if (id === 'chat') {
-    st.unread = 0;
-    renderTabLabels();
-    st.ui.chatList.scrollTop = st.ui.chatList.scrollHeight;
-    st.ui.chatInput.focus({ preventScroll: true });
-  }
-  if (id === 'log') st.ui.logList.parentElement.scrollTop = st.ui.logList.parentElement.scrollHeight;
-}
-
-function thumb(video) {
-  return el('img', {
-    class: 'thumb', loading: 'lazy', alt: '',
-    src: `thumb/${video}?t=${encodeURIComponent(st.mediaToken)}`,
-  });
-}
-
-// ---------- search (top bar) ----------
-
-function buildSearch() {
-  const input = el('input', {
-    name: 'q', placeholder: 'Video suchen oder Link einfügen', autocomplete: 'off', enterkeyhint: 'search',
-    'aria-label': 'YouTube durchsuchen oder Link einfügen',
-  });
-  const clearBtn = el('button', { type: 'button', class: 'ghost round small clear-btn hidden', title: 'Leeren', 'aria-label': 'Leeren' }, icon('close'));
-  const panel = el('div', { class: 'results sheet hidden', role: 'region', 'aria-label': 'Suchergebnisse' });
-  const form = el('form', { role: 'search' }, icon('search'), input, clearBtn);
-  const wrap = el('div', { class: 'search' }, form, panel);
-  let seq = 0;
-
-  const close = () => panel.classList.add('hidden');
-  const syncClear = () => clearBtn.classList.toggle('hidden', !input.value);
-  input.addEventListener('input', syncClear);
-  clearBtn.addEventListener('click', () => { input.value = ''; syncClear(); close(); input.focus(); });
-  input.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { close(); input.blur(); } });
-  input.addEventListener('focus', () => { if (panel.childElementCount && input.value) panel.classList.remove('hidden'); });
-  document.addEventListener('pointerdown', (ev) => { if (!wrap.contains(ev.target)) close(); });
-
-  const show = (...children) => { clear(panel).append(...children); panel.classList.remove('hidden'); };
-  const head = (text) => el('div', { class: 'results-head' }, el('span', {}, text), el('span', { class: 'spacer' }),
-    el('button', { type: 'button', class: 'ghost round small', title: 'Schließen', 'aria-label': 'Schließen', onclick: close }, icon('close')));
-
-  const hitRow = (h) => {
-    const add = el('button', { type: 'button', class: 'small accent' }, icon('plus'), 'Einreihen');
-    add.addEventListener('click', () => {
-      send({ t: 'add', url: watchUrl(h.video) });
-      add.disabled = true;
-      clear(add).append(icon('check'), 'Eingereiht');
-    });
-    const meta = [h.channel, h.duration ? formatTime(h.duration) : null, formatViews(h.views)].filter(Boolean).join(' · ');
-    return el('li', { class: 'hit' },
-      thumb(h.video),
-      el('div', {}, el('div', { class: 'hit-title', title: h.title }, h.title), el('div', { class: 'muted small' }, meta)),
-      el('div', { class: 'row' }, add));
+  const st = {
+    token: location.pathname.split('/').filter(Boolean).pop(),
+    me: null,
+    roomName: '',
+    ws: null,
+    welcomed: false,
+    everWelcomed: false,
+    fatal: false,
+    attempt: 0,
+    you: null,
+    owner: false,
+    name: '',
+    room: null,
+    members: [],
+    playback: null,
+    current: null,
+    queue: [],
+    history: [],
+    media: new Map(),
+    segments: [],
+    segVideo: null,
+    invite: null,
+    mediaToken: '',
+    tokenExp: 0,
+    samples: [],
+    offset: 0,
+    codecs: null,
+    ui: null,
+    player: null,
+    reported: null,
+    lastSeekAt: 0,
+    seekLead: 0.5,
+    seekStartedAt: 0,
+    unread: 0,
+    activeTab: 'queue',
+    pingTimer: null,
+    tokenTimer: null,
+    chatLines: [],
+    emotes: new Map(),
+    emoteNames: [],
+    completion: null,
   };
 
-  form.addEventListener('submit', async (ev) => {
-    ev.preventDefault();
-    const q = input.value.trim();
-    if (!q) return;
-    if (isLink(q)) {
-      send({ t: 'add', url: q });
-      input.value = '';
-      syncClear();
-      close();
-      toast('Wird hinzugefügt…', { timeout: 2000 });
-      return;
+  function randomId() {
+    const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    const a = new Uint8Array(22);
+    crypto.getRandomValues(a);
+    return [...a].map((x) => chars[x % chars.length]).join('');
+  }
+
+  function clientId() {
+    let id = localStorage.getItem('rt_client_id');
+    if (!id || !/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
+      id = randomId();
+      localStorage.setItem('rt_client_id', id);
     }
-    const mine = ++seq;
-    show(head(`Suche nach „${q}“`), el('div', { class: 'state' }, el('span', { class: 'spinner' }), 'Suche läuft…'));
-    try {
-      const res = await api(`api/search?q=${encodeURIComponent(q)}&t=${encodeURIComponent(st.mediaToken)}`);
-      if (mine !== seq) return;
-      const hits = res.results || [];
-      show(head(`Ergebnisse für „${q}“`),
-        hits.length ? el('ul', {}, hits.map(hitRow)) : el('div', { class: 'state muted' }, 'Nichts gefunden.'));
-    } catch (e) {
-      if (mine !== seq) return;
-      show(head(`Suche nach „${q}“`), el('div', { class: 'state error' }, icon('warning'), e.message));
+    return id;
+  }
+
+  function tabId() {
+    let id = sessionStorage.getItem('rt_tab_id');
+    if (!id) {
+      id = randomId();
+      sessionStorage.setItem('rt_tab_id', id);
     }
-  });
-  return { wrap, input };
-}
+    return id;
+  }
 
-// ---------- chat ----------
+  function serverNow() {
+    return Date.now() / 1000 + st.offset;
+  }
 
-function emoteImg(e, zw) {
-  return el('img', { class: zw ? 'emote zw' : 'emote', src: `emote/${e.id}`, alt: e.name, title: e.name, loading: 'lazy' });
-}
+  function send(msg) {
+    if (st.ws && st.ws.readyState === WebSocket.OPEN) st.ws.send(JSON.stringify(msg));
+  }
 
-/** Message text with 7TV emotes as pictures; zero-width emotes sit on top of the one before. */
-function richText(text) {
-  const out = [];
-  for (const part of stackZeroWidth(tokenize(text, st.emotes))) {
-    if (part.t === 'text') {
-      out.push(document.createTextNode(part.v));
-    } else if (part.t === 'stack') {
-      out.push(el('span', { class: 'emote-stack' }, emoteImg(part.base, false), ...part.over.map((p) => emoteImg(p, true))));
-    } else {
-      out.push(emoteImg(part, false));
+  function watchUrl(video) {
+    return `https://www.youtube.com/watch?v=${video}`;
+  }
+
+  // ---------- full-page states ----------
+
+  function pageShell(...children) {
+    return el('div', { class: 'gate-wrap' },
+      el('header', { class: 'topbar' }, brand()),
+      el('div', { class: 'intro' }), ...children);
+  }
+
+  /** Ends the visit: no reconnects, no video, no timers. */
+  function teardown() {
+    st.fatal = true;
+    visit.abort();
+    clearInterval(syncTimer);
+    clearInterval(pingBurst);
+    clearTimeout(resyncTimer);
+    const ws = st.ws;
+    st.ws = null;
+    if (ws) {
+      ws.onopen = ws.onmessage = ws.onclose = null;
+      ws.close(1000);
     }
-  }
-  return out;
-}
-
-function chatRow(line) {
-  const time = new Date(line.ts * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
-  return el('div', { class: 'msg' },
-    el('span', { class: 'ts' }, time),
-    el('span', { class: `who c${nameColor(line.from || '')}` }, line.from),
-    el('span', {}, richText(line.text)));
-}
-
-function renderChat() {
-  const list = clear(st.ui.chatList);
-  if (!st.chatLines.length) list.append(el('p', { class: 'empty muted' }, 'Noch keine Nachrichten. Sag hallo!'));
-  for (const line of st.chatLines) list.append(chatRow(line));
-  list.scrollTop = list.scrollHeight;
-}
-
-function addChat(line) {
-  const ui = st.ui;
-  if (!st.chatLines.length) clear(ui.chatList);
-  st.chatLines.push(line);
-  if (st.chatLines.length > CHAT_KEEP) st.chatLines.shift();
-  const atBottom = ui.chatList.scrollHeight - ui.chatList.scrollTop - ui.chatList.clientHeight < 60;
-  const row = chatRow(line);
-  row.classList.add('enter');
-  ui.chatList.append(row);
-  while (ui.chatList.children.length > CHAT_KEEP) ui.chatList.firstChild.remove();
-  if (atBottom) ui.chatList.scrollTop = ui.chatList.scrollHeight;
-  if (st.activeTab !== 'chat') {
-    st.unread++;
-    renderTabLabels();
-  }
-}
-
-function addLog(line) {
-  const list = st.ui.logList;
-  const box = list.parentElement;
-  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
-  const time = new Date(line.ts * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  list.append(el('li', { class: 'log-line enter' }, el('span', { class: 'ts' }, time), el('span', {}, line.text)));
-  while (list.children.length > LOG_KEEP) list.firstChild.remove();
-  if (atBottom) box.scrollTop = box.scrollHeight;
-}
-
-function buildPicker(input) {
-  const filter = el('input', { placeholder: 'Emote suchen…', 'aria-label': 'Emote suchen', autocomplete: 'off' });
-  const grid = el('div', { class: 'picker-grid' });
-  const picker = el('div', { class: 'picker sheet hidden' }, filter, grid);
-  const fill = () => {
-    const q = filter.value.trim().toLowerCase();
-    const names = st.emoteNames.filter((n) => !q || n.toLowerCase().includes(q)).slice(0, 300);
-    clear(grid).append(...names.map((n) => {
-      const e = st.emotes.get(n);
-      return el('button', {
-        type: 'button', title: n, 'aria-label': n,
-        onclick: () => {
-          const v = input.value;
-          input.value = `${v}${v && !v.endsWith(' ') ? ' ' : ''}${n} `;
-          input.focus();
-        },
-      }, el('img', { src: `emote/${e.id}`, alt: n, loading: 'lazy' }));
-    }));
-    if (!names.length) grid.append(el('p', { class: 'muted small' }, st.emoteNames.length ? 'Kein Emote gefunden.' : 'Keine Emotes verfügbar.'));
-  };
-  filter.addEventListener('input', fill);
-  filter.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { picker.classList.add('hidden'); input.focus(); } });
-  const toggle = () => {
-    const open = picker.classList.toggle('hidden') === false;
-    if (open) { filter.value = ''; fill(); filter.focus(); }
-  };
-  return { picker, toggle };
-}
-
-/** Tab in the chat input completes the emote name before the cursor; Tab again cycles. */
-function onChatKey(ev) {
-  const input = ev.target;
-  if (ev.key !== 'Tab' || ev.shiftKey || !st.emoteNames.length) {
-    if (ev.key !== 'Tab') st.completion = null;
-    return;
-  }
-  const c = st.completion;
-  let state;
-  if (c && c.value === input.value && c.pos === input.selectionStart) {
-    state = { ...c, index: c.index + 1 };
-  } else {
-    const before = input.value.slice(0, input.selectionStart);
-    const m = before.match(/(\S+)$/);
-    if (!m) return;
-    state = { start: before.length - m[1].length, prefix: m[1], index: 0, after: input.value.slice(input.selectionStart) };
-  }
-  const name = completeEmote(state.prefix, st.emoteNames, state.index);
-  if (!name) return;
-  ev.preventDefault();
-  const head = `${input.value.slice(0, state.start)}${name} `;
-  input.value = head + state.after.replace(/^ /, '');
-  input.setSelectionRange(head.length, head.length);
-  st.completion = { ...state, value: input.value, pos: head.length };
-}
-
-async function loadEmotes() {
-  try {
-    const res = await api('api/emotes');
-    st.emotes = new Map((res.emotes || []).map((e) => [e.name, e]));
-    st.emoteNames = [...st.emotes.keys()];
-    if (st.ui) renderChat();
-    if (st.player) st.player.btnReact.classList.toggle('hidden', !st.emotes.size);
-  } catch { /* chat works without emotes */ }
-}
-
-// ---------- layout ----------
-
-function buildUi() {
-  const playerRoot = el('div', { class: 'player' });
-  const ui = {};
-  st.ui = ui;
-  ui.title = el('h1', { class: 'room-title' });
-  ui.online = el('span', { class: 'badge online', title: 'Leute im Raum' });
-  ui.settingsBtn = el('button', { class: 'round hidden', title: 'Raumeinstellungen', 'aria-label': 'Raumeinstellungen', onclick: openSettings }, icon('settings'));
-  ui.leaveBtn = el('button', { class: 'round leave', title: 'Raum verlassen', 'aria-label': 'Raum verlassen', onclick: leaveRoom },
-    icon('logout'));
-  ui.conn = el('div', { class: 'conn hidden', role: 'status' }, icon('offline'), 'Verbindung verloren – verbinde neu…');
-  ui.nowTitle = el('div', { class: 'now-title' });
-  ui.nowMeta = el('div', { class: 'now-meta muted' });
-  const search = buildSearch();
-  ui.searchInput = search.input;
-
-  ui.queueList = el('ol', { class: 'queue' });
-  ui.chatList = el('div', { class: 'chat-list', role: 'log', 'aria-live': 'polite' });
-  ui.chatInput = el('input', { name: 'chat', maxlength: 500, placeholder: 'Nachricht…', title: 'Tab ergänzt Emote-Namen', autocomplete: 'off', 'aria-label': 'Nachricht' });
-  ui.chatInput.addEventListener('keydown', onChatKey);
-  const picker = buildPicker(ui.chatInput);
-  const chatForm = el('form', { class: 'chat-form' },
-    el('button', { type: 'button', class: 'round', title: 'Emotes', 'aria-label': 'Emotes', onclick: picker.toggle }, icon('smiley')),
-    ui.chatInput,
-    el('button', { type: 'submit', class: 'round primary', title: 'Senden', 'aria-label': 'Senden' }, icon('send')));
-  chatForm.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    const text = ui.chatInput.value.trim();
-    if (!text) return;
-    send({ t: 'chat', text });
-    ui.chatInput.value = '';
-    picker.picker.classList.add('hidden');
-  });
-  ui.logList = el('ol', { class: 'log-list' });
-  ui.memberList = el('ul', { class: 'members' });
-  ui.renameInput = el('input', { name: 'rename', maxlength: 32, autocomplete: 'nickname', 'aria-label': 'Dein Name' });
-  const renameForm = el('form', { class: 'rename' },
-    el('label', {}, 'Dein Name'), ui.renameInput,
-    el('button', { type: 'submit', class: 'round', title: 'Namen ändern', 'aria-label': 'Namen ändern' }, icon('pencil')));
-  renameForm.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    send({ t: 'rename', name: ui.renameInput.value });
-  });
-  ui.historyList = el('ul', { class: 'history' });
-  const discordHint = () => (st.me && st.me.logged_in
-    ? el('p', { class: 'discord-hint muted small' }, icon('discord'), 'Mit Discord angemeldet. ',
-      el('button', { class: 'link', type: 'button', onclick: discordLogout }, 'Abmelden'))
-    : el('p', { class: 'discord-hint muted small' }, icon('discord'),
-      el('a', { href: discordLoginUrl() }, 'Mit Discord anmelden'), ' – optional, für Namen und Profilbild.'));
-
-  ui.tabs = el('nav', { class: 'tabs', role: 'tablist' }, TABS.map(tabButton));
-  ui.panels = el('div', { class: 'panels' },
-    el('div', { dataset: { panel: 'queue' } }, ui.queueList),
-    el('div', { class: 'chat-panel', dataset: { panel: 'chat' } }, ui.chatList, picker.picker, chatForm),
-    el('div', { dataset: { panel: 'log' } }, ui.logList),
-    el('div', { dataset: { panel: 'members' } }, renameForm, discordHint(), ui.memberList),
-    el('div', { dataset: { panel: 'history' } }, ui.historyList));
-
-  ui.dialog = animateEscape(el('dialog', { class: 'settings' }));
-  ui.kickDialog = animateEscape(el('dialog', { class: 'kick' }));
-
-  clear(app).append(el('div', { class: 'room-layout' },
-    el('header', { class: 'topbar room-bar' },
-      el('div', { class: 'bar-start' }, brand(), ui.title),
-      search.wrap,
-      el('div', { class: 'bar-end' }, ui.online, ui.settingsBtn, ui.leaveBtn)),
-    ui.conn,
-    el('div', { class: 'main' },
-      el('section', { class: 'stage' },
-        playerRoot,
-        el('div', { class: 'note mint now' }, el('span', { class: 'pin' }), ui.nowTitle, ui.nowMeta)),
-      el('aside', { class: 'side sheet' }, ui.tabs, ui.panels))),
-  ui.dialog, ui.kickDialog);
-  showTab('queue');
-
-  try {
-    st.player = new Player(playerRoot);
-    if (!st.player.supported) throw new Error('unsupported');
-  } catch {
+    st.player?.destroy();
     st.player = null;
-    clear(playerRoot).append(el('div', { class: 'player-overlay' },
-      el('p', {}, 'Dein Browser kann diese Videos leider nicht abspielen. Chat und Warteschlange funktionieren trotzdem.')));
-    return;
+    clearInterval(st.pingTimer);
+    clearTimeout(st.tokenTimer);
   }
-  const p = st.player;
-  p.reactContent = buildReactions;
-  p.btnReact.classList.toggle('hidden', !st.emotes.size);
-  p.on('play', () => send({ t: 'play' }));
-  p.on('pause', () => send({ t: 'pause' }));
-  p.on('next', () => send({ t: 'next' }));
-  p.on('seek', (t) => send({ t: 'seek', pos: t }));
-  p.on('resync', () => {
-    st.samples = [];
-    startPings();
-    st.lastSeekAt = 0;
-    setTimeout(() => syncPlayer(true, true), 1200);
-  });
-  p.on('ended', () => { if (st.current) send({ t: 'ended', video: st.current.video }); });
-  p.on('canplay', () => reportState());
-  p.on('buffering', () => reportState());
-  p.video.addEventListener('playing', () => {
-    if (st.seekStartedAt) {
-      st.seekLead = Math.min(2, Math.max(0, (Date.now() - st.seekStartedAt) / 1000));
-      st.seekStartedAt = 0;
-    }
-    reportState();
-  });
-  p.video.addEventListener('pause', () => reportState());
-  p.on('error', (err) => {
-    console.warn('Player-Fehler', err);
-    if (err && err.severity === 2) {
-      p.showOverlay(el('p', {}, `Wiedergabefehler (${err.code}).`),
-        el('button', { class: 'accent', onclick: () => { p.loaded = null; syncPlayer(true); } }, icon('sync'), 'Erneut laden'));
-    }
-  });
-  setInterval(() => syncPlayer(false), 500);
-  document.addEventListener('keydown', onKey);
-}
 
-function renderAll() {
-  renderNow();
-  renderQueue();
-  renderMembers();
-  renderHistory();
-  renderSettings();
-  renderTabLabels();
-}
-
-function renderTitle() {
-  const name = (st.room && st.room.name) || st.roomName;
-  st.ui.title.textContent = name;
-  st.ui.title.title = name;
-  document.title = `${name} – rusttogether`;
-  st.ui.settingsBtn.classList.toggle('hidden', !st.owner);
-}
-
-function renderTabLabels() {
-  const counts = { queue: st.queue.length, chat: st.unread, members: st.members.length };
-  for (const b of st.ui.tabs.querySelectorAll('.tab')) {
-    const n = counts[b.dataset.tab];
-    const badge = b.querySelector('.count');
-    badge.textContent = n ? String(n) : '';
-    badge.classList.toggle('hidden', !n);
-    badge.classList.toggle('alert', b.dataset.tab === 'chat' && n > 0);
+  function fatal(title, text) {
+    teardown();
+    clear(app).append(pageShell(
+      el('section', { class: 'note rose tilt-l center' },
+        el('span', { class: 'pin' }),
+        el('h2', {}, title),
+        text ? el('p', {}, text) : null,
+        el('a', { class: 'button primary', href: './' }, 'Zur Startseite'))));
   }
-}
 
-function statusOf(video) {
-  return st.media.get(video) || { state: 'unknown' };
-}
-
-function playable(status) {
-  return status.state === 'streamable' || status.state === 'downloaded';
-}
-
-function formatSpeed(bps) {
-  if (!bps) return null;
-  const mb = bps / 1e6;
-  return `${mb.toLocaleString('de-DE', { maximumFractionDigits: 1 })} MB/s`;
-}
-
-/** Status line + buttons for a video that is not directly playable. */
-function mediaWidget(video, status) {
-  switch (status.state) {
-    case 'unknown':
-    case 'resolving':
-      return el('div', { class: 'media-status' }, el('span', { class: 'spinner' }), 'Wird vorbereitet…');
-    case 'not_streamable':
-    case 'failed':
-      return el('div', { class: 'media-status error' },
-        icon('warning'),
-        el('span', { text: status.reason }),
-        el('button', { class: 'small accent', onclick: () => send({ t: 'download', video }) },
-          icon(status.state === 'failed' ? 'sync' : 'download'),
-          status.state === 'failed' ? 'Erneut versuchen' : 'Herunterladen'));
-    case 'downloading': {
-      const pct = Math.max(0, Math.min(100, status.percent || 0));
-      const bar = el('div', { class: 'progress-fill' });
-      bar.style.width = `${pct}%`;
-      const info = [`${pct.toFixed(0)} %`, formatSpeed(status.speed), status.eta != null ? `noch ${formatTime(status.eta)}` : null]
-        .filter(Boolean).join(' · ');
-      return el('div', { class: 'media-status' },
-        el('div', { class: 'progress' }, bar),
-        el('span', { class: 'small' }, `Wird heruntergeladen: ${info}`),
-        el('button', { class: 'small', onclick: () => send({ t: 'cancel_download', video }) }, icon('close'), 'Abbrechen'));
-    }
-    default:
-      return null;
+  function leaveRoom() {
+    const name = (st.room && st.room.name) || st.roomName;
+    teardown();
+    const watchMaster = st.me && st.me.can_create;
+    clear(app).append(pageShell(
+      el('section', { class: 'note mint tilt-l center' },
+        el('span', { class: 'pin' }),
+        el('span', { class: 'doodle' }, icon('door')),
+        el('h2', {}, 'Du hast den Raum verlassen'),
+        el('p', {}, name ? `„${name}“ läuft ohne dich weiter. ` : '', 'Mit dem Einladungslink kommst du jederzeit zurück.'),
+        el('div', { class: 'row center-row' },
+          el('button', { class: 'primary', onclick: refresh }, icon('door'), 'Wieder beitreten'),
+          watchMaster ? el('a', { class: 'button', href: './' }, 'Zu meinen Räumen') : null))));
   }
-}
 
-function renderNow() {
-  if (!st.ui) return;
-  const ui = st.ui;
-  if (!st.current) {
-    ui.nowTitle.textContent = 'Nichts läuft gerade';
-    ui.nowMeta.textContent = 'Such oben nach einem Video oder füge einen YouTube-Link ein.';
-  } else {
-    ui.nowTitle.textContent = st.current.title;
-    ui.nowMeta.textContent = `${formatTime(st.current.duration)} · hinzugefügt von ${st.current.added_by}`;
+  /** Discord login that comes back to this room. */
+  function discordLoginUrl() {
+    return `auth/login?next=${encodeURIComponent(`r/${st.token}`)}`;
   }
-  if (st.player) st.player.setNotice(st.current ? waitingText(st.members, st.you, st.playback.playing) : '');
-  clear(ui.online).append(icon('users'), `${st.members.length} online`);
-  if (st.player) {
-    if (!st.current) {
-      st.player.showOverlay(el('p', {}, 'Such oben nach einem Video, um loszulegen.'));
-    } else {
-      const status = statusOf(st.current.video);
-      if (playable(status)) {
-        if (st.player.overlay.dataset.kind !== 'play') st.player.showOverlay();
-      } else {
-        st.player.overlay.dataset.kind = 'status';
-        st.player.showOverlay(mediaWidget(st.current.video, status));
-      }
-    }
+
+  async function discordLogout() {
+    try { await api('auth/logout', { method: 'POST' }); } catch (e) { toast(e.message, { kind: 'error' }); return; }
+    refresh();
   }
-}
 
-function renderQueue() {
-  if (!st.ui) return;
-  const list = clear(st.ui.queueList);
-  if (!st.queue.length) list.append(el('li', { class: 'empty muted' }, 'Die Warteschlange ist leer. Such oben nach Videos!'));
-  st.queue.forEach((e, i) => {
-    const li = el('li', { class: seen.queue.fresh(e.id) ? 'entry enter' : 'entry', draggable: 'true', dataset: { id: e.id, index: i } },
-      thumb(e.video),
-      el('div', { class: 'entry-body' },
-        el('div', { class: 'entry-title', title: e.title }, e.title),
-        el('div', { class: 'muted small' }, `${formatTime(e.duration)} · ${e.added_by}`),
-        mediaWidget(e.video, statusOf(e.video))),
-      el('div', { class: 'entry-actions' },
-        el('button', { class: 'mini accent', title: 'Jetzt abspielen', 'aria-label': 'Jetzt abspielen', onclick: () => send({ t: 'play_now', entry: e.id }) }, icon('play')),
-        el('button', { class: 'mini', title: 'Entfernen', 'aria-label': 'Entfernen', onclick: () => send({ t: 'remove', entry: e.id }) }, icon('close')),
-        el('button', { class: 'mini', title: 'Nach oben', 'aria-label': 'Nach oben', disabled: i === 0, onclick: () => send({ t: 'move', entry: e.id, to: i - 1 }) }, icon('up')),
-        el('button', { class: 'mini', title: 'Nach unten', 'aria-label': 'Nach unten', disabled: i === st.queue.length - 1, onclick: () => send({ t: 'move', entry: e.id, to: i + 1 }) }, icon('down'))));
-    li.addEventListener('dragstart', (ev) => {
-      ev.dataTransfer.setData('text/plain', String(e.id));
-      ev.dataTransfer.effectAllowed = 'move';
-      li.classList.add('dragging');
-    });
-    li.addEventListener('dragend', () => li.classList.remove('dragging'));
-    li.addEventListener('dragover', (ev) => {
-      ev.preventDefault();
-      const r = li.getBoundingClientRect();
-      const after = ev.clientY > r.top + r.height / 2;
-      li.classList.toggle('drop-before', !after);
-      li.classList.toggle('drop-after', after);
-    });
-    li.addEventListener('dragleave', () => li.classList.remove('drop-before', 'drop-after'));
-    li.addEventListener('drop', (ev) => {
-      ev.preventDefault();
-      li.classList.remove('drop-before', 'drop-after');
-      const id = Number(ev.dataTransfer.getData('text/plain'));
-      const from = st.queue.findIndex((q) => q.id === id);
-      if (from < 0) return;
-      const r = li.getBoundingClientRect();
-      let to = i + (ev.clientY > r.top + r.height / 2 ? 1 : 0);
-      if (to > from) to -= 1;
-      if (to !== from) send({ t: 'move', entry: id, to });
-    });
-    list.append(li);
-  });
-  renderTabLabels();
-}
-
-function renderMembers() {
-  if (!st.ui) return;
-  const list = clear(st.ui.memberList);
-  if (document.activeElement !== st.ui.renameInput) st.ui.renameInput.value = st.name;
-  for (const m of st.members) {
-    list.append(el('li', { class: seen.members.fresh(m.id) ? 'member enter' : 'member' },
-      avatar(m),
-      el('span', { class: `member-name c${nameColor(m.name)}` }, m.name, m.id === st.you ? ' (du)' : ''),
-      m.owner ? el('span', { class: 'crown', title: 'Raumbesitzer' }, icon('crown')) : null,
-      el('span', { class: `state state-${m.state}` },
-        STATE_ICONS[m.state] ? icon(STATE_ICONS[m.state], m.state === 'loading' || m.state === 'buffering' ? 'spin' : '') : null,
-        STATE_LABELS[m.state] || m.state),
-      st.owner && m.id !== st.you
-        ? el('button', { class: 'mini danger', title: 'Rauswerfen', 'aria-label': `${m.name} rauswerfen`, onclick: () => openKick(m) }, icon('kick')) : null));
-  }
-  renderTabLabels();
-}
-
-function renderHistory() {
-  if (!st.ui) return;
-  const list = clear(st.ui.historyList);
-  if (!st.history.length) list.append(el('li', { class: 'empty muted' }, 'Noch nichts gesehen.'));
-  for (const h of st.history) {
-    list.append(el('li', { class: seen.history.fresh(`${h.video}|${h.title}`) ? 'entry enter' : 'entry' },
-      thumb(h.video),
-      el('div', { class: 'entry-body' },
-        el('div', { class: 'entry-title', title: h.title }, h.title),
-        el('div', { class: 'muted small' }, formatTime(h.duration))),
-      el('button', { class: 'small', onclick: () => send({ t: 'requeue', video: h.video }) }, icon('undo'), 'Nochmal einreihen')));
-  }
-}
-
-function openKick(m) {
-  const d = st.ui.kickDialog;
-  clear(d).append(
-    el('h2', {}, `${m.name} rauswerfen?`),
-    el('p', { class: 'muted' }, 'Mit „Link erneuern“ wird der Einladungslink ausgetauscht. Alle, die gerade im Raum sind, bekommen den neuen Link automatisch.'),
-    el('div', { class: 'row end' },
-      el('button', { class: 'ghost', onclick: () => closeDialog(d) }, 'Abbrechen'),
-      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: false }); closeDialog(d); } }, icon('kick'), 'Rauswerfen'),
-      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: true }); closeDialog(d); } }, icon('link'), 'Rauswerfen und Link erneuern')));
-  d.showModal();
-}
-
-function sharedToggle() {
-  const cb = el('input', { type: 'checkbox', checked: !!st.room.shared });
-  cb.addEventListener('change', async () => {
-    cb.disabled = true;
-    try {
-      await api(`api/rooms/${st.room.id}`, { method: 'PATCH', body: { shared: cb.checked } });
-    } catch (e) {
-      cb.checked = !cb.checked;
-      toast(e.message, { kind: 'error' });
-    } finally {
-      cb.disabled = false;
-    }
-  });
-  return el('label', { class: 'check top' }, cb,
-    el('span', {}, 'Für alle WatchMaster sichtbar',
-      el('small', { class: 'muted block' }, 'Andere WatchMaster sehen den Raum dann auf ihrer Startseite und können über den Link beitreten. Verwalten kannst nur du ihn.')));
-}
-
-function renderSettings() {
-  if (!st.ui || !st.owner || !st.room) return;
-  const d = st.ui.dialog;
-  const cats = new Set(st.room.categories);
-  const boxes = ALL_CATEGORIES.map((c) => {
-    const cb = el('input', { type: 'checkbox', value: c, checked: cats.has(c) });
-    cb.addEventListener('change', () => {
-      const chosen = [...d.querySelectorAll('input[type=checkbox]:checked')].map((x) => x.value);
-      send({ t: 'set_categories', categories: chosen });
-    });
-    return el('label', { class: 'check' }, cb, el('span', { class: 'swatch', dataset: { cat: c } }), CATEGORY_NAMES[c]);
-  });
-  const link = el('input', { class: 'link-field', readonly: true, value: st.invite || '', 'aria-label': 'Einladungslink' });
-  const wasOpen = d.open;
-  clear(d).append(
-    el('h2', {}, 'Raumeinstellungen'),
-    el('h3', {}, 'Einladungslink'),
-    el('div', { class: 'row' }, link,
-      el('button', { class: 'round', title: 'Kopieren', 'aria-label': 'Kopieren', onclick: async () => toast(await copyText(link.value) ? 'Link kopiert' : 'Kopieren fehlgeschlagen') }, icon('copy'))),
-    el('p', {}, el('button', {
-      class: 'small',
+  function nameGate(error) {
+    const input = el('input', { name: 'name', maxlength: 32, autocomplete: 'nickname', placeholder: 'Dein Name', required: true });
+    input.value = localStorage.getItem('rt_name') || '';
+    const preview = el('img', { class: 'avatar big', alt: '' });
+    const dice = el('button', {
+      type: 'button', class: 'round accent', title: 'Zufälligen Namen erzeugen', 'aria-label': 'Zufälligen Namen erzeugen',
       onclick: async () => {
-        const ok = await confirmDialog({
-          title: 'Neuen Link erzeugen?',
-          text: 'Der alte Link funktioniert dann nicht mehr. Wer gerade im Raum ist, bleibt drin und bekommt den neuen Link.',
-          confirm: 'Link erneuern',
-          iconName: 'link',
-          danger: true,
-        });
-        if (!ok) return;
         try {
-          await api(`api/rooms/${st.room.id}/invite`, { method: 'POST' });
+          input.value = (await api('api/random-name')).name;
+          input.dispatchEvent(new Event('input'));
+          dice.classList.remove('rolled');
+          void dice.offsetWidth;
+          dice.classList.add('rolled');
         } catch (e) { toast(e.message, { kind: 'error' }); }
       },
-    }, icon('link'), 'Link erneuern')),
-    el('h3', {}, 'Sichtbarkeit'),
-    sharedToggle(),
-    el('h3', {}, 'SponsorBlock: automatisch überspringen'),
-    el('div', { class: 'checks' }, boxes),
-    el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: () => closeDialog(d) }, icon('check'), 'Fertig')));
-  if (wasOpen && !d.open) d.showModal();
-}
-
-function openSettings() {
-  renderSettings();
-  st.ui.dialog.showModal();
-}
-
-// ---------- playback sync ----------
-
-function reportState() {
-  const p = st.player;
-  if (!p || !st.current || p.loaded !== st.current.video) return;
-  let state;
-  if (p.shaka.isBuffering()) state = 'buffering';
-  else if (!p.video.paused) state = 'playing';
-  else if (p.video.readyState >= 3) state = 'ready';
-  else state = 'loading';
-  const key = `${state}|${st.current.video}`;
-  if (key === st.reported) return;
-  st.reported = key;
-  send({ t: 'status', state, video: st.current.video });
-}
-
-function tryPlay() {
-  const p = st.player;
-  p.video.play().then(() => {
-    if (p.overlay.dataset.kind === 'play') { p.overlay.dataset.kind = ''; p.showOverlay(); }
-  }).catch((err) => {
-    if (err && err.name === 'NotAllowedError' && p.overlay.dataset.kind !== 'play') {
-      p.overlay.dataset.kind = 'play';
-      p.showOverlay(el('button', {
-        class: 'accent big',
-        onclick: () => { p.overlay.dataset.kind = ''; p.showOverlay(); syncPlayer(true); },
-      }, icon('play'), 'Zum Mitschauen klicken'));
-    }
-  });
-}
-
-let loading = false;
-
-/** The reaction menu: recently used emotes, a filter and the full list (no zero-width overlays). */
-function buildReactions() {
-  let recent = JSON.parse(localStorage.getItem(RECENT_REACTIONS) || '[]').filter((n) => st.emotes.has(n));
-  const pick = (name) => {
-    send({ t: 'react', emote: name });
-    recent = [name, ...recent.filter((n) => n !== name)].slice(0, 8);
-    localStorage.setItem(RECENT_REACTIONS, JSON.stringify(recent));
-  };
-  const button = (name) => el('button', { class: 'react-btn', type: 'button', title: name, 'aria-label': name, onclick: () => pick(name) },
-    el('img', { src: `emote/${st.emotes.get(name).id}`, alt: '', loading: 'lazy' }));
-  const grid = el('div', { class: 'react-grid' });
-  const filter = el('input', { class: 'react-filter', placeholder: 'Emote suchen…', 'aria-label': 'Emote suchen', autocomplete: 'off' });
-  const fill = () => {
-    const q = filter.value.trim().toLowerCase();
-    const names = st.emoteNames.filter((n) => !st.emotes.get(n).zw && (!q || n.toLowerCase().includes(q))).slice(0, 120);
-    clear(grid).append(...names.map(button));
-    if (!names.length) grid.append(el('p', { class: 'muted small' }, 'Kein Emote gefunden'));
-  };
-  filter.addEventListener('input', fill);
-  filter.addEventListener('keydown', (e) => {
-    if (e.key !== 'Enter') return;
-    e.preventDefault();
-    const first = grid.querySelector('button');
-    if (first) first.click();
-  });
-  fill();
-  return el('div', { class: 'react-body' },
-    recent.length ? el('div', { class: 'react-recent' }, ...recent.map(button)) : null,
-    filter, grid);
-}
-
-/** Chapters and seek-bar previews; a video without them simply shows neither. */
-async function loadExtras(video) {
-  const q = () => `t=${encodeURIComponent(st.mediaToken)}`;
-  try {
-    const x = await api(`media/${video}/extras?${q()}`);
-    if (st.player) st.player.setExtras(video, x, (n) => `media/${video}/sb/${n}?${q()}`);
-  } catch { /* nothing to show */ }
-}
-
-async function ensureLoaded() {
-  const p = st.player;
-  const cur = st.current;
-  if (!cur) {
-    if (p.loaded || p.loadSeq) await p.unload();
-    return false;
+    }, icon('dice'));
+    const form = el('form', { class: 'gate' },
+      el('p', { class: 'muted' }, 'Du wurdest eingeladen in'),
+      el('h1', {}, st.roomName ? `„${st.roomName}“` : 'Raum beitreten'),
+      el('label', { for: 'gate-name' }, 'Wie sollen dich die anderen nennen?'),
+      el('div', { class: 'gate-name' }, preview, input, dice),
+      error ? el('p', { class: 'error' }, error) : null,
+      el('button', { class: 'primary big wide', type: 'submit' }, icon('door'), 'Beitreten'),
+      el('p', { class: 'muted small' }, 'Kein Konto nötig. Dieser Browser merkt sich deinen Namen.'),
+      el('div', { class: 'gate-alt' },
+        el('span', { class: 'or' }, 'Optional'),
+        el('a', { class: 'button small discord', href: discordLoginUrl() }, icon('discord'), 'Mit Discord anmelden'),
+        el('p', { class: 'muted tiny' }, 'Im Raum sehen die anderen deinen Discord-Namen und dein Profilbild.')));
+    input.id = 'gate-name';
+    const updatePreview = () => { preview.src = guestAvatar(input.value.trim() || '?'); };
+    input.addEventListener('input', updatePreview);
+    updatePreview();
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      if (form.inert) return;
+      form.inert = true;
+      localStorage.setItem('rt_name', input.value.trim());
+      changeScene(() => {
+        clear(app).append(el('p', { class: 'muted center', role: 'status' }, 'Verbinde mit dem Raum…'));
+        return connect();
+      });
+    });
+    clear(app).append(pageShell(
+      el('section', { class: 'note mint tilt-l' },
+        el('span', { class: 'pin' }),
+        el('span', { class: 'doodle' }, icon('popcorn')),
+        form)));
+    input.focus();
   }
-  if (p.loaded === cur.video) return true;
-  if (!playable(statusOf(cur.video)) || loading) return false;
-  loading = true;
-  try {
-    if (!st.codecs) st.codecs = await pickCodecs();
-    const start = expectedPosition(st.playback, serverNow());
+
+  // ---------- connection ----------
+
+  function wsUrl() {
+    const u = new URL(`ws/${encodeURIComponent(st.token)}`, document.baseURI);
+    u.protocol = u.protocol === 'https:' ? 'wss:' : 'ws:';
+    return u.toString();
+  }
+
+  function connect() {
+    if (st.fatal) return;
+    st.welcomed = false;
+    let ready;
+    const firstFrame = new Promise((resolve) => { ready = resolve; });
+    const ws = new WebSocket(wsUrl());
+    st.ws = ws;
+    ws.onopen = () => {
+      ws.send(JSON.stringify({
+        t: 'hello',
+        name: st.me && st.me.logged_in ? null : localStorage.getItem('rt_name'),
+        client_id: clientId(),
+        tab_id: tabId(),
+      }));
+    };
+    ws.onmessage = (ev) => {
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch { return; }
+      handle(msg);
+      if (st.welcomed || st.fatal || msg.t === 'error') ready();
+    };
+    ws.onclose = () => {
+      if (st.ws !== ws || st.fatal) return;
+      clearInterval(st.pingTimer);
+      if (st.ui) st.ui.conn.classList.remove('hidden');
+      else clear(app).append(el('p', { class: 'muted center', role: 'status' }, 'Verbinde erneut…'));
+      ready();
+      scheduleReconnect();
+    };
+    return firstFrame;
+  }
+
+  async function scheduleReconnect() {
+    const delay = RECONNECT_DELAYS[Math.min(st.attempt, RECONNECT_DELAYS.length - 1)];
+    st.attempt++;
+    await new Promise((r) => setTimeout(r, delay * 1000));
+    if (st.fatal) return;
+    try {
+      await api(`api/join/${encodeURIComponent(st.token)}`);
+    } catch (e) {
+      if (st.fatal) return;
+      if (e.status === 404) {
+        fatal('Raum nicht gefunden', 'Diesen Raum gibt es nicht (mehr). Frag nach einem neuen Link.');
+        return;
+      }
+    }
+    connect();
+  }
+
+  function startPings() {
+    clearInterval(st.pingTimer);
+    let n = 0;
+    clearInterval(pingBurst);
+    pingBurst = setInterval(() => {
+      send({ t: 'ping', c: Date.now() / 1000 });
+      if (++n >= 5) clearInterval(pingBurst);
+    }, 200);
+    st.pingTimer = setInterval(() => send({ t: 'ping', c: Date.now() / 1000 }), 10000);
+  }
+
+  function scheduleTokenRefresh() {
+    clearTimeout(st.tokenTimer);
+    const ms = Math.max(60, st.tokenExp - Date.now() / 1000 - 3600) * 1000;
+    st.tokenTimer = setTimeout(() => send({ t: 'refresh_token' }), Math.min(ms, 2 ** 31 - 1));
+  }
+
+  // ---------- messages ----------
+
+  function handle(m) {
+    switch (m.t) {
+      case 'welcome': return onWelcome(m);
+      case 'pong': {
+        st.samples.push({ c0: m.c, s: m.s, c1: Date.now() / 1000 });
+        if (st.samples.length > 15) st.samples.shift();
+        st.offset = estimateOffset(st.samples);
+        return;
+      }
+      case 'playback':
+        st.playback = m.playback;
+        st.current = m.current;
+        renderNow();
+        syncPlayer(true);
+        return;
+      case 'queue': st.queue = m.queue; renderQueue(); return;
+      case 'history': st.history = m.history; renderHistory(); return;
+      case 'members': st.members = m.members; renderMembers(); renderNow(); return;
+      case 'chat': addChat(m.line); return;
+      case 'log': addLog(m.line); return;
+      case 'reaction': {
+        const e = st.emotes.get(m.emote);
+        if (e && st.player) st.player.react(`emote/${e.id}`, m.from);
+        return;
+      }
+      case 'segments':
+        st.segments = m.segments;
+        st.segVideo = m.video;
+        if (st.player) st.player.setSegments(m.segments, st.playback && st.playback.duration);
+        return;
+      case 'media':
+        st.media.set(m.video, m.status);
+        renderQueue();
+        renderNow();
+        if (st.current && st.current.video === m.video) syncPlayer(true);
+        return;
+      case 'skipped': {
+        const len = Math.round(m.to - m.from);
+        toast(`${CATEGORY_NAMES[m.category] || m.category} übersprungen (${len} s)`, {
+          actionLabel: 'Rückgängig',
+          onAction: () => send({ t: 'undo_skip', uuid: m.uuid }),
+          timeout: 8000,
+        });
+        return;
+      }
+      case 'token':
+        st.mediaToken = m.media_token;
+        st.tokenExp = m.token_exp;
+        if (st.player) st.player.token = m.media_token;
+        scheduleTokenRefresh();
+        return;
+      case 'invite': {
+        st.invite = m.url;
+        try {
+          const u = new URL(m.url);
+          st.token = u.pathname.split('/').filter(Boolean).pop();
+          history.replaceState(null, '', u.pathname);
+        } catch { /* keep old */ }
+        renderSettings();
+        return;
+      }
+      case 'room': st.room = m.room; renderTitle(); renderSettings(); return;
+      case 'renamed':
+        st.name = m.name;
+        if (!(st.me && st.me.logged_in)) localStorage.setItem('rt_name', m.name);
+        renderMembers();
+        return;
+      case 'kicked': return fatal('Du wurdest aus dem Raum entfernt.', null);
+      case 'deleted': return fatal('Dieser Raum wurde gelöscht.', null);
+      case 'error':
+        if (!st.welcomed) {
+          if (m.message === BAN_MESSAGE) return fatal(BAN_MESSAGE, null);
+          st.fatal = false;
+          st.ws.onclose = null;
+          st.ws.close();
+          return nameGate(m.message);
+        }
+        toast(m.message, { kind: 'error' });
+        return;
+      default:
+    }
+  }
+
+  function onWelcome(m) {
+    st.welcomed = true;
+    st.attempt = 0;
+    st.you = m.you;
+    st.owner = m.owner;
+    st.name = m.name;
+    st.room = m.room;
+    st.members = m.members;
+    st.playback = m.playback;
+    st.current = m.current;
+    st.queue = m.queue;
+    st.history = m.history;
+    st.mediaToken = m.media_token;
+    st.tokenExp = m.token_exp;
+    st.media = new Map(m.media.map((e) => [e.video, e.status]));
+    st.segments = m.segments;
+    st.segVideo = m.current ? m.current.video : null;
+    st.invite = m.invite || st.invite;
+    st.offset = m.server_time - Date.now() / 1000;
+    st.samples = [];
     st.reported = null;
-    const ok = await p.load(cur.video, st.mediaToken, st.codecs, start, cur.duration);
-    if (ok && st.segVideo === cur.video) p.setSegments(st.segments, cur.duration);
-    if (ok) loadExtras(cur.video);
-    reportState();
-    return ok && st.current && st.current.video === cur.video;
-  } catch (err) {
-    console.warn('Laden fehlgeschlagen', err);
-    p.showOverlay(el('p', {}, 'Das Video konnte nicht geladen werden.'),
-      el('button', { class: 'accent', onclick: () => syncPlayer(true) }, icon('sync'), 'Erneut versuchen'));
-    return false;
-  } finally {
-    loading = false;
+    if (!st.ui) buildUi();
+    st.ui.conn.classList.add('hidden');
+    if (st.player) st.player.token = st.mediaToken;
+    st.chatLines = m.chat.slice(-CHAT_KEEP);
+    renderChat();
+    clear(st.ui.logList);
+    for (const line of (m.log || []).slice(-LOG_KEEP)) addLog(line);
+    st.unread = 0;
+    renderTitle();
+    renderAll();
+    startPings();
+    scheduleTokenRefresh();
+    if (st.player && st.player.loaded) st.player.loaded = null; // reload with the new token/state
+    syncPlayer(true);
   }
-}
 
-async function syncPlayer(immediate, forceSeek) {
-  const p = st.player;
-  if (!p || !st.playback) return;
-  if (!(await ensureLoaded())) return;
-  const pb = st.playback;
-  const v = p.video;
-  const exp = expectedPosition(pb, serverNow());
-  const now = Date.now();
-  if (pb.playing && v.paused && !v.ended && p.overlay.dataset.kind !== 'play') tryPlay();
-  if (!pb.playing && !v.paused) v.pause();
-  const d = forceSeek ? { kind: 'seek', lead: pb.playing ? st.seekLead : 0 } : decideSync({
-    playing: pb.playing,
-    buffering: p.shaka.isBuffering(),
-    seeking: v.seeking,
-    drift: v.currentTime - exp,
-    rate: p.rate,
-    msSinceSeek: immediate ? Infinity : now - st.lastSeekAt,
-    // room commands (seek, skip) land on the exact position; only catch-up seeks aim ahead
-    lead: immediate ? 0 : st.seekLead,
-  });
-  if (d.kind === 'seek') {
-    st.lastSeekAt = now;
-    st.seekStartedAt = pb.playing ? now : 0;
-    p.setRate(1);
-    v.currentTime = Math.min(exp + d.lead, pb.duration || Infinity);
-  } else if (d.kind === 'rate') {
-    p.setRate(d.rate);
+  // ---------- UI ----------
+
+  const TABS = [
+    ['queue', 'queue', 'Liste'],
+    ['chat', 'chat', 'Chat'],
+    ['log', 'log', 'Log'],
+    ['members', 'users', 'Gäste'],
+    ['history', 'history', 'Verlauf'],
+  ];
+
+  function tabButton([id, ic, label]) {
+    return el('button', { class: 'tab', role: 'tab', dataset: { tab: id }, onclick: () => showTab(id) },
+      icon(ic), el('span', {}, label), el('span', { class: 'count hidden' }));
   }
-  reportState();
-}
 
-function onKey(ev) {
-  if (st.fatal) return;
-  const t = ev.target;
-  if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
-  if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-  if (st.ui.dialog.open || st.ui.kickDialog.open) return;
-  if (ev.key === '/') {
-    ev.preventDefault();
-    st.ui.searchInput.focus();
-    return;
-  }
-  const p = st.player;
-  if (!p || !st.playback) return;
-  const pos = expectedPosition(st.playback, serverNow());
-  switch (ev.key) {
-    case ' ':
-      ev.preventDefault();
-      send({ t: st.playback.playing ? 'pause' : 'play' });
-      break;
-    case 'ArrowLeft':
-      ev.preventDefault();
-      send({ t: 'seek', pos: Math.max(0, pos - 5) });
-      break;
-    case 'ArrowRight':
-      ev.preventDefault();
-      send({ t: 'seek', pos: pos + 5 });
-      break;
-    case 'f':
-      p.toggleFullscreen();
-      break;
-    case 'm':
-      p.toggleMute();
-      break;
-    default:
-  }
-}
-
-// ---------- start ----------
-
-async function main() {
-  try {
-    const info = await api(`api/join/${encodeURIComponent(st.token)}`);
-    st.roomName = info.room_name;
-  } catch (e) {
-    if (e.status === 404) {
-      fatal('Raum nicht gefunden', 'Diesen Raum gibt es nicht (mehr). Frag nach einem neuen Link.');
-    } else {
-      fatal('Server nicht erreichbar', e.message);
-      st.fatal = false;
+  function showTab(id) {
+    st.activeTab = id;
+    for (const b of st.ui.tabs.querySelectorAll('.tab')) {
+      const on = b.dataset.tab === id;
+      b.classList.toggle('active', on);
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
     }
-    return;
+    for (const p of st.ui.panels.children) p.classList.toggle('hidden', p.dataset.panel !== id);
+    if (id === 'chat') {
+      st.unread = 0;
+      renderTabLabels();
+      st.ui.chatList.scrollTop = st.ui.chatList.scrollHeight;
+      st.ui.chatInput.focus({ preventScroll: true });
+    }
+    if (id === 'log') st.ui.logList.parentElement.scrollTop = st.ui.logList.parentElement.scrollHeight;
   }
-  try {
-    st.me = await api('api/me');
-  } catch {
-    st.me = { logged_in: false };
-  }
-  loadEmotes();
-  if (st.me.logged_in || localStorage.getItem('rt_name')) connect();
-  else nameGate();
-}
 
-main();
+  function thumb(video) {
+    return el('img', {
+      class: 'thumb', loading: 'lazy', alt: '',
+      src: `thumb/${video}?t=${encodeURIComponent(st.mediaToken)}`,
+    });
+  }
+
+  // ---------- search (top bar) ----------
+
+  function buildSearch() {
+    const input = el('input', {
+      name: 'q', placeholder: 'Video suchen oder Link einfügen', autocomplete: 'off', enterkeyhint: 'search',
+      'aria-label': 'YouTube durchsuchen oder Link einfügen',
+    });
+    const clearBtn = el('button', { type: 'button', class: 'ghost round small clear-btn hidden', title: 'Leeren', 'aria-label': 'Leeren' }, icon('close'));
+    const panel = el('div', { class: 'results sheet hidden', role: 'region', 'aria-label': 'Suchergebnisse' });
+    const form = el('form', { role: 'search' }, icon('search'), input, clearBtn);
+    const wrap = el('div', { class: 'search' }, form, panel);
+    let seq = 0;
+
+    const close = () => panel.classList.add('hidden');
+    const syncClear = () => clearBtn.classList.toggle('hidden', !input.value);
+    input.addEventListener('input', syncClear);
+    clearBtn.addEventListener('click', () => { input.value = ''; syncClear(); close(); input.focus(); });
+    input.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { close(); input.blur(); } });
+    input.addEventListener('focus', () => { if (panel.childElementCount && input.value) panel.classList.remove('hidden'); });
+    document.addEventListener('pointerdown', (ev) => { if (!wrap.contains(ev.target)) close(); }, { signal: visit.signal });
+
+    const show = (...children) => { clear(panel).append(...children); panel.classList.remove('hidden'); };
+    const head = (text) => el('div', { class: 'results-head' }, el('span', {}, text), el('span', { class: 'spacer' }),
+      el('button', { type: 'button', class: 'ghost round small', title: 'Schließen', 'aria-label': 'Schließen', onclick: close }, icon('close')));
+
+    const hitRow = (h) => {
+      const add = el('button', { type: 'button', class: 'small accent' }, icon('plus'), 'Einreihen');
+      add.addEventListener('click', () => {
+        send({ t: 'add', url: watchUrl(h.video) });
+        add.disabled = true;
+        clear(add).append(icon('check'), 'Eingereiht');
+      });
+      const meta = [h.channel, h.duration ? formatTime(h.duration) : null, formatViews(h.views)].filter(Boolean).join(' · ');
+      return el('li', { class: 'hit' },
+        thumb(h.video),
+        el('div', {}, el('div', { class: 'hit-title', title: h.title }, h.title), el('div', { class: 'muted small' }, meta)),
+        el('div', { class: 'row' }, add));
+    };
+
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      const q = input.value.trim();
+      if (!q) return;
+      if (isLink(q)) {
+        send({ t: 'add', url: q });
+        input.value = '';
+        syncClear();
+        close();
+        toast('Wird hinzugefügt…', { timeout: 2000 });
+        return;
+      }
+      const mine = ++seq;
+      show(head(`Suche nach „${q}“`), el('div', { class: 'state' }, el('span', { class: 'spinner' }), 'Suche läuft…'));
+      try {
+        const res = await api(`api/search?q=${encodeURIComponent(q)}&t=${encodeURIComponent(st.mediaToken)}`);
+        if (mine !== seq) return;
+        const hits = res.results || [];
+        show(head(`Ergebnisse für „${q}“`),
+          hits.length ? el('ul', {}, hits.map(hitRow)) : el('div', { class: 'state muted' }, 'Nichts gefunden.'));
+      } catch (e) {
+        if (mine !== seq) return;
+        show(head(`Suche nach „${q}“`), el('div', { class: 'state error' }, icon('warning'), e.message));
+      }
+    });
+    return { wrap, input };
+  }
+
+  // ---------- chat ----------
+
+  function emoteImg(e, zw) {
+    return el('img', { class: zw ? 'emote zw' : 'emote', src: `emote/${e.id}`, alt: e.name, title: e.name, loading: 'lazy' });
+  }
+
+  /** Message text with 7TV emotes as pictures; zero-width emotes sit on top of the one before. */
+  function richText(text) {
+    const out = [];
+    for (const part of stackZeroWidth(tokenize(text, st.emotes))) {
+      if (part.t === 'text') {
+        out.push(document.createTextNode(part.v));
+      } else if (part.t === 'stack') {
+        out.push(el('span', { class: 'emote-stack' }, emoteImg(part.base, false), ...part.over.map((p) => emoteImg(p, true))));
+      } else {
+        out.push(emoteImg(part, false));
+      }
+    }
+    return out;
+  }
+
+  function chatRow(line) {
+    const time = new Date(line.ts * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+    return el('div', { class: 'msg' },
+      el('span', { class: 'ts' }, time),
+      el('span', { class: `who c${nameColor(line.from || '')}` }, line.from),
+      el('span', {}, richText(line.text)));
+  }
+
+  function renderChat() {
+    const list = clear(st.ui.chatList);
+    if (!st.chatLines.length) list.append(el('p', { class: 'empty muted' }, 'Noch keine Nachrichten. Sag hallo!'));
+    for (const line of st.chatLines) list.append(chatRow(line));
+    list.scrollTop = list.scrollHeight;
+  }
+
+  function addChat(line) {
+    const ui = st.ui;
+    if (!st.chatLines.length) clear(ui.chatList);
+    st.chatLines.push(line);
+    if (st.chatLines.length > CHAT_KEEP) st.chatLines.shift();
+    const atBottom = ui.chatList.scrollHeight - ui.chatList.scrollTop - ui.chatList.clientHeight < 60;
+    const row = chatRow(line);
+    row.classList.add('enter');
+    ui.chatList.append(row);
+    while (ui.chatList.children.length > CHAT_KEEP) ui.chatList.firstChild.remove();
+    if (atBottom) ui.chatList.scrollTop = ui.chatList.scrollHeight;
+    if (st.activeTab !== 'chat') {
+      st.unread++;
+      renderTabLabels();
+    }
+  }
+
+  function addLog(line) {
+    const list = st.ui.logList;
+    const box = list.parentElement;
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+    const time = new Date(line.ts * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    list.append(el('li', { class: 'log-line enter' }, el('span', { class: 'ts' }, time), el('span', {}, line.text)));
+    while (list.children.length > LOG_KEEP) list.firstChild.remove();
+    if (atBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function buildPicker(input) {
+    const filter = el('input', { placeholder: 'Emote suchen…', 'aria-label': 'Emote suchen', autocomplete: 'off' });
+    const grid = el('div', { class: 'picker-grid' });
+    const picker = el('div', { class: 'picker sheet hidden' }, filter, grid);
+    const fill = () => {
+      const q = filter.value.trim().toLowerCase();
+      const names = st.emoteNames.filter((n) => !q || n.toLowerCase().includes(q)).slice(0, 300);
+      clear(grid).append(...names.map((n) => {
+        const e = st.emotes.get(n);
+        return el('button', {
+          type: 'button', title: n, 'aria-label': n,
+          onclick: () => {
+            const v = input.value;
+            input.value = `${v}${v && !v.endsWith(' ') ? ' ' : ''}${n} `;
+            input.focus();
+          },
+        }, el('img', { src: `emote/${e.id}`, alt: n, loading: 'lazy' }));
+      }));
+      if (!names.length) grid.append(el('p', { class: 'muted small' }, st.emoteNames.length ? 'Kein Emote gefunden.' : 'Keine Emotes verfügbar.'));
+    };
+    filter.addEventListener('input', fill);
+    filter.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { picker.classList.add('hidden'); input.focus(); } });
+    const toggle = () => {
+      const open = picker.classList.toggle('hidden') === false;
+      if (open) { filter.value = ''; fill(); filter.focus(); }
+    };
+    return { picker, toggle };
+  }
+
+  /** Tab in the chat input completes the emote name before the cursor; Tab again cycles. */
+  function onChatKey(ev) {
+    const input = ev.target;
+    if (ev.key !== 'Tab' || ev.shiftKey || !st.emoteNames.length) {
+      if (ev.key !== 'Tab') st.completion = null;
+      return;
+    }
+    const c = st.completion;
+    let state;
+    if (c && c.value === input.value && c.pos === input.selectionStart) {
+      state = { ...c, index: c.index + 1 };
+    } else {
+      const before = input.value.slice(0, input.selectionStart);
+      const m = before.match(/(\S+)$/);
+      if (!m) return;
+      state = { start: before.length - m[1].length, prefix: m[1], index: 0, after: input.value.slice(input.selectionStart) };
+    }
+    const name = completeEmote(state.prefix, st.emoteNames, state.index);
+    if (!name) return;
+    ev.preventDefault();
+    const head = `${input.value.slice(0, state.start)}${name} `;
+    input.value = head + state.after.replace(/^ /, '');
+    input.setSelectionRange(head.length, head.length);
+    st.completion = { ...state, value: input.value, pos: head.length };
+  }
+
+  async function loadEmotes() {
+    try {
+      const res = await api('api/emotes');
+      st.emotes = new Map((res.emotes || []).map((e) => [e.name, e]));
+      st.emoteNames = [...st.emotes.keys()];
+      if (st.ui) renderChat();
+      if (st.player) st.player.btnReact.classList.toggle('hidden', !st.emotes.size);
+    } catch { /* chat works without emotes */ }
+  }
+
+  // ---------- layout ----------
+
+  function buildUi() {
+    const playerRoot = el('div', { class: 'player' });
+    const ui = {};
+    st.ui = ui;
+    ui.title = el('h1', { class: 'room-title' });
+    ui.online = el('span', { class: 'badge online', title: 'Gäste im Raum' });
+    ui.adminBtn = el('button', { class: 'room-admin accent', title: 'Admin', 'aria-label': 'Admin',
+      'aria-haspopup': 'dialog', onclick: () => openAdmin(app) }, icon('shield'), el('span', {}, 'Admin'));
+    ui.settingsBtn = el('button', { class: 'round hidden', title: 'Raumeinstellungen', 'aria-label': 'Raumeinstellungen', onclick: openSettings }, icon('settings'));
+    ui.leaveBtn = el('button', { class: 'round leave', title: 'Raum verlassen', 'aria-label': 'Raum verlassen', onclick: () => changeScene(leaveRoom) },
+      icon('logout'));
+    ui.conn = el('div', { class: 'conn hidden', role: 'status' }, icon('offline'), 'Verbindung verloren – verbinde neu…');
+    ui.nowTitle = el('div', { class: 'now-title' });
+    ui.nowMeta = el('div', { class: 'now-meta muted' });
+    const search = buildSearch();
+    ui.searchInput = search.input;
+
+    ui.queueList = el('ol', { class: 'queue' });
+    ui.chatList = el('div', { class: 'chat-list', role: 'log', 'aria-live': 'polite' });
+    ui.chatInput = el('input', { name: 'chat', maxlength: 500, placeholder: 'Nachricht…', title: 'Tab ergänzt Emote-Namen', autocomplete: 'off', 'aria-label': 'Nachricht' });
+    ui.chatInput.addEventListener('keydown', onChatKey);
+    const picker = buildPicker(ui.chatInput);
+    const chatForm = el('form', { class: 'chat-form' },
+      el('button', { type: 'button', class: 'round', title: 'Emotes', 'aria-label': 'Emotes', onclick: picker.toggle }, icon('smiley')),
+      ui.chatInput,
+      el('button', { type: 'submit', class: 'round primary', title: 'Senden', 'aria-label': 'Senden' }, icon('send')));
+    chatForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const text = ui.chatInput.value.trim();
+      if (!text) return;
+      send({ t: 'chat', text });
+      ui.chatInput.value = '';
+      picker.picker.classList.add('hidden');
+    });
+    ui.logList = el('ol', { class: 'log-list' });
+    ui.memberList = el('ul', { class: 'members' });
+    ui.renameInput = el('input', { name: 'rename', maxlength: 32, autocomplete: 'nickname', 'aria-label': 'Dein Name' });
+    const renameForm = el('form', { class: 'rename' },
+      el('label', {}, 'Dein Name'), ui.renameInput,
+      el('button', { type: 'submit', class: 'round', title: 'Namen ändern', 'aria-label': 'Namen ändern' }, icon('pencil')));
+    renameForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      send({ t: 'rename', name: ui.renameInput.value });
+    });
+    ui.historyList = el('ul', { class: 'history' });
+    const discordHint = () => (st.me && st.me.logged_in
+      ? el('p', { class: 'discord-hint muted small' }, icon('discord'), 'Mit Discord angemeldet. ',
+        el('button', { class: 'link', type: 'button', onclick: discordLogout }, 'Abmelden'))
+      : el('p', { class: 'discord-hint muted small' }, icon('discord'),
+        el('a', { href: discordLoginUrl() }, 'Mit Discord anmelden'), ' – optional, für Namen und Profilbild.'));
+
+    ui.tabs = el('nav', { class: 'tabs', role: 'tablist' }, TABS.map(tabButton));
+    ui.panels = el('div', { class: 'panels' },
+      el('div', { dataset: { panel: 'queue' } }, ui.queueList),
+      el('div', { class: 'chat-panel', dataset: { panel: 'chat' } }, ui.chatList, picker.picker, chatForm),
+      el('div', { dataset: { panel: 'log' } }, ui.logList),
+      el('div', { dataset: { panel: 'members' } }, renameForm, discordHint(), ui.memberList),
+      el('div', { dataset: { panel: 'history' } }, ui.historyList));
+
+    ui.dialog = animateEscape(el('dialog', { class: 'settings' }));
+    ui.kickDialog = animateEscape(el('dialog', { class: 'kick' }));
+
+    clear(app).append(el('div', { class: 'room-layout' },
+      el('header', { class: 'topbar room-bar' },
+        el('div', { class: 'bar-start' }, brand(), ui.title),
+        search.wrap,
+        el('div', { class: 'bar-end' }, ui.online, ui.settingsBtn, ui.leaveBtn)),
+      ui.conn,
+      el('div', { class: 'main' },
+        el('section', { class: 'stage' },
+          playerRoot,
+          el('div', { class: 'note mint now' }, el('span', { class: 'pin' }), ui.nowTitle, ui.nowMeta)),
+        el('aside', { class: 'side sheet' }, ui.tabs, ui.panels))),
+    ui.dialog, ui.kickDialog);
+    showTab('queue');
+
+    try {
+      st.player = new Player(playerRoot);
+    } catch {
+      st.player = null;
+      clear(playerRoot).append(el('div', { class: 'player-overlay' },
+        el('p', {}, 'Dein Browser kann diese Videos leider nicht abspielen. Chat und Warteschlange funktionieren trotzdem.')));
+      return;
+    }
+    const p = st.player;
+    p.reactContent = buildReactions;
+    p.btnReact.classList.toggle('hidden', !st.emotes.size);
+    p.on('play', () => send({ t: 'play' }));
+    p.on('pause', () => send({ t: 'pause' }));
+    p.on('next', () => send({ t: 'next' }));
+    p.on('seek', (t) => send({ t: 'seek', pos: t }));
+    p.on('resync', () => {
+      st.samples = [];
+      startPings();
+      st.lastSeekAt = 0;
+      clearTimeout(resyncTimer);
+      resyncTimer = setTimeout(() => syncPlayer(true, true), 1200);
+    });
+    p.on('ended', () => { if (st.current) send({ t: 'ended', video: st.current.video }); });
+    p.on('canplay', () => reportState());
+    p.on('buffering', () => reportState());
+    p.video.addEventListener('playing', () => {
+      if (st.seekStartedAt) {
+        st.seekLead = Math.min(2, Math.max(0, (Date.now() - st.seekStartedAt) / 1000));
+        st.seekStartedAt = 0;
+      }
+      reportState();
+    });
+    p.video.addEventListener('pause', () => reportState());
+    p.on('error', (err) => {
+      console.warn('Player-Fehler', err);
+      if (err && err.severity === 2) {
+        p.showOverlay(el('p', {}, `Wiedergabefehler (${err.code}).`),
+          el('button', { class: 'accent', onclick: () => { p.loaded = null; syncPlayer(true); } }, icon('sync'), 'Erneut laden'));
+      }
+    });
+    syncTimer = setInterval(() => syncPlayer(false), 500);
+    document.addEventListener('keydown', onKey, { signal: visit.signal });
+  }
+
+  function renderAll() {
+    renderNow();
+    renderQueue();
+    renderMembers();
+    renderHistory();
+    renderSettings();
+    renderTabLabels();
+  }
+
+  function renderTitle() {
+    const name = (st.room && st.room.name) || st.roomName;
+    st.ui.title.textContent = name;
+    st.ui.title.title = name;
+    document.title = `${name} – rusttogether`;
+    st.ui.settingsBtn.classList.toggle('hidden', !st.owner);
+  }
+
+  function renderTabLabels() {
+    const counts = { queue: st.queue.length, chat: st.unread, members: st.members.length };
+    for (const b of st.ui.tabs.querySelectorAll('.tab')) {
+      const n = counts[b.dataset.tab];
+      const badge = b.querySelector('.count');
+      badge.textContent = n ? String(n) : '';
+      badge.classList.toggle('hidden', !n);
+      badge.classList.toggle('alert', b.dataset.tab === 'chat' && n > 0);
+    }
+  }
+
+  function statusOf(video) {
+    return st.media.get(video) || { state: 'unknown' };
+  }
+
+  function playable(status) {
+    return status.state === 'streamable' || status.state === 'downloaded';
+  }
+
+  function formatSpeed(bps) {
+    if (!bps) return null;
+    const mb = bps / 1e6;
+    return `${mb.toLocaleString('de-DE', { maximumFractionDigits: 1 })} MB/s`;
+  }
+
+  /** Status line + buttons for a video that is not directly playable. */
+  function mediaWidget(video, status) {
+    switch (status.state) {
+      case 'unknown':
+      case 'resolving':
+        return el('div', { class: 'media-status' }, el('span', { class: 'spinner' }), 'Wird vorbereitet…');
+      case 'not_streamable':
+      case 'failed':
+        return el('div', { class: 'media-status error' },
+          icon('warning'),
+          el('span', { text: status.reason }),
+          el('button', { class: 'small accent', onclick: () => send({ t: 'download', video }) },
+            icon(status.state === 'failed' ? 'sync' : 'download'),
+            status.state === 'failed' ? 'Erneut versuchen' : 'Herunterladen'));
+      case 'downloading': {
+        const pct = Math.max(0, Math.min(100, status.percent || 0));
+        const bar = el('div', { class: 'progress-fill' });
+        bar.style.width = `${pct}%`;
+        const info = [`${pct.toFixed(0)} %`, formatSpeed(status.speed), status.eta != null ? `noch ${formatTime(status.eta)}` : null]
+          .filter(Boolean).join(' · ');
+        return el('div', { class: 'media-status' },
+          el('div', { class: 'progress' }, bar),
+          el('span', { class: 'small' }, `Wird heruntergeladen: ${info}`),
+          el('button', { class: 'small', onclick: () => send({ t: 'cancel_download', video }) }, icon('close'), 'Abbrechen'));
+      }
+      default:
+        return null;
+    }
+  }
+
+  function renderNow() {
+    if (!st.ui) return;
+    const ui = st.ui;
+    if (!st.current) {
+      ui.nowTitle.textContent = 'Nichts läuft gerade';
+      ui.nowMeta.textContent = 'Such oben nach einem Video oder füge einen YouTube-Link ein.';
+    } else {
+      ui.nowTitle.textContent = st.current.title;
+      ui.nowMeta.textContent = `${formatTime(st.current.duration)} · hinzugefügt von ${st.current.added_by}`;
+    }
+    if (st.player) st.player.setNotice(st.current ? waitingText(st.members, st.you, st.playback.playing) : '');
+    clear(ui.online).append(icon('users'), String(st.members.length), el('span', {}, 'online'));
+    if (st.player) {
+      if (!st.current) {
+        st.player.showOverlay(el('p', {}, 'Such oben nach einem Video, um loszulegen.'));
+      } else {
+        const status = statusOf(st.current.video);
+        if (playable(status)) {
+          if (st.player.overlay.dataset.kind !== 'play') st.player.showOverlay();
+        } else {
+          st.player.overlay.dataset.kind = 'status';
+          st.player.showOverlay(mediaWidget(st.current.video, status));
+        }
+      }
+    }
+  }
+
+  function renderQueue() {
+    if (!st.ui) return;
+    const list = clear(st.ui.queueList);
+    if (!st.queue.length) list.append(el('li', { class: 'empty muted' }, 'Die Warteschlange ist leer. Such oben nach Videos!'));
+    st.queue.forEach((e, i) => {
+      const li = el('li', { class: seen.queue.fresh(e.id) ? 'entry enter' : 'entry', draggable: 'true', dataset: { id: e.id, index: i } },
+        thumb(e.video),
+        el('div', { class: 'entry-body' },
+          el('div', { class: 'entry-title', title: e.title }, e.title),
+          el('div', { class: 'muted small' }, `${formatTime(e.duration)} · ${e.added_by}`),
+          mediaWidget(e.video, statusOf(e.video))),
+        el('div', { class: 'entry-actions' },
+          el('button', { class: 'mini accent', title: 'Jetzt abspielen', 'aria-label': 'Jetzt abspielen', onclick: () => send({ t: 'play_now', entry: e.id }) }, icon('play')),
+          el('button', { class: 'mini', title: 'Entfernen', 'aria-label': 'Entfernen', onclick: () => send({ t: 'remove', entry: e.id }) }, icon('close')),
+          el('button', { class: 'mini', title: 'Nach oben', 'aria-label': 'Nach oben', disabled: i === 0, onclick: () => send({ t: 'move', entry: e.id, to: i - 1 }) }, icon('up')),
+          el('button', { class: 'mini', title: 'Nach unten', 'aria-label': 'Nach unten', disabled: i === st.queue.length - 1, onclick: () => send({ t: 'move', entry: e.id, to: i + 1 }) }, icon('down'))));
+      li.addEventListener('dragstart', (ev) => {
+        ev.dataTransfer.setData('text/plain', String(e.id));
+        ev.dataTransfer.effectAllowed = 'move';
+        li.classList.add('dragging');
+      });
+      li.addEventListener('dragend', () => li.classList.remove('dragging'));
+      li.addEventListener('dragover', (ev) => {
+        ev.preventDefault();
+        const r = li.getBoundingClientRect();
+        const after = ev.clientY > r.top + r.height / 2;
+        li.classList.toggle('drop-before', !after);
+        li.classList.toggle('drop-after', after);
+      });
+      li.addEventListener('dragleave', () => li.classList.remove('drop-before', 'drop-after'));
+      li.addEventListener('drop', (ev) => {
+        ev.preventDefault();
+        li.classList.remove('drop-before', 'drop-after');
+        const id = Number(ev.dataTransfer.getData('text/plain'));
+        const from = st.queue.findIndex((q) => q.id === id);
+        if (from < 0) return;
+        const r = li.getBoundingClientRect();
+        let to = i + (ev.clientY > r.top + r.height / 2 ? 1 : 0);
+        if (to > from) to -= 1;
+        if (to !== from) send({ t: 'move', entry: id, to });
+      });
+      list.append(li);
+    });
+    renderTabLabels();
+  }
+
+  function renderMembers() {
+    if (!st.ui) return;
+    const list = clear(st.ui.memberList);
+    const admin = st.members.some((m) => m.id === st.you && m.admin);
+    if (admin && !st.ui.adminBtn.isConnected) st.ui.online.after(st.ui.adminBtn);
+    if (!admin) {
+      st.ui.adminBtn.remove();
+      app.querySelector('.admin-modal[open]')?.close();
+    }
+    if (document.activeElement !== st.ui.renameInput) st.ui.renameInput.value = st.name;
+    for (const m of st.members) {
+      list.append(el('li', { class: seen.members.fresh(m.id) ? 'member enter' : 'member' },
+        avatar(m),
+        el('div', { class: 'member-identity' },
+          el('span', { class: `member-name c${nameColor(m.name)}`, title: m.name }, m.name, m.id === st.you ? ' (du)' : ''),
+          m.admin ? el('span', { class: 'badge admin-badge' }, icon('shield'), 'Admin') : null),
+        m.owner ? el('span', { class: 'crown', title: 'Raumbesitzer' }, icon('crown')) : null,
+        el('span', { class: `state state-${m.state}` },
+          STATE_ICONS[m.state] ? icon(STATE_ICONS[m.state], m.state === 'loading' || m.state === 'buffering' ? 'spin' : '') : null,
+          STATE_LABELS[m.state] || m.state),
+        st.owner && m.id !== st.you
+          ? el('button', { class: 'mini danger', title: 'Rauswerfen', 'aria-label': `${m.name} rauswerfen`, onclick: () => openKick(m) }, icon('kick')) : null));
+    }
+    renderTabLabels();
+  }
+
+  function renderHistory() {
+    if (!st.ui) return;
+    const list = clear(st.ui.historyList);
+    if (!st.history.length) list.append(el('li', { class: 'empty muted' }, 'Noch nichts gesehen.'));
+    for (const h of st.history) {
+      list.append(el('li', { class: seen.history.fresh(`${h.video}|${h.title}`) ? 'entry enter' : 'entry' },
+        thumb(h.video),
+        el('div', { class: 'entry-body' },
+          el('div', { class: 'entry-title', title: h.title }, h.title),
+          el('div', { class: 'muted small' }, formatTime(h.duration))),
+        el('button', { class: 'small', onclick: () => send({ t: 'requeue', video: h.video }) }, icon('undo'), 'Nochmal einreihen')));
+    }
+  }
+
+  function openKick(m) {
+    const d = st.ui.kickDialog;
+    clear(d).append(
+      el('h2', {}, `${m.name} rauswerfen?`),
+      el('p', { class: 'muted' }, 'Mit „Link erneuern“ wird der Einladungslink ausgetauscht. Alle, die gerade im Raum sind, bekommen den neuen Link automatisch.'),
+      el('div', { class: 'row end' },
+        el('button', { class: 'ghost', onclick: () => closeDialog(d) }, 'Abbrechen'),
+        el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: false }); closeDialog(d); } }, icon('kick'), 'Rauswerfen'),
+        el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: true }); closeDialog(d); } }, icon('link'), 'Rauswerfen und Link erneuern')));
+    d.showModal();
+  }
+
+  function sharedToggle() {
+    const cb = el('input', { type: 'checkbox', checked: !!st.room.shared });
+    cb.addEventListener('change', async () => {
+      cb.disabled = true;
+      try {
+        await api(`api/rooms/${st.room.id}`, { method: 'PATCH', body: { shared: cb.checked } });
+      } catch (e) {
+        cb.checked = !cb.checked;
+        toast(e.message, { kind: 'error' });
+      } finally {
+        cb.disabled = false;
+      }
+    });
+    return el('label', { class: 'check top' }, cb,
+      el('span', {}, 'Für alle WatchMaster sichtbar',
+        el('small', { class: 'muted block' }, 'Andere WatchMaster sehen den Raum dann auf ihrer Startseite und können über den Link beitreten. Verwalten kannst nur du ihn.')));
+  }
+
+  function renderSettings() {
+    if (!st.ui || !st.owner || !st.room) return;
+    const d = st.ui.dialog;
+    const cats = new Set(st.room.categories);
+    const boxes = ALL_CATEGORIES.map((c) => {
+      const cb = el('input', { type: 'checkbox', value: c, checked: cats.has(c) });
+      cb.addEventListener('change', () => {
+        const chosen = [...d.querySelectorAll('input[type=checkbox]:checked')].map((x) => x.value);
+        send({ t: 'set_categories', categories: chosen });
+      });
+      return el('label', { class: 'check' }, cb, el('span', { class: 'swatch', dataset: { cat: c } }), CATEGORY_NAMES[c]);
+    });
+    const link = el('input', { class: 'link-field', readonly: true, value: st.invite || '', 'aria-label': 'Einladungslink' });
+    const wasOpen = d.open;
+    clear(d).append(
+      el('h2', {}, 'Raumeinstellungen'),
+      el('h3', {}, 'Einladungslink'),
+      el('div', { class: 'row' }, link,
+        el('button', { class: 'round', title: 'Kopieren', 'aria-label': 'Kopieren', onclick: async () => toast(await copyText(link.value) ? 'Link kopiert' : 'Kopieren fehlgeschlagen') }, icon('copy'))),
+      el('p', {}, el('button', {
+        class: 'small',
+        onclick: async () => {
+          const ok = await confirmDialog({
+            title: 'Neuen Link erzeugen?',
+            text: 'Der alte Link funktioniert dann nicht mehr. Wer gerade im Raum ist, bleibt drin und bekommt den neuen Link.',
+            confirm: 'Link erneuern',
+            iconName: 'link',
+            danger: true,
+          });
+          if (!ok) return;
+          try {
+            await api(`api/rooms/${st.room.id}/invite`, { method: 'POST' });
+          } catch (e) { toast(e.message, { kind: 'error' }); }
+        },
+      }, icon('link'), 'Link erneuern')),
+      el('h3', {}, 'Sichtbarkeit'),
+      sharedToggle(),
+      el('h3', {}, 'SponsorBlock: automatisch überspringen'),
+      el('div', { class: 'checks' }, boxes),
+      el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: () => closeDialog(d) }, icon('check'), 'Fertig')));
+    if (wasOpen && !d.open) d.showModal();
+  }
+
+  function openSettings() {
+    renderSettings();
+    st.ui.dialog.showModal();
+  }
+
+  // ---------- playback sync ----------
+
+  function reportState() {
+    const p = st.player;
+    if (!p || !st.current || p.loaded !== st.current.video) return;
+    let state;
+    if (p.shaka.isBuffering()) state = 'buffering';
+    else if (!p.video.paused) state = 'playing';
+    else if (p.video.readyState >= 3) state = 'ready';
+    else state = 'loading';
+    const key = `${state}|${st.current.video}`;
+    if (key === st.reported) return;
+    st.reported = key;
+    send({ t: 'status', state, video: st.current.video });
+  }
+
+  function tryPlay() {
+    const p = st.player;
+    p.video.play().then(() => {
+      if (p.overlay.dataset.kind === 'play') { p.overlay.dataset.kind = ''; p.showOverlay(); }
+    }).catch((err) => {
+      if (err && err.name === 'NotAllowedError' && p.overlay.dataset.kind !== 'play') {
+        p.overlay.dataset.kind = 'play';
+        p.showOverlay(el('button', {
+          class: 'accent big',
+          onclick: () => { p.overlay.dataset.kind = ''; p.showOverlay(); syncPlayer(true); },
+        }, icon('play'), 'Zum Mitschauen klicken'));
+      }
+    });
+  }
+
+  let loading = false;
+
+  /** The reaction menu: recently used emotes, a filter and the full list (no zero-width overlays). */
+  function buildReactions() {
+    let recent = JSON.parse(localStorage.getItem(RECENT_REACTIONS) || '[]').filter((n) => st.emotes.has(n));
+    const pick = (name) => {
+      send({ t: 'react', emote: name });
+      recent = [name, ...recent.filter((n) => n !== name)].slice(0, 8);
+      localStorage.setItem(RECENT_REACTIONS, JSON.stringify(recent));
+    };
+    const button = (name) => el('button', { class: 'react-btn', type: 'button', title: name, 'aria-label': name, onclick: () => pick(name) },
+      el('img', { src: `emote/${st.emotes.get(name).id}`, alt: '', loading: 'lazy' }));
+    const grid = el('div', { class: 'react-grid' });
+    const filter = el('input', { class: 'react-filter', placeholder: 'Emote suchen…', 'aria-label': 'Emote suchen', autocomplete: 'off' });
+    const fill = () => {
+      const q = filter.value.trim().toLowerCase();
+      const names = st.emoteNames.filter((n) => !st.emotes.get(n).zw && (!q || n.toLowerCase().includes(q))).slice(0, 120);
+      clear(grid).append(...names.map(button));
+      if (!names.length) grid.append(el('p', { class: 'muted small' }, 'Kein Emote gefunden'));
+    };
+    filter.addEventListener('input', fill);
+    filter.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      const first = grid.querySelector('button');
+      if (first) first.click();
+    });
+    fill();
+    return el('div', { class: 'react-body' },
+      recent.length ? el('div', { class: 'react-recent' }, ...recent.map(button)) : null,
+      filter, grid);
+  }
+
+  /** Chapters and seek-bar previews; a video without them simply shows neither. */
+  async function loadExtras(video) {
+    const q = () => `t=${encodeURIComponent(st.mediaToken)}`;
+    try {
+      const x = await api(`media/${video}/extras?${q()}`);
+      if (st.player) st.player.setExtras(video, x, (n) => `media/${video}/sb/${n}?${q()}`);
+    } catch { /* nothing to show */ }
+  }
+
+  async function ensureLoaded() {
+    const p = st.player;
+    const cur = st.current;
+    if (!cur) {
+      if (p.loaded || p.loadSeq) await p.unload();
+      return false;
+    }
+    if (p.loaded === cur.video) return true;
+    if (!playable(statusOf(cur.video)) || loading) return false;
+    loading = true;
+    try {
+      if (!st.codecs) st.codecs = await pickCodecs();
+      if (st.fatal) return false;
+      const start = expectedPosition(st.playback, serverNow());
+      st.reported = null;
+      const ok = await p.load(cur.video, st.mediaToken, st.codecs, start, cur.duration);
+      if (ok && st.segVideo === cur.video) p.setSegments(st.segments, cur.duration);
+      if (ok) loadExtras(cur.video);
+      reportState();
+      return ok && st.current && st.current.video === cur.video;
+    } catch (err) {
+      if (st.fatal) return false;
+      console.warn('Laden fehlgeschlagen', err);
+      p.showOverlay(el('p', {}, 'Das Video konnte nicht geladen werden.'),
+        el('button', { class: 'accent', onclick: () => syncPlayer(true) }, icon('sync'), 'Erneut versuchen'));
+      return false;
+    } finally {
+      loading = false;
+    }
+  }
+
+  async function syncPlayer(immediate, forceSeek) {
+    const p = st.player;
+    if (!p || !st.playback) return;
+    if (!(await ensureLoaded()) || st.fatal) return;
+    const pb = st.playback;
+    const v = p.video;
+    const exp = expectedPosition(pb, serverNow());
+    const now = Date.now();
+    if (pb.playing && v.paused && !v.ended && p.overlay.dataset.kind !== 'play') tryPlay();
+    if (!pb.playing && !v.paused) v.pause();
+    const d = forceSeek ? { kind: 'seek', lead: pb.playing ? st.seekLead : 0 } : decideSync({
+      playing: pb.playing,
+      buffering: p.shaka.isBuffering(),
+      seeking: v.seeking,
+      drift: v.currentTime - exp,
+      rate: p.rate,
+      msSinceSeek: immediate ? Infinity : now - st.lastSeekAt,
+      // room commands (seek, skip) land on the exact position; only catch-up seeks aim ahead
+      lead: immediate ? 0 : st.seekLead,
+    });
+    if (d.kind === 'seek') {
+      st.lastSeekAt = now;
+      st.seekStartedAt = pb.playing ? now : 0;
+      p.setRate(1);
+      v.currentTime = Math.min(exp + d.lead, pb.duration || Infinity);
+    } else if (d.kind === 'rate') {
+      p.setRate(d.rate);
+    }
+    reportState();
+  }
+
+  function onKey(ev) {
+    if (st.fatal) return;
+    const t = ev.target;
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
+    if (document.querySelector('dialog[open]')) return;
+    if (ev.key === '/') {
+      ev.preventDefault();
+      st.ui.searchInput.focus();
+      return;
+    }
+    const p = st.player;
+    if (!p || !st.playback) return;
+    const pos = expectedPosition(st.playback, serverNow());
+    switch (ev.key) {
+      case ' ':
+        ev.preventDefault();
+        send({ t: st.playback.playing ? 'pause' : 'play' });
+        break;
+      case 'ArrowLeft':
+        ev.preventDefault();
+        send({ t: 'seek', pos: Math.max(0, pos - 5) });
+        break;
+      case 'ArrowRight':
+        ev.preventDefault();
+        send({ t: 'seek', pos: pos + 5 });
+        break;
+      case 'f':
+        p.toggleFullscreen();
+        break;
+      case 'm':
+        p.toggleMute();
+        break;
+      default:
+    }
+  }
+
+  // ---------- start ----------
+
+  async function main() {
+    try {
+      const info = await api(`api/join/${encodeURIComponent(st.token)}`);
+      if (signal.aborted) return;
+      st.roomName = info.room_name;
+    } catch (e) {
+      if (e.status === 404) {
+        fatal('Raum nicht gefunden', 'Diesen Raum gibt es nicht (mehr). Frag nach einem neuen Link.');
+      } else {
+        fatal('Server nicht erreichbar', e.message);
+      }
+      return;
+    }
+    try {
+      st.me = await api('api/me');
+    } catch {
+      st.me = { logged_in: false };
+    }
+    if (signal.aborted) return;
+    loadEmotes();
+    if (st.me.logged_in || localStorage.getItem('rt_name')) return connect();
+    nameGate();
+  }
+
+  return main();
+}

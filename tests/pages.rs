@@ -28,6 +28,7 @@ async fn index_page() {
     assert!(h["content-type"].to_str().unwrap().starts_with("text/html"));
     assert!(body.contains(r#"<base href="/">"#), "{body}");
     assert!(body.contains("js/dashboard.js"));
+    assert!(body.contains("js/main.js"));
     let csp = h["content-security-policy"].to_str().unwrap();
     assert!(csp.contains("default-src 'self'"));
     assert!(csp.contains("connect-src 'self' ws://localhost:8080"));
@@ -56,6 +57,8 @@ async fn admin_page() {
 
 #[tokio::test]
 async fn static_assets() {
+    let (s, _, _) = get("http://localhost:8080", "/static/js/main.js").await;
+    assert_eq!(s, StatusCode::OK);
     let (s, h, body) = get("http://localhost:8080", "/static/js/sync.js").await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(h["content-type"], "text/javascript; charset=utf-8");

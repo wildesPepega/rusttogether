@@ -7,9 +7,9 @@ Gemeinsam YouTube schauen – synchron, werbefrei und mit SponsorBlock.
 - **Chat mit 7TV-Emotes** (globale Emotes plus beliebige Emote-Sets, z. B. das deines Twitch-Kanals). Ereignisse wie „X ist beigetreten“ stehen getrennt davon im Tab **Log**.
 - **Player** mit Zahnrad-Menü für die Auflösung; die Bedienelemente blenden sich beim Abspielen nach kurzer Zeit aus. Die Zeitleiste zeigt **Kapitel** und beim Überfahren ein **Vorschaubild**.
 - **Emote-Reaktionen**: Ein Klick auf den Smiley im Player lässt ein Emote bei allen kurz übers Bild fliegen – auch im Vollbild.
-- **Wer lädt noch?** Der Player zeigt „Warte auf Anna…“ bzw. „Anna puffert gerade“, im Tab „Leute“ steht der Zustand jeder Person.
+- **Wer lädt noch?** Der Player zeigt „Warte auf Anna…“ bzw. „Anna puffert gerade“, im Tab „Gäste“ steht der Zustand jeder Person.
 - **SponsorBlock** überspringt Sponsor-Abschnitte für alle gleichzeitig, mit „Rückgängig“. Kategorien stellt der Raumbesitzer ein.
-- **Räume erstellen** dürfen nur freigeschaltete Personen, die **WatchMaster** (Login mit Discord). Ein Raum kann **für alle WatchMaster sichtbar** geschaltet werden; sie sehen ihn dann auf ihrer Startseite, verwalten kann ihn nur der Besitzer. **Gäste** geben einen Namen ein oder würfeln einen. Unter dem Namensfeld können sie sich optional mit Discord anmelden und kehren danach in denselben Raum zurück. Unter **Leute** erscheinen Discord-Profilbilder oder farbige Gesichter passend zum Namen.
+- **Räume erstellen** dürfen nur freigeschaltete Personen, die **WatchMaster** (Login mit Discord). Ein Raum kann **für alle WatchMaster sichtbar** geschaltet werden; sie sehen ihn dann auf ihrer Startseite, verwalten kann ihn nur der Besitzer. **Gäste** geben einen Namen ein oder würfeln einen. Unter dem Namensfeld können sie sich optional mit Discord anmelden und kehren danach in denselben Raum zurück. Unter **Gäste** erscheinen Discord-Profilbilder oder farbige Gesichter passend zum Namen.
 - Lässt sich ein Video nicht streamen, gibt es einen Knopf **„Herunterladen“** mit Fortschrittsbalken; danach läuft es aus der lokalen Datei.
 - Unter **Admin** lassen sich WatchMaster und Löschfristen ohne Neustart verwalten. Standardmäßig räumt der Server ungenutzte Videos nach einer Stunde und leere Räume nach 30 Tagen auf.
 - **Konsole im Log4J-Stil** (`[12:00:00] [Room/INFO]: …`), zusätzlich in `logs/latest.log`; ältere Logs werden gepackt.
@@ -161,9 +161,11 @@ Alle Werte kommen aus Umgebungsvariablen (im Egg: Variablen). Optional zusätzli
 
 ## 7. Bedienung
 
+Beim Wechsel zwischen Startseite, Raum und Verwaltung schließt und öffnet sich ein Theatervorhang. Die Seite bleibt geladen, auch beim erneuten Beitritt. Bei reduzierter Bewegung im Betriebssystem entfällt die Animation. Die Anmeldung über Discord führt weiterhin zu Discord und zurück.
+
 - **Startseite** (`/`): der **WatchMaster-Login** mit Discord – nur für Leute, die Räume erstellen dürfen. Wer freigeschaltet ist, sieht die eigenen Räume: erstellen, Link kopieren, Link erneuern (der alte wird ungültig), löschen. Zuschauer brauchen die Startseite nicht, nur den Einladungslink.
-- **Admin** (`/admin`) – WatchMaster hinzufügen, Notizen bearbeiten und Freigaben entfernen. Wer eine Freigabe verliert, behält bestehende Räume. Rechte aus der Serverkonfiguration oder Discord-Rolle gelten unabhängig davon weiter.
-- **Raum** (`/r/<link>`): oben suchen oder einen YouTube-Link bzw. eine Playlist einfügen, Treffer mit **Einreihen** in die Liste legen. Rechts die Tabs Liste, Chat, Log, Leute, Verlauf. Tastatur: Leertaste (Pause), ←/→ (±5 s), `f` (Vollbild), `m` (stumm), `/` (Suche). Lautstärke und Auflösung (Zahnrad im Player) gelten nur für dich.
+- **Admin** (`/admin`) – WatchMaster hinzufügen, Notizen bearbeiten und Freigaben entfernen. Wer eine Freigabe verliert, behält bestehende Räume. Rechte aus der Serverkonfiguration oder Discord-Rolle gelten unabhängig davon weiter. Im Raum öffnet der Schild-Knopf die Verwaltung als Dialog. Video und Chat bleiben verbunden. Unter **Gäste** markiert ein grünes Admin-Abzeichen das angemeldete Admin-Konto. Die Krone zeigt weiterhin den Raumbesitzer.
+- **Raum** (`/r/<link>`): oben suchen oder einen YouTube-Link bzw. eine Playlist einfügen, Treffer mit **Einreihen** in die Liste legen. Rechts die Tabs Liste, Chat, Log, Gäste, Verlauf. Tastatur: Leertaste (Pause), ←/→ (±5 s), `f` (Vollbild), `m` (stumm), `/` (Suche). Lautstärke und Auflösung (Zahnrad im Player) gelten nur für dich.
 - **Raumbesitzer** (per Discord angemeldet): Einstellungen (Regler-Symbol: Einladungslink, Sichtbarkeit für andere WatchMaster, SponsorBlock-Kategorien), Personen rauswerfen – wahlweise mit neuem Link. Wer im Raum bleibt, bekommt den neuen Link automatisch.
 - Auf der Server-Konsole legt `./rusttogether create-room --owner <discord-id> --name "Filmabend"` einen Raum an und gibt den Einladungslink aus.
 

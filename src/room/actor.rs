@@ -167,6 +167,7 @@ struct Member {
     avatar: Option<String>,
     client_id: String,
     discord: bool,
+    admin: bool,
     owner: bool,
     sid: String,
     exp: u64,
@@ -186,6 +187,7 @@ impl Member {
             avatar: self.avatar.clone(),
             owner: self.owner,
             discord: self.discord,
+            admin: self.admin,
             state: self.state,
         }
     }
@@ -701,6 +703,7 @@ impl Actor {
             avatar,
             client_id: info.client_id,
             discord: info.discord.is_some(),
+            admin: info.discord.as_ref().is_some_and(|(uid, _)| *uid == crate::auth::session::ADMIN_ID),
             owner,
             sid,
             exp,

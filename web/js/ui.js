@@ -109,3 +109,12 @@ export class Seen {
     return true;
   }
 }
+
+/** Only the three application views use client-side navigation. */
+export function routeFor(url, base) {
+  if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname)) return null;
+  const path = url.pathname.slice(base.pathname.length);
+  if (!path) return 'dashboard';
+  if (path === 'admin') return 'admin';
+  return /^r\/[A-Za-z0-9_-]+$/.test(path) ? 'room' : null;
+}

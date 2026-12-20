@@ -57,6 +57,7 @@ pub struct MemberInfo {
     pub avatar: Option<String>,
     pub owner: bool,
     pub discord: bool,
+    pub admin: bool,
     pub state: MemberState,
 }
 
