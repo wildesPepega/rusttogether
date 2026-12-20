@@ -1,6 +1,44 @@
 // Small helpers shared by the pages. All URLs are relative to <base href>.
 
 import { icon } from './icons.js';
+import { guestAvatar } from './ui.js';
+
+const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/** Plays the element's leave animation (class `leaving`), then calls `done`. */
+export function leave(node, done) {
+  if (reducedMotion() || !node.isConnected) { done(); return; }
+  let finished = false;
+  const finish = (event) => {
+    if (finished || (event && (event.target !== node || event.animationName !== 'depart'))) return;
+    finished = true;
+    node.removeEventListener('animationend', finish);
+    done();
+  };
+  node.classList.add('leaving');
+  node.addEventListener('animationend', finish);
+  setTimeout(finish, 400);
+}
+
+/** Closes a dialog with its leave animation. */
+export function closeDialog(d) {
+  if (!d.open || d.classList.contains('leaving')) return;
+  leave(d, () => { d.classList.remove('leaving'); d.close(); });
+}
+
+/** Dialogs animate out on Escape as well. */
+export function animateEscape(d) {
+  d.addEventListener('cancel', (e) => { e.preventDefault(); closeDialog(d); });
+  return d;
+}
+
+/** Profile picture: the Discord avatar, else (or when it fails to load) a generated face. */
+export function avatar(person, cls = '') {
+  const fallback = guestAvatar(person.name || person.id || '?');
+  const img = el('img', { class: `avatar ${cls}`.trim(), src: person.avatar || fallback, alt: '' });
+  if (person.avatar) img.addEventListener('error', () => { img.src = fallback; }, { once: true });
+  return img;
+}
 
 export async function api(path, { method = 'GET', body } = {}) {
   const opts = { method, credentials: 'same-origin', headers: {} };
@@ -68,11 +106,11 @@ export function toast(message, { actionLabel, onAction, timeout = 5000, kind = '
   if (actionLabel) {
     t.append(el('button', {
       class: 'link',
-      onclick: () => { onAction(); t.remove(); },
+      onclick: () => { onAction(); leave(t, () => t.remove()); },
     }, actionLabel));
   }
   box.append(t);
-  setTimeout(() => t.remove(), timeout);
+  setTimeout(() => leave(t, () => t.remove()), timeout);
   return t;
 }
 
@@ -84,15 +122,16 @@ export function toast(message, { actionLabel, onAction, timeout = 5000, kind = '
 export function confirmDialog({ title, text, confirm = 'OK', danger = false, iconName = null }) {
   return new Promise((resolve) => {
     let answer = false;
-    const yes = el('button', { class: danger ? 'danger' : 'primary', onclick: () => { answer = true; d.close(); } },
+    const yes = el('button', { class: danger ? 'danger' : 'primary', onclick: () => { if (!d.classList.contains('leaving')) { answer = true; closeDialog(d); } } },
       ...(iconName ? [icon(iconName)] : []), confirm);
-    const no = el('button', { class: 'ghost', onclick: () => d.close() }, 'Abbrechen');
+    const no = el('button', { class: 'ghost', onclick: () => closeDialog(d) }, 'Abbrechen');
     const d = el('dialog', { class: 'confirm', 'aria-labelledby': 'confirm-title' },
       el('h2', { id: 'confirm-title' }, title),
       ...(text ? [el('p', {}, text)] : []),
       el('div', { class: 'row end' }, no, yes));
-    d.addEventListener('click', (e) => { if (e.target === d) d.close(); });
+    d.addEventListener('click', (e) => { if (e.target === d) closeDialog(d); });
     d.addEventListener('close', () => { d.remove(); resolve(answer); });
+    animateEscape(d);
     document.body.append(d);
     d.showModal();
     no.focus();
@@ -104,10 +143,4 @@ export function brand() {
   return el('a', { class: 'brand', href: './' },
     el('span', {}, el('span', { class: 'a' }, 'rust'), el('span', { class: 'b' }, 'together')),
     el('span', { class: 'sticker' }, 'Kino'));
-}
-
-export function initials(name) {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  const s = parts.length > 1 ? parts[0][0] + parts[1][0] : (parts[0] || '?').slice(0, 2);
-  return s.toUpperCase();
 }

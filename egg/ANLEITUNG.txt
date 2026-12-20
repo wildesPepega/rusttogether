@@ -19,8 +19,8 @@ Inhalt dieser ZIP:
    - Variablen ausfüllen, mindestens:
        Öffentliche URL       genau die Adresse aus der Browser-Zeile
        Discord Client-ID / Client-Secret
-       Erlaubte Discord-IDs  (oder Discord-Server-ID + Rollen-ID) – die "WatchMaster",
-                             die Räume erstellen dürfen. Gäste brauchen keinen Login.
+   - Weitere WatchMaster kannst du später unter /admin hinzufügen oder über
+     erlaubte Discord-IDs bzw. eine Discord-Server-ID und Rollen-ID festlegen.
    - Optional: 7TV-Emote-Sets (ID aus der Adresse https://7tv.app/emote-sets/<ID>),
      "Videos löschen nach (Minuten)" (Standard 60), Log-Einstellungen.
    - Die Installation lädt yt-dlp, deno und ffmpeg nach bin/ (dauert etwas).
@@ -38,7 +38,17 @@ Inhalt dieser ZIP:
    Die Konsole wird zusätzlich in logs/latest.log geschrieben; ältere Logs
    liegen gepackt daneben (logs/<Datum>-<n>.log.gz).
 
+6. Verwaltung
+   Nur das Discord-Konto 479277901171392532 hat über den Knopf "Admin" Zugriff.
+   Dort lassen sich WatchMaster und Löschfristen ohne Neustart ändern.
+   Standardmäßig löscht der Server nach 60 Minuten ungenutzte Videos und
+   nach 30 Tagen ohne Besuch leere Räume samt Link, Warteschlange und Verlauf.
+   0 schaltet die jeweilige Frist ab. Das Cache-Größenlimit gilt weiterhin.
+   Gespeicherte Fristen haben Vorrang vor den Werten aus dem Panel.
+   Gäste können ihren Namen frei wählen oder optional Discord verwenden.
+
 Update: Server stoppen, neue ZIP hochladen und entpacken (überschreiben), starten.
-Räume und Links bleiben erhalten (liegen in data/).
+Vor dem Update data/ sichern. Beim ersten Update auf diese Version beginnt
+die Frist für bestehende Räume mit der Datenbankumstellung.
 
 Empfohlen: HTTPS über einen Reverse Proxy (Caddy/nginx), siehe README im Repository.

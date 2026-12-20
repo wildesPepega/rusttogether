@@ -58,3 +58,54 @@ export function waitingText(members, you, playing) {
   if (!playing) return `Warte auf ${who}…`;
   return `${who} ${slow.length === 1 ? 'puffert' : 'puffern'} gerade`;
 }
+
+/** FNV-1a over the normalized name: the same name always gets the same picture. */
+function nameHash(name) {
+  let h = 0x811c9dc5;
+  for (const ch of String(name).trim().toLowerCase()) {
+    h ^= ch.codePointAt(0);
+    h = Math.imul(h, 0x01000193) >>> 0;
+  }
+  return h;
+}
+
+const AVATAR_COLORS = ['#cfe9e2', '#ffd2bd', '#f6d3d1', '#d9f7bd', '#e3dcf5', '#fff1b8', '#cfe6f7'];
+const AVATAR_EYES = [
+  '<circle cx="24" cy="29" r="3.6"/><circle cx="40" cy="29" r="3.6"/>',
+  '<path d="M19.5 30.5q4.5-6 9 0M35.5 30.5q4.5-6 9 0" fill="none" stroke-width="3" stroke-linecap="round"/>',
+  '<circle cx="24" cy="29" r="3.6"/><path d="M35.5 29.5h9" fill="none" stroke-width="3" stroke-linecap="round"/>',
+];
+const AVATAR_MOUTHS = [
+  '<path d="M24 38q8 8 16 0" fill="none" stroke-width="3" stroke-linecap="round"/>',
+  '<path d="M23 37h18q-1 10-9 10t-9-10z" stroke-width="2.5" stroke-linejoin="round" fill="#3a1f12"/>',
+  '<path d="M25 39q3.5 4 7 0q3.5 4 7 0" fill="none" stroke-width="3" stroke-linecap="round"/>',
+  '<ellipse cx="32" cy="41" rx="3.5" ry="4.2"/>',
+];
+
+/** A friendly sticker face for people without a Discord picture, as a data URL. The name is not part of it. */
+export function guestAvatar(name) {
+  const h = nameHash(name);
+  const color = AVATAR_COLORS[h % AVATAR_COLORS.length];
+  const eyes = AVATAR_EYES[(h >>> 4) % AVATAR_EYES.length];
+  const mouth = AVATAR_MOUTHS[(h >>> 8) % AVATAR_MOUTHS.length];
+  const tilt = ((h >>> 12) % 13) - 6;
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">'
+    + `<circle cx="32" cy="32" r="30" fill="${color}"/>`
+    + `<g transform="rotate(${tilt} 32 32)" fill="#3a1f12" stroke="#3a1f12">`
+    + '<circle cx="17" cy="38" r="4" fill="#f4954a" stroke="none" opacity=".45"/>'
+    + '<circle cx="47" cy="38" r="4" fill="#f4954a" stroke="none" opacity=".45"/>'
+    + eyes + mouth + '</g></svg>';
+  return `data:image/svg+xml,${encodeURIComponent(svg)}`;
+}
+
+/** Remembers keys, so only new list items get an entrance animation on re-render. */
+export class Seen {
+  constructor() { this.keys = new Set(); }
+
+  fresh(key) {
+    const k = String(key);
+    if (this.keys.has(k)) return false;
+    this.keys.add(k);
+    return true;
+  }
+}

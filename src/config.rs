@@ -50,6 +50,8 @@ pub struct Config {
     pub log_keep_days: u64,
     pub log_chat: bool,
     pub emotes: EmoteConfig,
+    /// Rooms nobody joined for this many days are deleted (0 = keep); the admin page can change it.
+    pub room_idle_days: u64,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -225,6 +227,7 @@ impl Config {
                 api_base: v.string("RT_7TV_API", "https://7tv.io/v3").trim_end_matches('/').to_string(),
                 cdn_base: v.string("RT_7TV_CDN", "https://cdn.7tv.app").trim_end_matches('/').to_string(),
             },
+            room_idle_days: v.parse("RT_ROOM_IDLE_DAYS", 30)?,
         })
     }
 
@@ -341,6 +344,7 @@ mod tests {
         assert!(c.emotes.sets.is_empty());
         assert_eq!(c.emotes.api_base, "https://7tv.io/v3");
         assert_eq!(c.emotes.cdn_base, "https://cdn.7tv.app");
+        assert_eq!(c.room_idle_days, 30);
         let c = Config::from_vars(
             &vars(&[
                 ("RT_PUBLIC_URL", "https://w.example"),
@@ -348,6 +352,7 @@ mod tests {
                 ("RT_LOG_CHAT", "false"),
                 ("RT_EMOTES", "false"),
                 ("RT_7TV_EMOTE_SETS", "01ABC, 01DEF"),
+                ("RT_ROOM_IDLE_DAYS", "0"),
             ]),
             None,
         )
@@ -356,6 +361,7 @@ mod tests {
         assert!(!c.log_chat);
         assert!(!c.emotes.enabled);
         assert_eq!(c.emotes.sets, vec!["01ABC", "01DEF"]);
+        assert_eq!(c.room_idle_days, 0);
         assert!(Config::from_vars(&vars(&[("RT_PUBLIC_URL", "https://w.example"), ("RT_7TV_EMOTE_SETS", "../x")]), None).is_err());
     }
 

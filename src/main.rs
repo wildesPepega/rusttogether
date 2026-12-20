@@ -91,17 +91,28 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     db.call(move |c| q::delete_expired_sessions(c, now)).await?;
     spawn_daily(cfg.clone(), db.clone());
     let state = AppState::new(cfg.clone(), db, Overrides::default()).await?;
-    if cfg.cache_ttl_secs > 0 {
-        tracing::info!("Ungenutzte Videos werden nach {} min gelöscht", cfg.cache_ttl_secs / 60);
-        let s = state.clone();
-        tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(60));
-            loop {
-                tick.tick().await;
-                s.sweep_cache();
-            }
-        });
+    match state.live.cache_ttl_secs() {
+        0 => tracing::info!("Videos bleiben im Cache, bis er voll ist"),
+        ttl => tracing::info!("Ungenutzte Videos werden nach {} min gelöscht", ttl / 60),
     }
+    match state.live.room_idle_days() {
+        0 => tracing::info!("Unbenutzte Räume werden nicht automatisch gelöscht"),
+        days => tracing::info!("Räume werden nach {days} Tagen ohne Besuch gelöscht"),
+    }
+    // every minute: cache; every hour (and at start): unused rooms. Both read the admin settings each time.
+    let s = state.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        let mut n: u64 = 0;
+        loop {
+            tick.tick().await;
+            s.sweep_cache();
+            if n.is_multiple_of(60) {
+                s.sweep_rooms().await;
+            }
+            n += 1;
+        }
+    });
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     let addr = listener.local_addr()?;

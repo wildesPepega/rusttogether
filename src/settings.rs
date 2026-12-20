@@ -1,0 +1,90 @@
+//! Settings the admin can change while the server runs: extra WatchMasters and retention times.
+//! Stored in the database; the environment only supplies the defaults.
+
+use std::collections::HashSet;
+use std::sync::RwLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::config::Config;
+use crate::db::{Db, q};
+
+pub const KEY_CACHE_TTL: &str = "cache_ttl_minutes";
+pub const KEY_ROOM_IDLE: &str = "room_idle_days";
+/// Upper bounds the admin page accepts: one week for videos, one year for rooms.
+pub const MAX_CACHE_TTL_MINUTES: u64 = 7 * 24 * 60;
+pub const MAX_ROOM_IDLE_DAYS: u64 = 365;
+
+pub struct LiveSettings {
+    cache_ttl_secs: AtomicU64,
+    room_idle_days: AtomicU64,
+    watchmasters: RwLock<HashSet<u64>>,
+}
+
+fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
+    db_value
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|v| *v <= max)
+        .unwrap_or(default)
+}
+
+impl LiveSettings {
+    /// Database values where present, else the configured defaults.
+    pub async fn load(cfg: &Config, db: &Db) -> anyhow::Result<LiveSettings> {
+        let (ttl, idle, wm) = db
+            .call(|c| Ok((q::setting(c, KEY_CACHE_TTL)?, q::setting(c, KEY_ROOM_IDLE)?, q::watchmasters(c)?)))
+            .await?;
+        let ttl_minutes = stored(ttl, cfg.cache_ttl_secs / 60, MAX_CACHE_TTL_MINUTES.max(cfg.cache_ttl_secs / 60));
+        let idle_days = stored(idle, cfg.room_idle_days, MAX_ROOM_IDLE_DAYS.max(cfg.room_idle_days));
+        Ok(LiveSettings {
+            cache_ttl_secs: AtomicU64::new(ttl_minutes.saturating_mul(60)),
+            room_idle_days: AtomicU64::new(idle_days),
+            watchmasters: RwLock::new(wm.into_iter().map(|(id, _, _)| id).collect()),
+        })
+    }
+
+    /// Cached videos and pictures are deleted this long after their last use (0 = keep).
+    pub fn cache_ttl_secs(&self) -> u64 {
+        self.cache_ttl_secs.load(Ordering::Relaxed)
+    }
+
+    /// Rooms nobody joined for this many days are deleted (0 = keep).
+    pub fn room_idle_days(&self) -> u64 {
+        self.room_idle_days.load(Ordering::Relaxed)
+    }
+
+    pub fn set_cache_ttl_minutes(&self, minutes: u64) {
+        self.cache_ttl_secs.store(minutes.saturating_mul(60), Ordering::Relaxed);
+    }
+
+    pub fn set_room_idle_days(&self, days: u64) {
+        self.room_idle_days.store(days, Ordering::Relaxed);
+    }
+
+    /// Added on the admin page (not the configured allowlist).
+    pub fn is_listed_watchmaster(&self, id: u64) -> bool {
+        self.watchmasters.read().unwrap_or_else(|e| e.into_inner()).contains(&id)
+    }
+
+    pub fn set_watchmaster(&self, id: u64, listed: bool) {
+        let mut set = self.watchmasters.write().unwrap_or_else(|e| e.into_inner());
+        if listed {
+            set.insert(id);
+        } else {
+            set.remove(&id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stored_values_fall_back_to_defaults() {
+        assert_eq!(stored(None, 60, 100), 60);
+        assert_eq!(stored(Some("15".into()), 60, 100), 15);
+        assert_eq!(stored(Some("0".into()), 60, 100), 0);
+        assert_eq!(stored(Some("nope".into()), 60, 100), 60);
+        assert_eq!(stored(Some("101".into()), 60, 100), 60);
+    }
+}

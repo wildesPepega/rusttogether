@@ -367,3 +367,161 @@ async fn shared_rooms_visible_to_other_watchmasters() {
     let list = call(&e, "GET", "/api/rooms", Some(&other), None, None).await.json();
     assert!(list.as_array().unwrap().is_empty());
 }
+
+/// OAuth dance for whoever the fake Discord currently returns, starting from `login_uri`; returns (location, cookie).
+async fn login_via(e: &Env, login_uri: &str) -> (String, String) {
+    let r = call(e, "GET", login_uri, None, None, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let state = r.cookie("rt_oauth").unwrap();
+    let r = call(e, "GET", &format!("/auth/callback?code=abc&state={state}"), Some(&format!("rt_oauth={state}")), None, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    (r.header("location").to_string(), format!("rt_session={}", r.cookie("rt_session").unwrap()))
+}
+
+#[tokio::test]
+async fn login_returns_to_the_room() {
+    let e = env(&[], "222").await;
+    let (loc, cookie) = login_via(&e, "/auth/login?next=r/Ab_c-9").await;
+    assert_eq!(loc, "http://localhost:8080/r/Ab_c-9");
+    // a guest with Discord is logged in but no WatchMaster
+    let me = call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json();
+    assert_eq!((me["logged_in"].as_bool(), me["can_create"].as_bool()), (Some(true), Some(false)));
+    for bad in ["https://evil.example/", "//evil.example", "r/../admin", "r/a%2Fb", "admin", "r/", "/r/abc"] {
+        let uri = format!("/auth/login?next={}", bad.replace('/', "%2F").replace(':', "%3A"));
+        let (loc, _) = login_via(&e, &uri).await;
+        assert_eq!(loc, "http://localhost:8080/", "{bad}");
+    }
+}
+
+const ADMIN: &str = "479277901171392532";
+const FRIEND: &str = "222222222222222222";
+
+#[tokio::test]
+async fn admin_manages_watchmasters_without_restart() {
+    let e = env(&[], FRIEND).await;
+    let friend = login(&e).await;
+    let me = call(&e, "GET", "/api/me", Some(&friend), None, None).await.json();
+    assert_eq!((me["can_create"].as_bool(), me["admin"].as_bool()), (Some(false), Some(false)));
+    assert_eq!(call(&e, "GET", "/api/admin", Some(&friend), None, None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&e, "GET", "/api/admin", None, None, None).await.status, StatusCode::UNAUTHORIZED);
+
+    *e.fd.user_id.lock().unwrap() = ADMIN.into();
+    let admin = login(&e).await;
+    let me = call(&e, "GET", "/api/me", Some(&admin), None, None).await.json();
+    assert_eq!((me["can_create"].as_bool(), me["admin"].as_bool()), (Some(true), Some(true)));
+
+    assert_eq!(call(&e, "GET", "/admin", Some(&friend), None, None).await.status, StatusCode::FORBIDDEN);
+    let page = call(&e, "GET", "/admin", Some(&admin), None, None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&page.body).contains("js/admin.js"));
+    let a = call(&e, "GET", "/api/admin", Some(&admin), None, None).await.json();
+    assert_eq!(a["admins"][0]["id"], ADMIN);
+    assert_eq!(a["configured"][0]["id"], "111");
+    assert_eq!(a["watchmasters"].as_array().unwrap().len(), 0);
+    // the friend logged in before, so the admin can pick them without knowing the id
+    let known = a["known"].as_array().unwrap();
+    assert_eq!(known.len(), 1, "{a}");
+    assert_eq!((known[0]["id"].as_str(), known[0]["name"].as_str()), (Some(FRIEND), Some("Paul")));
+    assert_eq!(a["settings"]["cache_ttl_minutes"], 60);
+    assert_eq!(a["settings"]["room_idle_days"], 30);
+
+    let add = json!({"id": FRIEND, "note": "  Kumpel  "});
+    assert_eq!(call(&e, "POST", "/api/admin/watchmasters", Some(&admin), None, Some(add.clone())).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&e, "POST", "/api/admin/watchmasters", Some(&friend), Some(ORIGIN), Some(add.clone())).await.status, StatusCode::FORBIDDEN);
+    for bad in ["abc", "12", "", "99999999999999999999999", "-222222222222222222"] {
+        let r = call(&e, "POST", "/api/admin/watchmasters", Some(&admin), Some(ORIGIN), Some(json!({"id": bad}))).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let r = call(&e, "POST", "/api/admin/watchmasters", Some(&admin), Some(ORIGIN), Some(add)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let a = r.json();
+    assert_eq!(a["watchmasters"][0]["id"], FRIEND);
+    assert_eq!(a["watchmasters"][0]["name"], "Paul");
+    assert_eq!(a["watchmasters"][0]["note"], "Kumpel");
+    assert_eq!(a["known"].as_array().unwrap().len(), 0);
+
+    let reloaded = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    assert!(reloaded.is_listed_watchmaster(FRIEND.parse().unwrap()));
+    assert_eq!(call(&e, "GET", "/admin", Some(&friend), None, None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&e, "GET", "/api/admin", Some(&friend), None, None).await.status, StatusCode::FORBIDDEN);
+    // takes effect for the existing session at once
+    let me = call(&e, "GET", "/api/me", Some(&friend), None, None).await.json();
+    assert_eq!(me["can_create"], true);
+    let r = call(&e, "POST", "/api/rooms", Some(&friend), Some(ORIGIN), Some(json!({"name": "Freitag"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+
+    let r = call(&e, "DELETE", &format!("/api/admin/watchmasters/{FRIEND}"), Some(&admin), Some(ORIGIN), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["watchmasters"].as_array().unwrap().len(), 0);
+    let r = call(&e, "DELETE", &format!("/api/admin/watchmasters/{FRIEND}"), Some(&admin), Some(ORIGIN), None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let me = call(&e, "GET", "/api/me", Some(&friend), None, None).await.json();
+    assert_eq!(me["can_create"], false);
+    // their room survives and stays theirs
+    let rooms = call(&e, "GET", "/api/rooms", Some(&friend), None, None).await.json();
+    assert_eq!(rooms.as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn admin_settings_apply_while_running() {
+    let e = env(&[], ADMIN).await;
+    let admin = login(&e).await;
+    let r = call(
+        &e,
+        "PATCH",
+        "/api/admin/settings",
+        Some(&admin),
+        Some(ORIGIN),
+        Some(json!({"cache_ttl_minutes": 15, "room_idle_days": 7})),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["settings"], json!({"cache_ttl_minutes": 15, "room_idle_days": 7}));
+    assert_eq!(e.state.live.cache_ttl_secs(), 900);
+    assert_eq!(e.state.live.room_idle_days(), 7);
+    // only the given field changes
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"room_idle_days": 0}))).await;
+    assert_eq!(r.json()["settings"], json!({"cache_ttl_minutes": 15, "room_idle_days": 0}));
+    for bad in [json!({"cache_ttl_minutes": 20000}), json!({"room_idle_days": 366}), json!({"room_idle_days": -1})] {
+        let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(bad.clone())).await;
+        assert!(r.status.is_client_error(), "{bad}");
+    }
+    assert_eq!(e.state.live.cache_ttl_secs(), 900);
+    // survives a restart
+    let reloaded = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    assert_eq!((reloaded.cache_ttl_secs(), reloaded.room_idle_days()), (900, 0));
+}
+
+#[tokio::test]
+async fn unused_rooms_are_deleted() {
+    let e = env(&[], "111").await;
+    let cookie = login(&e).await;
+    let mut ids = Vec::new();
+    for name in ["Alt", "Neu"] {
+        let r = call(&e, "POST", "/api/rooms", Some(&cookie), Some(ORIGIN), Some(json!({"name": name}))).await;
+        ids.push(r.json()["id"].as_i64().unwrap());
+    }
+    let now = rusttogether::util::now_unix() as i64;
+    let (old, fresh) = (ids[0], ids[1]);
+    e.state.db.call(move |c| { q::touch_room(c, old, now - 31 * 86_400)?; q::touch_room(c, fresh, now - 29 * 86_400) }).await.unwrap();
+    e.state.live.set_room_idle_days(0);
+    assert!(e.state.sweep_rooms().await.is_empty());
+    e.state.live.set_room_idle_days(30);
+    assert_eq!(e.state.sweep_rooms().await, vec!["Alt".to_string()]);
+    let rooms = call(&e, "GET", "/api/rooms", Some(&cookie), None, None).await.json();
+    assert_eq!(rooms.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), vec!["Neu"]);
+}
+
+#[tokio::test]
+async fn cancelled_login_returns_to_the_room() {
+    let e = env(&[], "222").await;
+    let r = call(&e, "GET", "/auth/login?next=r/tok", None, None, None).await;
+    let state = r.cookie("rt_oauth").unwrap();
+    let r = call(&e, "GET", &format!("/auth/callback?error=access_denied&state={state}"), None, None, None).await;
+    assert_eq!(r.header("location"), "http://localhost:8080/");
+    let r = call(&e, "GET", &format!("/auth/callback?error=access_denied&state={state}"),
+        Some(&format!("rt_oauth={state}")), None, None).await;
+    assert_eq!((r.status, r.header("location")), (StatusCode::SEE_OTHER, "http://localhost:8080/r/tok"));
+    let r = call(&e, "GET", "/auth/callback?error=access_denied", None, None, None).await;
+    assert_eq!(r.header("location"), "http://localhost:8080/");
+}

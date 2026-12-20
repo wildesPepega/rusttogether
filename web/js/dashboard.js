@@ -1,4 +1,4 @@
-import { api, el, clear, copyText, toast, brand, confirmDialog } from './api.js';
+import { api, el, clear, copyText, toast, brand, confirmDialog, avatar, leave } from './api.js';
 import { icon } from './icons.js';
 
 const app = document.getElementById('app');
@@ -9,8 +9,9 @@ function header(me) {
     brand(),
     me && me.logged_in
       ? el('div', { class: 'user' },
-        me.avatar ? el('img', { class: 'avatar', src: me.avatar, alt: '' }) : null,
+        avatar(me),
         el('span', { text: me.name }),
+        me.admin ? el('a', { class: 'button small accent', href: 'admin' }, icon('shield'), 'Admin') : null,
         el('button', { class: 'small', onclick: logout, title: 'Abmelden' }, icon('logout'), 'Abmelden'))
       : null);
 }
@@ -43,7 +44,7 @@ function loginView() {
         el('p', {},
           'Dieser Login ist nur für WatchMaster – also für Leute, die Räume erstellen dürfen. '
           + 'Zum Zuschauen brauchst du ihn nicht: Öffne einfach den Einladungslink, den du bekommen hast.'),
-        el('p', { class: 'small muted' }, 'Wir speichern nur deine Discord-ID, deinen Anzeigenamen und deinen Avatar.'),
+        el('p', { class: 'small muted' }, 'Für die Anmeldung speichern wir deine Discord-ID, deinen Anzeigenamen, dein Profilbild und die Sitzungsdaten.'),
         el('a', { class: 'button primary big wide', href: 'auth/login' }, icon('discord'), 'Mit Discord anmelden'))),
   ];
 }
@@ -99,7 +100,7 @@ function sharedSwitch(room, reload) {
 }
 
 function roomNote(room, i, reload) {
-  return el('li', { class: `note room ${NOTE_COLORS[i % NOTE_COLORS.length]} ${i % 2 ? 'tilt-r' : 'tilt-l'}` },
+  const item = el('li', { class: `note room ${NOTE_COLORS[i % NOTE_COLORS.length]} ${i % 2 ? 'tilt-r' : 'tilt-l'}` },
     el('span', { class: 'pin' }),
     roomHead(room, room.shared ? el('span', { class: 'badge', title: 'Für alle WatchMaster sichtbar' }, icon('eye'), 'geteilt') : null),
     linkRow(room),
@@ -137,10 +138,11 @@ function roomNote(room, i, reload) {
           if (!ok) return;
           try {
             await api(`api/rooms/${room.id}`, { method: 'DELETE' });
-            reload();
+            leave(item, reload);
           } catch (e) { toast(e.message, { kind: 'error' }); }
         },
       }, icon('trash'), 'Löschen')));
+  return item;
 }
 
 /** A room another WatchMaster shares: join and pass the link on, nothing to manage. */
@@ -158,16 +160,22 @@ async function roomsView(me) {
   const list = el('ul', { class: 'rooms' });
   const sharedList = el('ul', { class: 'rooms' });
   const sharedBox = el('div', { class: 'hidden' }, el('h2', {}, 'Räume anderer WatchMaster'), sharedList);
+  let previous = new Set();
   const reload = async () => {
     try {
       const rooms = await api('api/rooms');
       const mine = rooms.filter((r) => r.mine);
       const others = rooms.filter((r) => !r.mine);
+      const append = (target, room, item) => {
+        if (!previous.has(room.id)) item.classList.add('enter');
+        target.append(item);
+      };
       clear(list);
       if (!mine.length) list.append(el('li', { class: 'muted center' }, 'Noch keine Räume – leg oben einen an.'));
-      mine.forEach((r, i) => list.append(roomNote(r, i, reload)));
+      mine.forEach((r, i) => append(list, r, roomNote(r, i, reload)));
       clear(sharedList);
-      others.forEach((r, i) => sharedList.append(sharedNote(r, i)));
+      others.forEach((r, i) => append(sharedList, r, sharedNote(r, i)));
+      previous = new Set(rooms.map((r) => r.id));
       sharedBox.classList.toggle('hidden', !others.length);
     } catch (e) {
       toast(e.message, { kind: 'error' });
@@ -190,7 +198,9 @@ async function roomsView(me) {
     el('div', { class: 'stack' },
       note('peach', 'tilt-r',
         el('span', { class: 'doodle' }, icon('film')),
-        el('h2', {}, 'Neuer Raum'), form),
+        el('h2', {}, 'Neuer Raum'), form,
+        me.room_idle_days ? el('p', { class: 'small muted' },
+          `Nach ${me.room_idle_days} ${me.room_idle_days === 1 ? 'Tag' : 'Tagen'} ohne Besuch wird ein Raum automatisch gelöscht.`) : null),
       el('div', {}, el('h2', {}, 'Deine Räume'), list),
       sharedBox),
   ];

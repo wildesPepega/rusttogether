@@ -129,6 +129,21 @@ impl Rooms {
         self.deps.access.remove_room(room_id);
     }
 
+    /// Exclude new actors while checking the timestamp again. A running actor may
+    /// already have a join queued, even if its online counter is still zero.
+    pub async fn delete_if_idle(&self, room_id: i64, before: i64) -> anyhow::Result<bool> {
+        let mut handles = self.handles.lock().await;
+        if handles.get(&room_id).is_some_and(|h| !h.is_closed()) {
+            return Ok(false);
+        }
+        let deleted = self.deps.db.call(move |c| q::delete_if_idle(c, room_id, before)).await?;
+        if deleted {
+            handles.remove(&room_id);
+            self.deps.access.remove_room(room_id);
+        }
+        Ok(deleted)
+    }
+
     pub async fn invite_changed(&self, room_id: i64, token: String) {
         if let Some(h) = self.handles.lock().await.get(&room_id) {
             let _ = h.tx.send(Cmd::InviteChanged { token }).await;
@@ -440,6 +455,14 @@ impl Actor {
         let _ = self.deps.db.call(move |c| q::save_playback(c, id, cur.as_ref(), pos)).await;
     }
 
+    /// Records that the room is in use, for the automatic cleanup of unused rooms.
+    async fn touch(&self) {
+        let (id, now) = (self.row.id, now_unix() as i64);
+        if let Err(e) = self.deps.db.call(move |c| q::touch_room(c, id, now)).await {
+            tracing::warn!("Letzte Nutzung von Raum {id} speichern: {e:#}");
+        }
+    }
+
     async fn push_history(&mut self, e: QueueEntry) {
         let item = HistoryItem { video: e.video.as_str().to_string(), title: e.title.clone(), duration: e.duration };
         self.history.push_front(item);
@@ -611,7 +634,7 @@ impl Actor {
     async fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Join { info, out, reply } => {
-                let r = self.join(info, out);
+                let r = self.join(info, out).await;
                 let _ = reply.send(r);
             }
             Cmd::Leave { member } => self.leave(member).await,
@@ -657,7 +680,7 @@ impl Actor {
         }
     }
 
-    fn join(&mut self, info: JoinInfo, out: mpsc::Sender<ServerMsg>) -> Result<u64, String> {
+    async fn join(&mut self, info: JoinInfo, out: mpsc::Sender<ServerMsg>) -> Result<u64, String> {
         if self.row.banned.contains(&info.client_id) {
             return Err(BANNED.into());
         }
@@ -691,6 +714,7 @@ impl Actor {
         self.members.insert(id, member);
         self.online.store(self.members.len(), Ordering::SeqCst);
         self.empty_since = None;
+        self.touch().await;
         let welcome = ServerMsg::Welcome {
             you: id,
             owner,
@@ -729,6 +753,7 @@ impl Actor {
             }
             self.empty_since = Some(Instant::now());
             self.persist_playback().await;
+            self.touch().await;
         } else {
             self.maybe_start();
         }

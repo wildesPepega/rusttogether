@@ -49,7 +49,12 @@ VARIABLES = [
         "Maximale Größe des Video-Caches in GB.", "20", "required|integer|min:1"),
     var("Maximale Auflösung", "RT_MAX_HEIGHT",
         "Höchste Videoauflösung (Zeilen).", "1080", "required|in:480,720,1080,1440,2160"),
+    var("Leere Räume löschen nach (Tagen)", "RT_ROOM_IDLE_DAYS",
+        "Standard vor der ersten Änderung unter /admin. Löscht ungenutzte Räume samt Link, Warteschlange "
+        "und Verlauf nach dem letzten Besuch. 0 deaktiviert die Frist.",
+        "30", "required|integer|min:0|max:365"),
     var("Videos löschen nach (Minuten)", "RT_CACHE_TTL_MINUTES",
+        "Standard vor der ersten Änderung unter /admin. "
         "Zwischengespeicherte und heruntergeladene Videos samt Vorschaubildern, die so lange niemand angesehen hat, "
         "werden gelöscht. Was gerade in einem Raum läuft, bleibt. 0 = nie (dann begrenzt nur die Cache-Größe).",
         "60", "required|integer|min:0|max:525600"),

@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::AppState;
-use crate::auth::session::{CurrentUser, MaybeUser, effective_can_create, json_error, same_origin};
+use crate::auth::session::{CurrentUser, MaybeUser, effective_can_create, ADMIN_ID, json_error, same_origin};
 use crate::db::{RoomRow, q};
 use crate::names::random_name;
 use crate::tokens::random_token;
@@ -26,6 +26,7 @@ pub fn page_routes() -> Router<AppState> {
     Router::new()
         .route("/", get(index_page))
         .route("/r/{token}", get(room_page))
+        .route("/admin", get(admin_page))
         .route("/static/{*path}", get(static_file))
 }
 
@@ -82,6 +83,10 @@ async fn index_page(State(st): State<AppState>) -> Response {
 
 async fn room_page(State(st): State<AppState>) -> Response {
     page(&st, "room.html")
+}
+
+async fn admin_page(State(st): State<AppState>, _admin: crate::admin::AdminUser) -> Response {
+    page(&st, "admin.html")
 }
 
 async fn static_file(Path(path): Path<String>) -> Response {
@@ -182,12 +187,14 @@ fn avatar_url(st: &AppState, user: u64, hash: Option<&str>) -> Option<String> {
 
 async fn me(State(st): State<AppState>, MaybeUser(s): MaybeUser) -> Response {
     match s {
-        None => Json(json!({ "logged_in": false, "name": null, "avatar": null, "can_create": false })).into_response(),
+        None => Json(json!({ "logged_in": false, "name": null, "avatar": null, "can_create": false, "admin": false })).into_response(),
         Some(s) => Json(json!({
             "logged_in": true,
             "name": s.name,
             "avatar": avatar_url(&st, s.discord_id, s.avatar.as_deref()),
-            "can_create": effective_can_create(&st.cfg, &s),
+            "can_create": effective_can_create(&st, &s),
+            "admin": s.discord_id == ADMIN_ID,
+            "room_idle_days": st.live.room_idle_days(),
         }))
         .into_response(),
     }
@@ -209,7 +216,7 @@ async fn room_json(st: &AppState, r: &RoomRow, me: u64) -> serde_json::Value {
 async fn list_rooms(State(st): State<AppState>, CurrentUser(s): CurrentUser) -> Response {
     let me = s.discord_id;
     let name = s.name.clone();
-    let watch_master = effective_can_create(&st.cfg, &s);
+    let watch_master = effective_can_create(&st, &s);
     let res = st
         .db
         .call(move |c| {
@@ -251,7 +258,7 @@ fn clean_room_name(raw: &str) -> Option<String> {
 }
 
 async fn create_room(State(st): State<AppState>, CurrentUser(s): CurrentUser, Json(body): Json<CreateRoom>) -> Response {
-    if !effective_can_create(&st.cfg, &s) {
+    if !effective_can_create(&st, &s) {
         return json_error(StatusCode::FORBIDDEN, "Du darfst keine Räume erstellen");
     }
     let Some(name) = clean_room_name(&body.name) else {

@@ -103,6 +103,21 @@ ALTER TABLE rooms ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE rooms ADD COLUMN owner_name TEXT NOT NULL DEFAULT '';
 ";
 
+const SCHEMA_V3: &str = "
+ALTER TABLE rooms ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0;
+-- Previous versions never tracked visits. Give existing rooms a full grace period.
+UPDATE rooms SET last_used_at = strftime('%s','now');
+CREATE TABLE watchmasters (
+    discord_id INTEGER PRIMARY KEY,
+    note TEXT NOT NULL DEFAULT '',
+    added_at INTEGER NOT NULL
+);
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+";
+
 fn migrate(c: &mut Connection) -> rusqlite::Result<()> {
     c.execute_batch("PRAGMA foreign_keys=ON;")?;
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -116,6 +131,12 @@ fn migrate(c: &mut Connection) -> rusqlite::Result<()> {
         let tx = c.transaction()?;
         tx.execute_batch(SCHEMA_V2)?;
         tx.execute_batch("PRAGMA user_version = 2;")?;
+        tx.commit()?;
+    }
+    if v < 3 {
+        let tx = c.transaction()?;
+        tx.execute_batch(SCHEMA_V3)?;
+        tx.execute_batch("PRAGMA user_version = 3;")?;
         tx.commit()?;
     }
     Ok(())
@@ -266,7 +287,7 @@ pub mod q {
 
     pub fn create_room(c: &Connection, owner: u64, name: &str, token: &str, cats: &[String]) -> rusqlite::Result<RoomRow> {
         c.execute(
-            "INSERT INTO rooms (owner_id, name, invite_token, categories) VALUES (?1, ?2, ?3, ?4)",
+            "INSERT INTO rooms (owner_id, name, invite_token, categories, last_used_at) VALUES (?1, ?2, ?3, ?4, strftime('%s','now'))",
             params![owner as i64, name, token, json_list(cats)],
         )?;
         let id = c.last_insert_rowid();
@@ -302,6 +323,70 @@ pub mod q {
     pub fn set_owner_name(c: &Connection, owner: u64, name: &str) -> rusqlite::Result<()> {
         c.execute("UPDATE rooms SET owner_name = ?2 WHERE owner_id = ?1", params![owner as i64, name])?;
         Ok(())
+    }
+
+    /// Marks the room as used at `now` (someone joined or the last person left).
+    pub fn touch_room(c: &Connection, id: i64, now: i64) -> rusqlite::Result<()> {
+        c.execute("UPDATE rooms SET last_used_at = ?2 WHERE id = ?1", params![id, now])?;
+        Ok(())
+    }
+
+    /// Rooms last used before `before` (unix seconds): (id, name).
+    pub fn idle_rooms(c: &Connection, before: i64) -> rusqlite::Result<Vec<(i64, String)>> {
+        let mut st = c.prepare("SELECT id, name FROM rooms WHERE last_used_at < ?1 ORDER BY id")?;
+        st.query_map(params![before], |r| Ok((r.get(0)?, r.get(1)?)))?.collect()
+    }
+
+    pub fn delete_if_idle(c: &Connection, id: i64, before: i64) -> rusqlite::Result<bool> {
+        Ok(c.execute("DELETE FROM rooms WHERE id = ?1 AND last_used_at < ?2", params![id, before])? > 0)
+    }
+
+    pub fn count_rooms(c: &Connection) -> rusqlite::Result<i64> {
+        c.query_row("SELECT COUNT(*) FROM rooms", [], |r| r.get(0))
+    }
+
+    /// WatchMasters added on the admin page: (discord id, note, added at), oldest first.
+    pub fn watchmasters(c: &Connection) -> rusqlite::Result<Vec<(u64, String, i64)>> {
+        let mut st = c.prepare("SELECT discord_id, note, added_at FROM watchmasters ORDER BY added_at, discord_id")?;
+        st.query_map([], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?)))?.collect()
+    }
+
+    /// Adds a WatchMaster; an existing entry keeps its date and gets the new note.
+    pub fn add_watchmaster(c: &Connection, id: u64, note: &str, now: i64) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT INTO watchmasters (discord_id, note, added_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(discord_id) DO UPDATE SET note = excluded.note",
+            params![id as i64, note, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_watchmaster(c: &Connection, id: u64) -> rusqlite::Result<bool> {
+        Ok(c.execute("DELETE FROM watchmasters WHERE discord_id = ?1", params![id as i64])? > 0)
+    }
+
+    pub fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+        c.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()
+    }
+
+    pub fn set_setting(c: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT INTO settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// Discord accounts with a session, newest login first: (id, name, avatar hash) from their newest session.
+    pub fn known_users(c: &Connection, now: i64, limit: usize) -> rusqlite::Result<Vec<(u64, String, Option<String>)>> {
+        let mut st = c.prepare(
+            "SELECT discord_id, name, avatar FROM (
+                SELECT discord_id, name, avatar, expires_at,
+                       ROW_NUMBER() OVER (PARTITION BY discord_id ORDER BY expires_at DESC, rowid DESC) AS rank
+                FROM sessions WHERE expires_at > ?1
+             ) WHERE rank = 1 ORDER BY expires_at DESC LIMIT ?2",
+        )?;
+        st.query_map(params![now, limit as i64], |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?)))?.collect()
     }
 
     pub fn delete_room(c: &Connection, id: i64) -> rusqlite::Result<()> {
@@ -565,5 +650,96 @@ mod tests {
         assert!(q::shared_rooms_except(&c, 7).unwrap().is_empty());
         let shared = q::shared_rooms_except(&c, 8).unwrap();
         assert_eq!((shared.len(), shared[0].owner_name.as_str()), (1, "Anna"));
+    }
+
+    #[test]
+    fn v2_database_gives_existing_rooms_a_full_retention_period() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v2.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(SCHEMA_V1).unwrap();
+            c.execute_batch(SCHEMA_V2).unwrap();
+            c.execute_batch("PRAGMA user_version = 2;").unwrap();
+            c.execute(
+                "INSERT INTO rooms (owner_id, name, invite_token, categories, created_at) VALUES (7, 'Alt', 'tok', '[]', 1000)",
+                [],
+            )
+            .unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        let c = db.0.lock().unwrap();
+        let id = q::room_by_token(&c, "tok").unwrap().unwrap().id;
+        let now = crate::util::now_unix() as i64;
+        assert!(q::idle_rooms(&c, now - 60).unwrap().is_empty());
+        assert_eq!(q::idle_rooms(&c, now + 60).unwrap(), vec![(id, "Alt".to_string())]);
+    }
+
+    #[test]
+    fn idle_rooms_follow_last_use() {
+        let db = Db::open_memory().unwrap();
+        let c = db.0.lock().unwrap();
+        let a = q::create_room(&c, 1, "A", "ta", &[]).unwrap();
+        let b = q::create_room(&c, 1, "B", "tb", &[]).unwrap();
+        q::touch_room(&c, a.id, 100).unwrap();
+        q::touch_room(&c, b.id, 500).unwrap();
+        assert_eq!(q::idle_rooms(&c, 200).unwrap(), vec![(a.id, "A".to_string())]);
+        q::touch_room(&c, a.id, 900).unwrap();
+        assert!(q::idle_rooms(&c, 200).unwrap().is_empty());
+        assert!(!q::delete_if_idle(&c, a.id, 200).unwrap());
+        assert!(q::room_by_id(&c, a.id).unwrap().is_some());
+        // freshly created rooms are not idle
+        let fresh = q::create_room(&c, 1, "C", "tc", &[]).unwrap();
+        let now = crate::util::now_unix() as i64;
+        assert!(!q::idle_rooms(&c, now - 60).unwrap().iter().any(|(id, _)| *id == fresh.id));
+    }
+
+    #[test]
+    fn watchmasters_and_settings() {
+        let db = Db::open_memory().unwrap();
+        let c = db.0.lock().unwrap();
+        assert!(q::watchmasters(&c).unwrap().is_empty());
+        q::add_watchmaster(&c, 42, "Kumpel", 10).unwrap();
+        q::add_watchmaster(&c, 7, "", 20).unwrap();
+        // adding again only updates the note
+        q::add_watchmaster(&c, 42, "Bester Kumpel", 30).unwrap();
+        let wm = q::watchmasters(&c).unwrap();
+        assert_eq!(wm, vec![(42, "Bester Kumpel".to_string(), 10), (7, String::new(), 20)]);
+        assert!(q::remove_watchmaster(&c, 42).unwrap());
+        assert!(!q::remove_watchmaster(&c, 42).unwrap());
+        assert_eq!(q::watchmasters(&c).unwrap().len(), 1);
+
+        assert_eq!(q::setting(&c, "x").unwrap(), None);
+        q::set_setting(&c, "x", "5").unwrap();
+        q::set_setting(&c, "x", "6").unwrap();
+        assert_eq!(q::setting(&c, "x").unwrap().as_deref(), Some("6"));
+    }
+
+    #[test]
+    fn known_discord_users_from_sessions() {
+        let db = Db::open_memory().unwrap();
+        let c = db.0.lock().unwrap();
+        let s = |id: &str, uid: u64, name: &str, exp: i64| SessionRow {
+            id: id.into(),
+            discord_id: uid,
+            name: name.into(),
+            avatar: Some("h".into()),
+            access_token: String::new(),
+            refresh_token: String::new(),
+            token_expires: 0,
+            can_create: false,
+            role_checked_at: 0,
+            expires_at: exp,
+        };
+        q::insert_session(&c, &s("a", 1, "Alt", 100)).unwrap();
+        q::insert_session(&c, &s("b", 1, "Neu", 300)).unwrap();
+        q::insert_session(&c, &s("c", 2, "Zwei", 200)).unwrap();
+        let users = q::known_users(&c, 0, 10).unwrap();
+        assert_eq!(
+            users,
+            vec![(1, "Neu".to_string(), Some("h".to_string())), (2, "Zwei".to_string(), Some("h".to_string()))]
+        );
+        assert_eq!(q::known_users(&c, 0, 1).unwrap().len(), 1);
+        assert!(q::known_users(&c, 300, 10).unwrap().is_empty());
     }
 }

@@ -9,9 +9,9 @@ Gemeinsam YouTube schauen – synchron, werbefrei und mit SponsorBlock.
 - **Emote-Reaktionen**: Ein Klick auf den Smiley im Player lässt ein Emote bei allen kurz übers Bild fliegen – auch im Vollbild.
 - **Wer lädt noch?** Der Player zeigt „Warte auf Anna…“ bzw. „Anna puffert gerade“, im Tab „Leute“ steht der Zustand jeder Person.
 - **SponsorBlock** überspringt Sponsor-Abschnitte für alle gleichzeitig, mit „Rückgängig“. Kategorien stellt der Raumbesitzer ein.
-- **Räume erstellen** dürfen nur freigeschaltete Personen, die **WatchMaster** (Login mit Discord). Ein Raum kann **für alle WatchMaster sichtbar** geschaltet werden; sie sehen ihn dann auf ihrer Startseite, verwalten kann ihn nur der Besitzer. **Gäste** kommen über den Einladungslink, geben einen Namen ein oder würfeln einen – ohne Login.
+- **Räume erstellen** dürfen nur freigeschaltete Personen, die **WatchMaster** (Login mit Discord). Ein Raum kann **für alle WatchMaster sichtbar** geschaltet werden; sie sehen ihn dann auf ihrer Startseite, verwalten kann ihn nur der Besitzer. **Gäste** geben einen Namen ein oder würfeln einen. Unter dem Namensfeld können sie sich optional mit Discord anmelden und kehren danach in denselben Raum zurück. Unter **Leute** erscheinen Discord-Profilbilder oder farbige Gesichter passend zum Namen.
 - Lässt sich ein Video nicht streamen, gibt es einen Knopf **„Herunterladen“** mit Fortschrittsbalken; danach läuft es aus der lokalen Datei.
-- **Aufräumen**: Videos, die eine Stunde lang (einstellbar) niemand angesehen hat, werden aus dem Cache gelöscht.
+- Unter **Admin** lassen sich WatchMaster und Löschfristen ohne Neustart verwalten. Standardmäßig räumt der Server ungenutzte Videos nach einer Stunde und leere Räume nach 30 Tagen auf.
 - **Konsole im Log4J-Stil** (`[12:00:00] [Room/INFO]: …`), zusätzlich in `logs/latest.log`; ältere Logs werden gepackt.
 
 Ein einzelnes, statisch gelinktes Linux-Binary (Weboberfläche eingebaut, SQLite eingebaut). Dazu braucht es nur `yt-dlp`, eine JavaScript-Laufzeit für yt-dlp (`deno`) und `ffmpeg` – das Pterodactyl-Egg installiert alle drei.
@@ -21,7 +21,9 @@ Ein einzelnes, statisch gelinktes Linux-Binary (Weboberfläche eingebaut, SQLite
 1. <https://discord.com/developers/applications> → **New Application**.
 2. **OAuth2** → **Client ID** und **Client Secret** notieren.
 3. **OAuth2 → Redirects**: `<RT_PUBLIC_URL>/auth/callback` eintragen, z. B. `https://kino.example.de/auth/callback`.
-4. Wer Räume erstellen darf, legst du über eine der beiden Arten fest (oder beide):
+4. Nur das Discord-Konto `479277901171392532` hat Zugriff auf **Admin** und darf immer Räume erstellen. Die ID ist in `src/auth/session.rs` als `ADMIN_ID` festgelegt. Für eine andere Betreiberin oder einen anderen Betreiber vor dem Build anpassen.
+5. Für zusätzliche WatchMaster kannst du diese Möglichkeiten kombinieren.
+   - **Admin** – Discord-ID unter `/admin` eingeben oder ein kürzlich angemeldetes Konto auswählen. Die Änderung gilt sofort für bestehende Sitzungen. Bei bereits geöffneter Startseite einmal neu laden.
    - **Liste**: Discord-IDs in `RT_ALLOWED_USER_IDS` (Discord → Einstellungen → Erweitert → Entwicklermodus, dann Rechtsklick auf die Person → „ID kopieren“).
    - **Rolle**: `RT_GUILD_ID` (Server-ID) und `RT_ROLE_ID` (Rollen-ID). Beim Login wird dann zusätzlich die Berechtigung `guilds.members.read` abgefragt; die Rolle wird alle 10 Minuten neu geprüft.
 
@@ -34,7 +36,7 @@ Ein Bot ist nicht nötig.
 3. **Variablen** ausfüllen – mindestens:
    - `RT_PUBLIC_URL` – die Adresse **genau so, wie sie im Browser steht** (Schema, Host, ggf. Port und Unterpfad). Sie wird für Einladungslinks, den Discord-Login und als Herkunftsprüfung (CSRF) verwendet; passt sie nicht, schlagen Anmeldung und Raumverwaltung fehl.
    - `RT_DISCORD_CLIENT_ID`, `RT_DISCORD_CLIENT_SECRET`
-   - `RT_ALLOWED_USER_IDS` und/oder `RT_GUILD_ID` + `RT_ROLE_ID`
+   - Optional sind `RT_ALLOWED_USER_IDS` und die Kombination aus `RT_GUILD_ID` und `RT_ROLE_ID`.
 4. Die Installation lädt `yt-dlp`, `deno` und `ffmpeg` nach `bin/`.
 5. **Binary hochladen**: `dist/rusttogether` per Dateimanager oder SFTP ins Hauptverzeichnis des Servers legen (neben `bin/`, `data/`, `cache/`). Ausführbar machen ist nicht nötig, das erledigt der Start.
 6. **Starten**. Bei jedem Start aktualisiert sich yt-dlp selbst (`yt-dlp -U`), zusätzlich einmal täglich im laufenden Betrieb.
@@ -49,7 +51,7 @@ Ordner im Server:
 | `cache/` | Video-Cache, Downloads, Vorschaubilder (`thumbs/`, `storyboards/`) und Emotes, begrenzt durch `RT_CACHE_MAX_GB` und `RT_CACHE_TTL_MINUTES` – darf gelöscht werden |
 | `logs/` | `latest.log` und gepackte ältere Logs (`2026-12-20-1.log.gz`) |
 
-Ein Update von rusttogether: Server stoppen, neues Binary hochladen, starten. Räume und Links bleiben erhalten.
+Für ein Update den Server stoppen, `data/` sichern, das neue Binary hochladen und starten. Beim Wechsel auf Datenbankschema 3 beginnt die Frist für bestehende Räume mit der Umstellung, da ältere Versionen keine Besuchszeiten erfasst haben.
 
 ## 3. Reverse Proxy (HTTPS)
 
@@ -106,7 +108,11 @@ Videos, die YouTube nur noch über sein eigenes Protokoll ausliefert, zeigen „
 
 **7TV-Emotes**: Die globalen 7TV-Emotes sind immer dabei. Weitere Sets trägst du in `RT_7TV_EMOTE_SETS` ein, durch Komma getrennt. Die ID eines Sets findest du auf <https://7tv.app>: Kanal oder Set öffnen, die Adresse lautet dann `https://7tv.app/emote-sets/<ID>`. Gibt es einen Namen in mehreren Sets, gewinnt das zuerst genannte Set, danach die globalen. Der Server lädt die Listen alle 6 Stunden neu und speichert die Bilder in `cache/emotes/`; die Browser laden Emotes nur über den Server, nicht direkt bei 7TV. Im Chat ergänzt die Tab-Taste Emote-Namen, der Smiley-Knopf öffnet die Auswahl. Twitch-eigene Emotes sind nicht dabei – dafür bräuchte es Twitch-API-Schlüssel.
 
-**Aufräumen**: Jede Minute löscht der Server Videos (gestreamte Abschnitte und Downloads) und Vorschaubilder (auch die der Zeitleiste), die länger als `RT_CACHE_TTL_MINUTES` (Standard 60) niemand angesehen hat. Das Video, das in einem Raum mit Leuten gerade läuft, bleibt. Wird ein gelöschtes Video wieder abgespielt, lädt der Server es neu von YouTube. `0` schaltet das Aufräumen ab; dann begrenzt nur `RT_CACHE_MAX_GB`.
+**Aufräumen**: Jede Minute löscht der Server Videos (gestreamte Abschnitte und Downloads) und Vorschaubilder (auch die der Zeitleiste), die länger als `RT_CACHE_TTL_MINUTES` (Standard 60) niemand angesehen hat. Das Video, das in einem Raum mit Leuten gerade läuft, bleibt. Wird ein gelöschtes Video wieder abgespielt, lädt der Server es neu von YouTube. Bei `0` bleibt nur die Größenbegrenzung durch `RT_CACHE_MAX_GB`.
+
+Beim Start und danach stündlich sucht der Server nach leeren Räumen, die länger als `RT_ROOM_IDLE_DAYS` (Standard 30) ungenutzt sind. Die Frist beginnt bei der Erstellung und erneut, wenn die letzte Person geht. **Die Löschung entfernt auch den Einladungslink, die Warteschlange und den Verlauf.** Mit `0` bleiben Räume dauerhaft erhalten.
+
+Unter **Admin → Automatisch aufräumen** lassen sich die Fristen unabhängig voneinander ändern (Videos bis 10.080 Minuten, Räume bis 365 Tage). Jede dort geänderte Frist wird in SQLite gespeichert und hat auch nach dem Neustart Vorrang vor dem entsprechenden Wert aus der Serverkonfiguration.
 
 **Logs**: Die Konsole zeigt Zeilen wie
 
@@ -132,6 +138,7 @@ Alle Werte kommen aus Umgebungsvariablen (im Egg: Variablen). Optional zusätzli
 | `RT_GUILD_ID`, `RT_ROLE_ID` | leer | Alternativ: Rolle auf einem Discord-Server |
 | `RT_BIND` | `0.0.0.0:$SERVER_PORT` (sonst `:8080`) | Adresse, auf der der Server lauscht |
 | `RT_CACHE_MAX_GB` | `20` | Maximale Cache-Größe in GB |
+| `RT_ROOM_IDLE_DAYS` | `30` | Leere Räume nach so vielen Tagen ohne Besuch löschen (`0` = nie) |
 | `RT_CACHE_TTL_MINUTES` | `60` | Videos und Vorschaubilder löschen, die so lange niemand angesehen hat (`0` = nie) |
 | `RT_MAX_HEIGHT` | `1080` | Höchste angebotene Auflösung |
 | `RT_SPONSORBLOCK_CATEGORIES` | `sponsor,selfpromo,interaction` | Standard-Kategorien neuer Räume |
@@ -155,9 +162,10 @@ Alle Werte kommen aus Umgebungsvariablen (im Egg: Variablen). Optional zusätzli
 ## 7. Bedienung
 
 - **Startseite** (`/`): der **WatchMaster-Login** mit Discord – nur für Leute, die Räume erstellen dürfen. Wer freigeschaltet ist, sieht die eigenen Räume: erstellen, Link kopieren, Link erneuern (der alte wird ungültig), löschen. Zuschauer brauchen die Startseite nicht, nur den Einladungslink.
+- **Admin** (`/admin`) – WatchMaster hinzufügen, Notizen bearbeiten und Freigaben entfernen. Wer eine Freigabe verliert, behält bestehende Räume. Rechte aus der Serverkonfiguration oder Discord-Rolle gelten unabhängig davon weiter.
 - **Raum** (`/r/<link>`): oben suchen oder einen YouTube-Link bzw. eine Playlist einfügen, Treffer mit **Einreihen** in die Liste legen. Rechts die Tabs Liste, Chat, Log, Leute, Verlauf. Tastatur: Leertaste (Pause), ←/→ (±5 s), `f` (Vollbild), `m` (stumm), `/` (Suche). Lautstärke und Auflösung (Zahnrad im Player) gelten nur für dich.
 - **Raumbesitzer** (per Discord angemeldet): Einstellungen (Regler-Symbol: Einladungslink, Sichtbarkeit für andere WatchMaster, SponsorBlock-Kategorien), Personen rauswerfen – wahlweise mit neuem Link. Wer im Raum bleibt, bekommt den neuen Link automatisch.
-- Für Admins ohne Weboberfläche: `./rusttogether create-room --owner <discord-id> --name "Filmabend"` gibt den Einladungslink aus.
+- Auf der Server-Konsole legt `./rusttogether create-room --owner <discord-id> --name "Filmabend"` einen Raum an und gibt den Einladungslink aus.
 
 ## 8. Entwicklung
 

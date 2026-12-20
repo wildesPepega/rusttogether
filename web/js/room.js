@@ -1,14 +1,16 @@
-import { api, el, clear, copyText, toast, initials, brand, confirmDialog } from './api.js';
+import { api, el, clear, copyText, toast, brand, confirmDialog, closeDialog, animateEscape, avatar } from './api.js';
 import { estimateOffset, expectedPosition, formatTime, decideSync } from './sync.js';
 import { Player, pickCodecs, CATEGORY_NAMES } from './player.js';
 import { icon } from './icons.js';
 import { tokenize, stackZeroWidth, completeEmote, nameColor } from './chat.js';
-import { isLink, formatViews, waitingText } from './ui.js';
+import { isLink, formatViews, waitingText, guestAvatar, Seen } from './ui.js';
 
 const BAN_MESSAGE = 'Du wurdest aus diesem Raum entfernt.';
 const RECONNECT_DELAYS = [1, 2, 5, 10];
 const ALL_CATEGORIES = Object.keys(CATEGORY_NAMES);
 const STATE_LABELS = { loading: 'lädt', ready: 'bereit', playing: 'schaut', buffering: 'puffert' };
+/** Keys already shown, so re-renders animate only what is new. */
+const seen = { members: new Seen(), queue: new Seen(), history: new Seen() };
 const STATE_ICONS = { loading: 'spinner', ready: 'check', playing: 'play', buffering: 'spinner' };
 const RECENT_REACTIONS = 'rt_recent_reactions';
 const CHAT_KEEP = 150;
@@ -131,7 +133,7 @@ function fatal(title, text) {
 function leaveRoom() {
   const name = (st.room && st.room.name) || st.roomName;
   teardown();
-  const watchMaster = st.me && st.me.logged_in;
+  const watchMaster = st.me && st.me.can_create;
   clear(app).append(pageShell(
     el('section', { class: 'note mint tilt-l center' },
       el('span', { class: 'pin' }),
@@ -143,24 +145,48 @@ function leaveRoom() {
         watchMaster ? el('a', { class: 'button', href: './' }, 'Zu meinen Räumen') : null))));
 }
 
+/** Discord login that comes back to this room. */
+function discordLoginUrl() {
+  return `auth/login?next=${encodeURIComponent(`r/${st.token}`)}`;
+}
+
+async function discordLogout() {
+  try { await api('auth/logout', { method: 'POST' }); } catch (e) { toast(e.message, { kind: 'error' }); return; }
+  location.reload();
+}
+
 function nameGate(error) {
   const input = el('input', { name: 'name', maxlength: 32, autocomplete: 'nickname', placeholder: 'Dein Name', required: true });
   input.value = localStorage.getItem('rt_name') || '';
+  const preview = el('img', { class: 'avatar big', alt: '' });
   const dice = el('button', {
     type: 'button', class: 'round accent', title: 'Zufälligen Namen erzeugen', 'aria-label': 'Zufälligen Namen erzeugen',
     onclick: async () => {
-      try { input.value = (await api('api/random-name')).name; } catch (e) { toast(e.message, { kind: 'error' }); }
+      try {
+        input.value = (await api('api/random-name')).name;
+        input.dispatchEvent(new Event('input'));
+        dice.classList.remove('rolled');
+        void dice.offsetWidth;
+        dice.classList.add('rolled');
+      } catch (e) { toast(e.message, { kind: 'error' }); }
     },
   }, icon('dice'));
   const form = el('form', { class: 'gate' },
     el('p', { class: 'muted' }, 'Du wurdest eingeladen in'),
     el('h1', {}, st.roomName ? `„${st.roomName}“` : 'Raum beitreten'),
     el('label', { for: 'gate-name' }, 'Wie sollen dich die anderen nennen?'),
-    el('div', { class: 'row' }, input, dice),
+    el('div', { class: 'gate-name' }, preview, input, dice),
     error ? el('p', { class: 'error' }, error) : null,
     el('button', { class: 'primary big wide', type: 'submit' }, icon('door'), 'Beitreten'),
-    el('p', { class: 'muted small' }, 'Kein Konto nötig. Der Name wird nur in diesem Browser gespeichert.'));
+    el('p', { class: 'muted small' }, 'Kein Konto nötig. Dieser Browser merkt sich deinen Namen.'),
+    el('div', { class: 'gate-alt' },
+      el('span', { class: 'or' }, 'Optional'),
+      el('a', { class: 'button small discord', href: discordLoginUrl() }, icon('discord'), 'Mit Discord anmelden'),
+      el('p', { class: 'muted tiny' }, 'Im Raum sehen die anderen deinen Discord-Namen und dein Profilbild.')));
   input.id = 'gate-name';
+  const updatePreview = () => { preview.src = guestAvatar(input.value.trim() || '?'); };
+  input.addEventListener('input', updatePreview);
+  updatePreview();
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     localStorage.setItem('rt_name', input.value.trim());
@@ -509,7 +535,9 @@ function addChat(line) {
   st.chatLines.push(line);
   if (st.chatLines.length > CHAT_KEEP) st.chatLines.shift();
   const atBottom = ui.chatList.scrollHeight - ui.chatList.scrollTop - ui.chatList.clientHeight < 60;
-  ui.chatList.append(chatRow(line));
+  const row = chatRow(line);
+  row.classList.add('enter');
+  ui.chatList.append(row);
   while (ui.chatList.children.length > CHAT_KEEP) ui.chatList.firstChild.remove();
   if (atBottom) ui.chatList.scrollTop = ui.chatList.scrollHeight;
   if (st.activeTab !== 'chat') {
@@ -523,7 +551,7 @@ function addLog(line) {
   const box = list.parentElement;
   const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
   const time = new Date(line.ts * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  list.append(el('li', { class: 'log-line' }, el('span', { class: 'ts' }, time), el('span', {}, line.text)));
+  list.append(el('li', { class: 'log-line enter' }, el('span', { class: 'ts' }, time), el('span', {}, line.text)));
   while (list.children.length > LOG_KEEP) list.firstChild.remove();
   if (atBottom) box.scrollTop = box.scrollHeight;
 }
@@ -638,17 +666,22 @@ function buildUi() {
     send({ t: 'rename', name: ui.renameInput.value });
   });
   ui.historyList = el('ul', { class: 'history' });
+  const discordHint = () => (st.me && st.me.logged_in
+    ? el('p', { class: 'discord-hint muted small' }, icon('discord'), 'Mit Discord angemeldet. ',
+      el('button', { class: 'link', type: 'button', onclick: discordLogout }, 'Abmelden'))
+    : el('p', { class: 'discord-hint muted small' }, icon('discord'),
+      el('a', { href: discordLoginUrl() }, 'Mit Discord anmelden'), ' – optional, für Namen und Profilbild.'));
 
   ui.tabs = el('nav', { class: 'tabs', role: 'tablist' }, TABS.map(tabButton));
   ui.panels = el('div', { class: 'panels' },
     el('div', { dataset: { panel: 'queue' } }, ui.queueList),
     el('div', { class: 'chat-panel', dataset: { panel: 'chat' } }, ui.chatList, picker.picker, chatForm),
     el('div', { dataset: { panel: 'log' } }, ui.logList),
-    el('div', { dataset: { panel: 'members' } }, renameForm, ui.memberList),
+    el('div', { dataset: { panel: 'members' } }, renameForm, discordHint(), ui.memberList),
     el('div', { dataset: { panel: 'history' } }, ui.historyList));
 
-  ui.dialog = el('dialog', { class: 'settings' });
-  ui.kickDialog = el('dialog', { class: 'kick' });
+  ui.dialog = animateEscape(el('dialog', { class: 'settings' }));
+  ui.kickDialog = animateEscape(el('dialog', { class: 'kick' }));
 
   clear(app).append(el('div', { class: 'room-layout' },
     el('header', { class: 'topbar room-bar' },
@@ -812,7 +845,7 @@ function renderQueue() {
   const list = clear(st.ui.queueList);
   if (!st.queue.length) list.append(el('li', { class: 'empty muted' }, 'Die Warteschlange ist leer. Such oben nach Videos!'));
   st.queue.forEach((e, i) => {
-    const li = el('li', { class: 'entry', draggable: 'true', dataset: { id: e.id, index: i } },
+    const li = el('li', { class: seen.queue.fresh(e.id) ? 'entry enter' : 'entry', draggable: 'true', dataset: { id: e.id, index: i } },
       thumb(e.video),
       el('div', { class: 'entry-body' },
         el('div', { class: 'entry-title', title: e.title }, e.title),
@@ -858,11 +891,8 @@ function renderMembers() {
   const list = clear(st.ui.memberList);
   if (document.activeElement !== st.ui.renameInput) st.ui.renameInput.value = st.name;
   for (const m of st.members) {
-    const av = m.avatar
-      ? el('img', { class: 'avatar', src: m.avatar, alt: '' })
-      : el('span', { class: 'avatar initials' }, initials(m.name));
-    list.append(el('li', { class: 'member' },
-      av,
+    list.append(el('li', { class: seen.members.fresh(m.id) ? 'member enter' : 'member' },
+      avatar(m),
       el('span', { class: `member-name c${nameColor(m.name)}` }, m.name, m.id === st.you ? ' (du)' : ''),
       m.owner ? el('span', { class: 'crown', title: 'Raumbesitzer' }, icon('crown')) : null,
       el('span', { class: `state state-${m.state}` },
@@ -879,7 +909,7 @@ function renderHistory() {
   const list = clear(st.ui.historyList);
   if (!st.history.length) list.append(el('li', { class: 'empty muted' }, 'Noch nichts gesehen.'));
   for (const h of st.history) {
-    list.append(el('li', { class: 'entry' },
+    list.append(el('li', { class: seen.history.fresh(`${h.video}|${h.title}`) ? 'entry enter' : 'entry' },
       thumb(h.video),
       el('div', { class: 'entry-body' },
         el('div', { class: 'entry-title', title: h.title }, h.title),
@@ -894,9 +924,9 @@ function openKick(m) {
     el('h2', {}, `${m.name} rauswerfen?`),
     el('p', { class: 'muted' }, 'Mit „Link erneuern“ wird der Einladungslink ausgetauscht. Alle, die gerade im Raum sind, bekommen den neuen Link automatisch.'),
     el('div', { class: 'row end' },
-      el('button', { class: 'ghost', onclick: () => d.close() }, 'Abbrechen'),
-      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: false }); d.close(); } }, icon('kick'), 'Rauswerfen'),
-      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: true }); d.close(); } }, icon('link'), 'Rauswerfen und Link erneuern')));
+      el('button', { class: 'ghost', onclick: () => closeDialog(d) }, 'Abbrechen'),
+      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: false }); closeDialog(d); } }, icon('kick'), 'Rauswerfen'),
+      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: true }); closeDialog(d); } }, icon('link'), 'Rauswerfen und Link erneuern')));
   d.showModal();
 }
 
@@ -957,7 +987,7 @@ function renderSettings() {
     sharedToggle(),
     el('h3', {}, 'SponsorBlock: automatisch überspringen'),
     el('div', { class: 'checks' }, boxes),
-    el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: () => d.close() }, icon('check'), 'Fertig')));
+    el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: () => closeDialog(d) }, icon('check'), 'Fertig')));
   if (wasOpen && !d.open) d.showModal();
 }
 

@@ -1,3 +1,4 @@
+pub mod admin;
 pub mod app;
 pub mod auth;
 pub mod config;
@@ -7,6 +8,7 @@ pub mod logging;
 pub mod media;
 pub mod names;
 pub mod room;
+pub mod settings;
 pub mod sponsorblock;
 pub mod tokens;
 pub mod util;

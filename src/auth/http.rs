@@ -31,8 +31,20 @@ fn text_error(status: StatusCode, msg: &str) -> Response {
     (status, [(header::CONTENT_TYPE, "text/plain; charset=utf-8")], msg.to_string()).into_response()
 }
 
-async fn login(State(st): State<AppState>) -> Response {
-    let state = st.oauth_states.create();
+#[derive(Deserialize)]
+struct LoginQuery {
+    next: Option<String>,
+}
+
+/// Pages a login may return to: a room link `r/<token>`. Anything else goes to the start page.
+fn safe_next(next: &str) -> Option<String> {
+    let token = next.strip_prefix("r/")?;
+    let ok = (1..=64).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    ok.then(|| next.to_string())
+}
+
+async fn login(State(st): State<AppState>, Query(qs): Query<LoginQuery>) -> Response {
+    let state = st.oauth_states.create_with(qs.next.as_deref().and_then(safe_next));
     let loc = authorize_url(&st.cfg.discord, &redirect_uri(&st), &state);
     let mut resp = see_other(&loc);
     resp.headers_mut().append(header::SET_COOKIE, set_cookie(&st.cfg, OAUTH_COOKIE, &state, "/auth", 600));
@@ -47,19 +59,31 @@ struct CallbackQuery {
 }
 
 async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(qs): Query<CallbackQuery>) -> Response {
+    let take_state = |state: &str| {
+        if cookie(&headers, OAUTH_COOKIE).as_deref() == Some(state) {
+            st.oauth_states.take(state)
+        } else {
+            None
+        }
+    };
     if qs.error.is_some() {
-        // e.g. the user pressed "Abbrechen" on Discord's page
-        return see_other(&st.cfg.url("/"));
+        // e.g. the user pressed "Abbrechen" on Discord's page: back to where they came from
+        let next = qs.state.as_deref().and_then(take_state).flatten();
+        return see_other(&st.cfg.url(&next.map(|n| format!("/{n}")).unwrap_or_else(|| "/".into())));
     }
     let (Some(code), Some(state)) = (qs.code, qs.state) else {
         return text_error(StatusCode::BAD_REQUEST, "Ungültige Anmeldeantwort von Discord.");
     };
-    if cookie(&headers, OAUTH_COOKIE).as_deref() != Some(state.as_str()) || !st.oauth_states.take(&state) {
-        return text_error(
-            StatusCode::BAD_REQUEST,
-            "Die Anmeldung ist abgelaufen oder ungültig. Bitte versuche es erneut.",
-        );
-    }
+    // the cookie is checked first, so a request without it cannot use up somebody's state
+    let next = match take_state(&state) {
+        Some(next) => next,
+        None => {
+            return text_error(
+                StatusCode::BAD_REQUEST,
+                "Die Anmeldung ist abgelaufen oder ungültig. Bitte versuche es erneut.",
+            );
+        }
+    };
     let api = DiscordApi { http: &st.http, cfg: &st.cfg.discord };
     let result = async {
         let tok = api.exchange_code(&code, &redirect_uri(&st)).await?;
@@ -94,7 +118,8 @@ async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(qs): Que
         tracing::error!("Session speichern: {e:#}");
         return text_error(StatusCode::INTERNAL_SERVER_ERROR, "Interner Fehler");
     }
-    let mut resp = see_other(&st.cfg.url("/"));
+    let back = next.map(|n| format!("/{n}")).unwrap_or_else(|| "/".into());
+    let mut resp = see_other(&st.cfg.url(&back));
     let h = resp.headers_mut();
     h.append(header::SET_COOKIE, set_cookie(&st.cfg, SESSION_COOKIE, &sid, "/", SESSION_DAYS * 86_400));
     h.append(header::SET_COOKIE, set_cookie(&st.cfg, OAUTH_COOKIE, "", "/auth", 0));

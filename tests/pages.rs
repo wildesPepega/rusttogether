@@ -45,6 +45,16 @@ async fn room_page_with_subpath() {
 }
 
 #[tokio::test]
+async fn admin_page() {
+    let (s, _, _) = get("https://w.example/wt/", "/admin").await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    let (s, _, _) = get("http://localhost:8080", "/static/js/admin.js").await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _, _) = get("http://localhost:8080", "/static/admin.html").await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
 async fn static_assets() {
     let (s, h, body) = get("http://localhost:8080", "/static/js/sync.js").await;
     assert_eq!(s, StatusCode::OK);

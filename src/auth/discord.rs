@@ -148,25 +148,31 @@ impl DiscordApi<'_> {
 
 const STATE_TTL: Duration = Duration::from_secs(600);
 
-/// Pending OAuth `state` values (single use, 10 minutes).
+/// Pending OAuth `state` values (single use, 10 minutes), each with the page to return to.
 #[derive(Default)]
-pub struct OAuthStates(Mutex<HashMap<String, Instant>>);
+pub struct OAuthStates(Mutex<HashMap<String, (Instant, Option<String>)>>);
 
 impl OAuthStates {
     pub fn create(&self) -> String {
+        self.create_with(None)
+    }
+
+    /// `next`: a checked path below the base URL, such as `r/<token>`.
+    pub fn create_with(&self, next: Option<String>) -> String {
         let state = random_token();
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        map.retain(|_, t| now.duration_since(*t) < STATE_TTL);
+        map.retain(|_, (t, _)| now.duration_since(*t) < STATE_TTL);
         if map.len() < 10_000 {
-            map.insert(state.clone(), now);
+            map.insert(state.clone(), (now, next));
         }
         state
     }
 
-    pub fn take(&self, state: &str) -> bool {
+    /// `None` for unknown or expired states, else the page to return to.
+    pub fn take(&self, state: &str) -> Option<Option<String>> {
         let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(state).is_some_and(|t| t.elapsed() < STATE_TTL)
+        map.remove(state).filter(|(t, _)| t.elapsed() < STATE_TTL).map(|(_, next)| next)
     }
 }
 
@@ -190,9 +196,11 @@ mod tests {
     fn states_single_use() {
         let s = OAuthStates::default();
         let a = s.create();
-        assert!(s.take(&a));
-        assert!(!s.take(&a));
-        assert!(!s.take("forged"));
+        assert_eq!(s.take(&a), Some(None));
+        assert_eq!(s.take(&a), None);
+        assert_eq!(s.take("forged"), None);
+        let b = s.create_with(Some("r/abc".into()));
+        assert_eq!(s.take(&b), Some(Some("r/abc".into())));
     }
 
     #[test]

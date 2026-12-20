@@ -6,7 +6,7 @@ use std::time::Duration;
 use axum::{Router, routing::get};
 
 use crate::config::Config;
-use crate::db::Db;
+use crate::db::{Db, q};
 use crate::media::cache::ChunkCache;
 use crate::media::download::Downloads;
 use crate::media::{AccessList, MediaManager, MediaService, Resolver, YtdlpResolver};
@@ -30,6 +30,7 @@ pub struct AppState {
     pub search_limits: Arc<Mutex<HashMap<String, RateLimiter>>>,
     pub oauth_states: Arc<crate::auth::discord::OAuthStates>,
     pub emotes: Arc<crate::emotes::Emotes>,
+    pub live: Arc<crate::settings::LiveSettings>,
 }
 
 /// Test seams; production passes `Overrides::default()`.
@@ -76,17 +77,18 @@ impl AppState {
             cfg: cfg.clone(),
             ready_timeout: ov.ready_timeout.unwrap_or(Duration::from_secs(5)),
         });
+        let live = Arc::new(crate::settings::LiveSettings::load(&cfg, &db).await?);
         let emotes = Arc::new(crate::emotes::Emotes::new(http.clone(), cfg.emotes.clone(), cfg.cache_dir.join("emotes")));
-        Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms, emotes,
+        Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms, emotes, live,
             join_limits: Arc::new(Mutex::new(HashMap::new())),
             search_limits: Arc::new(Mutex::new(HashMap::new())),
             oauth_states: Arc::default(),
         })
     }
 
-    /// Deletes cached videos and thumbnails unused for `RT_CACHE_TTL_MINUTES` (0 = keep).
+    /// Deletes cached videos and pictures unused for the configured time (0 = keep).
     pub fn sweep_cache(&self) {
-        let ttl = self.cfg.cache_ttl_secs;
+        let ttl = self.live.cache_ttl_secs();
         if ttl == 0 {
             return;
         }
@@ -94,6 +96,38 @@ impl AppState {
         for dir in ["thumbs", "storyboards"] {
             crate::media::cache::prune_old_files(&self.cfg.cache_dir.join(dir), Duration::from_secs(ttl));
         }
+    }
+
+    /// Deletes rooms nobody joined for the configured number of days (0 = keep); rooms with people inside stay.
+    /// Returns the names of the deleted rooms.
+    pub async fn sweep_rooms(&self) -> Vec<String> {
+        let days = self.live.room_idle_days();
+        if days == 0 {
+            return Vec::new();
+        }
+        let before = crate::util::now_unix().saturating_sub(days.saturating_mul(86_400)) as i64;
+        let idle = match self.db.call(move |c| q::idle_rooms(c, before)).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("Unbenutzte Räume suchen: {e:#}");
+                return Vec::new();
+            }
+        };
+        let mut deleted = Vec::new();
+        for (id, name) in idle {
+            if self.live.room_idle_days() != days {
+                break;
+            }
+            match self.rooms.delete_if_idle(id, before).await {
+                Ok(false) => continue,
+                Ok(true) => {
+                    tracing::info!("Raum „{name}“ gelöscht: seit {days} Tagen nicht benutzt");
+                    deleted.push(name);
+                }
+                Err(e) => tracing::warn!("Raum {id} löschen: {e:#}"),
+            }
+        }
+        deleted
     }
 
     /// At most 10 searches per minute and media session.
@@ -124,6 +158,7 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::room::ws::routes())
         .merge(crate::auth::http::routes())
         .merge(crate::web::api_routes())
+        .merge(crate::admin::routes())
         .merge(crate::web::page_routes());
     crate::web::with_csrf(router, &state).with_state(state)
 }

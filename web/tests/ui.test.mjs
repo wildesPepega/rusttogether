@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText } from '../js/ui.js';
+import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText, guestAvatar, Seen } from '../js/ui.js';
 
 test('isLink tells links from search words', () => {
   for (const s of ['https://youtu.be/jNQXAC9IVRw', 'youtube.com/watch?v=jNQXAC9IVRw', 'www.youtube.com/playlist?list=PL1', 'm.youtube.com/shorts/abc', 'http://example.com']) {
@@ -63,4 +63,28 @@ test('waitingText names who holds everyone up', () => {
   assert.equal(waitingText([m(2, 'Anna', 'loading'), m(3, 'Bob', 'buffering')], me, true), 'Bob puffert gerade');
   assert.equal(waitingText([m(2, 'Anna', 'buffering'), m(3, 'Bob', 'buffering')], me, true), 'Anna und Bob puffern gerade');
   assert.equal(waitingText([m(2, 'Anna', 'playing')], me, true), '');
+});
+
+test('guestAvatar is a stable, name-dependent SVG picture', () => {
+  const a = guestAvatar('Anna');
+  assert.ok(a.startsWith('data:image/svg+xml,'));
+  assert.equal(a, guestAvatar('Anna'));
+  assert.equal(a, guestAvatar('  anna '), 'case and spaces do not matter');
+  const svg = decodeURIComponent(a.slice('data:image/svg+xml,'.length));
+  assert.match(svg, /^<svg xmlns="http:\/\/www.w3.org\/2000\/svg"/);
+  assert.doesNotMatch(svg, /Anna|<script|on\w+=/i, 'the name never ends up in the markup');
+  const names = ['Anna', 'Bob', 'Cleo', 'Dora', 'Emil', 'Fritz', 'Gina', 'Hans', 'Ida', 'Jo', 'Kim', 'Lea'];
+  const variants = new Set(names.map(guestAvatar));
+  assert.ok(variants.size >= 8, `only ${variants.size} different pictures`);
+  const colors = new Set(names.map((n) => decodeURIComponent(guestAvatar(n)).match(/fill="(#[0-9a-f]{6})"/)[1]));
+  assert.ok(colors.size >= 4, `only ${colors.size} colors`);
+});
+
+test('Seen reports each key once', () => {
+  const s = new Seen();
+  assert.equal(s.fresh('a'), true);
+  assert.equal(s.fresh('a'), false);
+  assert.equal(s.fresh('b'), true);
+  assert.equal(s.fresh(1), true);
+  assert.equal(s.fresh('1'), false, 'keys compare as strings');
 });

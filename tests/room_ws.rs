@@ -585,3 +585,24 @@ async fn reactions_are_throttled() {
     }
     assert!((1..=6).contains(&got), "{got} reactions got through");
 }
+
+#[tokio::test]
+async fn cleanup_spares_rooms_in_use() {
+    let e = env().await;
+    let id = e.room_id;
+    e.state.db.call(move |c| rusttogether::db::q::touch_room(c, id, 0)).await.unwrap();
+    e.state.live.set_room_idle_days(1);
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    // Simulate a visit longer than the idle period.
+    e.state.db.call(move |c| rusttogether::db::q::touch_room(c, id, 0)).await.unwrap();
+    // someone is inside: never deleted
+    assert!(e.state.sweep_rooms().await.is_empty());
+    // the join counts as use, also after leaving
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let before = rusttogether::util::now_unix() as i64 - 60;
+    let idle = e.state.db.call(move |c| rusttogether::db::q::idle_rooms(c, before)).await.unwrap();
+    assert!(idle.is_empty(), "{idle:?}");
+    assert!(e.state.sweep_rooms().await.is_empty());
+}

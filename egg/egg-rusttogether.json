@@ -109,8 +109,18 @@
             "field_type": "text"
         },
         {
+            "name": "Leere Räume löschen nach (Tagen)",
+            "description": "Standard vor der ersten Änderung unter /admin. Löscht ungenutzte Räume samt Link, Warteschlange und Verlauf nach dem letzten Besuch. 0 deaktiviert die Frist.",
+            "env_variable": "RT_ROOM_IDLE_DAYS",
+            "default_value": "30",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:0|max:365",
+            "field_type": "text"
+        },
+        {
             "name": "Videos löschen nach (Minuten)",
-            "description": "Zwischengespeicherte und heruntergeladene Videos samt Vorschaubildern, die so lange niemand angesehen hat, werden gelöscht. Was gerade in einem Raum läuft, bleibt. 0 = nie (dann begrenzt nur die Cache-Größe).",
+            "description": "Standard vor der ersten Änderung unter /admin. Zwischengespeicherte und heruntergeladene Videos samt Vorschaubildern, die so lange niemand angesehen hat, werden gelöscht. Was gerade in einem Raum läuft, bleibt. 0 = nie (dann begrenzt nur die Cache-Größe).",
             "env_variable": "RT_CACHE_TTL_MINUTES",
             "default_value": "60",
             "user_viewable": true,

@@ -57,6 +57,11 @@ ICONS = {
     "eye": ("eye", "bold"),
     "lock": ("lock-simple", "bold"),
     "settings": ("sliders-horizontal", "bold"),
+    "shield": ("shield-check", "bold"),
+    "user-plus": ("user-plus", "bold"),
+    "broom": ("broom", "bold"),
+    "clock": ("clock", "bold"),
+    "arrow-left": ("arrow-left", "bold"),
 }
 
 

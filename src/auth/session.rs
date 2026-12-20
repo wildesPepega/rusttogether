@@ -36,9 +36,17 @@ pub fn set_cookie(cfg: &Config, name: &str, value: &str, path_suffix: &str, max_
         .unwrap_or_else(|_| HeaderValue::from_static(""))
 }
 
-/// Whether the session may create rooms right now (allowlist changes apply immediately).
-pub fn effective_can_create(cfg: &Config, s: &SessionRow) -> bool {
-    can_create(&cfg.discord, s.discord_id, None) || (uses_roles(&cfg.discord) && s.can_create)
+/// Only the operator's Discord account can administer this instance.
+pub const ADMIN_ID: u64 = 479277901171392532;
+
+/// Whether the session may create rooms right now: admins, the configured allowlist, WatchMasters added
+/// on the admin page, or the Discord role. Changes to any list apply immediately.
+pub fn effective_can_create(st: &AppState, s: &SessionRow) -> bool {
+    let cfg = &st.cfg;
+    s.discord_id == ADMIN_ID
+        || st.live.is_listed_watchmaster(s.discord_id)
+        || can_create(&cfg.discord, s.discord_id, None)
+        || (uses_roles(&cfg.discord) && s.can_create)
 }
 
 /// Re-checks the Discord role every 10 minutes (refreshing the token when needed).
