@@ -1,0 +1,38 @@
+rusttogether – Installation in Pterodactyl
+==========================================
+
+Inhalt dieser ZIP:
+  rusttogether             das Programm (statisches Linux-Binary, x86_64)
+  egg-rusttogether.json    das Egg für das Panel
+  ANLEITUNG.txt            diese Datei
+
+1. Discord-Anwendung anlegen (https://discord.com/developers/applications)
+   - OAuth2 → Client ID und Client Secret notieren.
+   - OAuth2 → Redirects: <Öffentliche URL>/auth/callback eintragen,
+     z. B. https://kino.example.de/auth/callback
+
+2. Egg importieren
+   Admin → Nests → "Import Egg" → egg-rusttogether.json auswählen.
+
+3. Server erstellen
+   - Egg "rusttogether" wählen, eine Port-Zuweisung genügt.
+   - Variablen ausfüllen, mindestens:
+       Öffentliche URL       genau die Adresse aus der Browser-Zeile
+       Discord Client-ID / Client-Secret
+       Erlaubte Discord-IDs  (oder Discord-Server-ID + Rollen-ID)
+   - Die Installation lädt yt-dlp, deno und ffmpeg nach bin/ (dauert etwas).
+
+4. Programm hochladen
+   - Im Dateimanager des Servers diese ZIP ins Hauptverzeichnis hochladen.
+   - Rechtsklick auf die ZIP → "Unarchive"/"Entpacken".
+   - Danach liegt "rusttogether" neben den Ordnern bin/, data/ und cache/.
+     Die ZIP selbst kann gelöscht werden.
+
+5. Server starten
+   Im Log erscheint "rusttogether listening on 0.0.0.0:<Port>".
+   Dann die Öffentliche URL im Browser öffnen und mit Discord anmelden.
+
+Update: Server stoppen, neue ZIP hochladen und entpacken (überschreiben), starten.
+Räume und Links bleiben erhalten (liegen in data/).
+
+Empfohlen: HTTPS über einen Reverse Proxy (Caddy/nginx), siehe README im Repository.
