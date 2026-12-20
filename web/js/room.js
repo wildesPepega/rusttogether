@@ -101,18 +101,44 @@ function pageShell(...children) {
     el('div', { class: 'intro' }), ...children);
 }
 
-function fatal(title, text) {
+/** Ends the visit: no reconnects, no video, no timers. */
+function teardown() {
   st.fatal = true;
-  if (st.ws) st.ws.close();
+  const ws = st.ws;
+  st.ws = null;
+  if (ws) {
+    ws.onclose = null;
+    ws.close(1000);
+  }
   if (st.player) st.player.unload();
+  st.player = null;
   clearInterval(st.pingTimer);
   clearTimeout(st.tokenTimer);
+}
+
+function fatal(title, text) {
+  teardown();
   clear(app).append(pageShell(
     el('section', { class: 'note rose tilt-l center' },
       el('span', { class: 'pin' }),
       el('h2', {}, title),
       text ? el('p', {}, text) : null,
       el('a', { class: 'button primary', href: './' }, 'Zur Startseite'))));
+}
+
+function leaveRoom() {
+  const name = (st.room && st.room.name) || st.roomName;
+  teardown();
+  const watchMaster = st.me && st.me.logged_in;
+  clear(app).append(pageShell(
+    el('section', { class: 'note mint tilt-l center' },
+      el('span', { class: 'pin' }),
+      el('span', { class: 'doodle' }, icon('door')),
+      el('h2', {}, 'Du hast den Raum verlassen'),
+      el('p', {}, name ? `„${name}“ läuft ohne dich weiter. ` : '', 'Mit dem Einladungslink kommst du jederzeit zurück.'),
+      el('div', { class: 'row center-row' },
+        el('button', { class: 'primary', onclick: () => location.reload() }, icon('door'), 'Wieder beitreten'),
+        watchMaster ? el('a', { class: 'button', href: './' }, 'Zu meinen Räumen') : null))));
 }
 
 function nameGate(error) {
@@ -568,6 +594,8 @@ function buildUi() {
   ui.title = el('h1', { class: 'room-title' });
   ui.online = el('span', { class: 'badge online', title: 'Leute im Raum' });
   ui.settingsBtn = el('button', { class: 'round hidden', title: 'Raumeinstellungen', 'aria-label': 'Raumeinstellungen', onclick: openSettings }, icon('settings'));
+  ui.leaveBtn = el('button', { class: 'small leave', title: 'Raum verlassen', 'aria-label': 'Raum verlassen', onclick: leaveRoom },
+    icon('logout'), el('span', { class: 'label' }, 'Verlassen'));
   ui.conn = el('div', { class: 'conn hidden', role: 'status' }, icon('offline'), 'Verbindung verloren – verbinde neu…');
   ui.nowTitle = el('div', { class: 'now-title' });
   ui.nowMeta = el('div', { class: 'now-meta muted' });
@@ -616,8 +644,10 @@ function buildUi() {
   ui.kickDialog = el('dialog', { class: 'kick' });
 
   clear(app).append(el('div', { class: 'room-layout' },
-    el('header', { class: 'topbar' },
-      brand(), ui.title, search.wrap, ui.online, ui.settingsBtn),
+    el('header', { class: 'topbar room-bar' },
+      el('div', { class: 'bar-start' }, brand(), ui.title),
+      search.wrap,
+      el('div', { class: 'bar-end' }, ui.online, ui.settingsBtn, ui.leaveBtn)),
     ui.conn,
     el('div', { class: 'main' },
       el('section', { class: 'stage' },
@@ -993,6 +1023,7 @@ async function syncPlayer(immediate, forceSeek) {
 }
 
 function onKey(ev) {
+  if (st.fatal) return;
   const t = ev.target;
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
   if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;

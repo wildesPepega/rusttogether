@@ -234,6 +234,11 @@ input[type=checkbox] { min-height: 0; width: 1.15rem; height: 1.15rem; accent-co
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .topbar .online { white-space: nowrap; }
+.room-bar { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 620px) minmax(0, 1fr); }
+.bar-start, .bar-end { display: flex; align-items: center; gap: .8rem; min-width: 0; }
+.bar-end { justify-content: flex-end; }
+.room-bar .search { width: 100%; max-width: none; margin: 0; }
+.center-row { justify-content: center; flex-wrap: wrap; }
 .conn {
   align-self: center; display: flex; align-items: center; gap: .5rem;
   padding: .35rem 1rem; font-weight: 600; color: var(--on-pin);
@@ -482,6 +487,10 @@ dialog::backdrop { background: rgba(18, 26, 23, .55); }
 @media (max-width: 640px) {
   .topbar { flex-wrap: wrap; border-radius: 26px; padding: .5rem .7rem; }
   .search { order: 5; flex-basis: 100%; max-width: none; }
+  .room-bar { grid-template-columns: minmax(0, 1fr) auto; row-gap: .5rem; }
+  .room-bar .search { grid-column: 1 / -1; grid-row: 2; }
+  .leave .label { display: none; }
+  button.leave { width: 40px; padding: 0; justify-content: center; }
   .brand .sticker { display: none; }
   h1 { font-size: 1.9rem; }
   .time { font-size: .8rem; margin: 0 .2rem; }
