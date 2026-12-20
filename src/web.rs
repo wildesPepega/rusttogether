@@ -69,11 +69,17 @@ fn csp(st: &AppState) -> String {
     )
 }
 
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
+}
+
 fn page(st: &AppState, file: &str) -> Response {
     let Some(f) = Assets::get(file) else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    let html = String::from_utf8_lossy(&f.data).replace("%BASE%", &format!("{}/", st.cfg.base_path()));
+    let html = String::from_utf8_lossy(&f.data)
+        .replace("%BASE%", &format!("{}/", st.cfg.base_path()))
+        .replace("%APP_NAME%", &escape_html(&st.live.app_name()));
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),

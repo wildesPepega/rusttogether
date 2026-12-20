@@ -12,6 +12,19 @@ pub const KEY_CACHE_TTL: &str = "cache_ttl_minutes";
 pub const KEY_ROOM_IDLE: &str = "room_idle_days";
 pub const KEY_ROOM_CREATION: &str = "room_creation";
 pub const KEY_KLIPY: &str = "klipy_key";
+/// Shown instead of "rusttogether" in the page; empty = the default.
+pub const KEY_APP_NAME: &str = "app_name";
+pub const DEFAULT_APP_NAME: &str = "rusttogether";
+pub const MAX_APP_NAME_CHARS: usize = 40;
+
+/// Trims and joins inner whitespace. `None` for names that are too long or contain control characters.
+pub fn clean_app_name(name: &str) -> Option<String> {
+    if name.chars().any(|c| c.is_control() && !matches!(c, ' ' | '\t')) {
+        return None;
+    }
+    let clean = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    (clean.chars().count() <= MAX_APP_NAME_CHARS).then_some(clean)
+}
 pub const KEY_EMOTE_SETS: &str = "emote_sets";
 /// Comma-separated Discord ids, set by the first-start setup.
 pub const KEY_ADMINS: &str = "admin_ids";
@@ -54,6 +67,8 @@ pub struct TextSettings {
     pub room_creation: RoomCreation,
     pub klipy_key: String,
     pub emote_sets: Vec<crate::emotes::EmoteSource>,
+    /// Empty: `DEFAULT_APP_NAME`.
+    pub app_name: String,
 }
 /// Upper bounds the admin page accepts: one week for videos, one year for rooms.
 pub const MAX_CACHE_TTL_MINUTES: u64 = 7 * 24 * 60;
@@ -83,7 +98,7 @@ fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
 impl LiveSettings {
     /// Database values where present, else the configured defaults.
     pub async fn load(cfg: &Config, db: &Db) -> anyhow::Result<LiveSettings> {
-        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret)) = db
+        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret, app_name)) = db
             .call(|c| {
                 Ok((
                     (
@@ -94,7 +109,12 @@ impl LiveSettings {
                         q::setting(c, KEY_KLIPY)?,
                         q::setting(c, KEY_EMOTE_SETS)?,
                     ),
-                    (q::setting(c, KEY_ADMINS)?, q::setting(c, KEY_DISCORD_ID)?, q::setting(c, KEY_DISCORD_SECRET)?),
+                    (
+                        q::setting(c, KEY_ADMINS)?,
+                        q::setting(c, KEY_DISCORD_ID)?,
+                        q::setting(c, KEY_DISCORD_SECRET)?,
+                        q::setting(c, KEY_APP_NAME)?,
+                    ),
                 ))
             })
             .await?;
@@ -102,6 +122,7 @@ impl LiveSettings {
             room_creation: creation.as_deref().and_then(RoomCreation::parse).unwrap_or(RoomCreation::Watchmasters),
             klipy_key: klipy.unwrap_or_default(),
             emote_sets: sets.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+            app_name: app_name.as_deref().and_then(clean_app_name).unwrap_or_default(),
         };
         let ttl_minutes = stored(ttl, cfg.cache_ttl_secs / 60, MAX_CACHE_TTL_MINUTES.max(cfg.cache_ttl_secs / 60));
         let idle_days = stored(idle, cfg.room_idle_days, MAX_ROOM_IDLE_DAYS.max(cfg.room_idle_days));
@@ -162,6 +183,12 @@ impl LiveSettings {
 
     pub fn text(&self) -> TextSettings {
         self.text.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// The name the page shows: the one from the setup or the admin page, else "rusttogether".
+    pub fn app_name(&self) -> String {
+        let t = self.text.read().unwrap_or_else(|e| e.into_inner());
+        if t.app_name.is_empty() { DEFAULT_APP_NAME.to_string() } else { t.app_name.clone() }
     }
 
     pub fn room_creation(&self) -> RoomCreation {

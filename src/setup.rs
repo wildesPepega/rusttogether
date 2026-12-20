@@ -20,7 +20,7 @@ use crate::app::AppState;
 use crate::auth::session::{CurrentUser, MaybeUser, json_error};
 use crate::db::{Db, q};
 use crate::settings::{
-    KEY_ADMINS, KEY_CACHE_TTL, KEY_DISCORD_ID, KEY_DISCORD_SECRET, KEY_KLIPY, KEY_ROOM_CREATION, KEY_ROOM_IDLE,
+    KEY_ADMINS, KEY_APP_NAME, KEY_CACHE_TTL, KEY_DISCORD_ID, KEY_DISCORD_SECRET, KEY_KLIPY, KEY_ROOM_CREATION, KEY_ROOM_IDLE,
     KEY_SETUP_DONE, MAX_CACHE_TTL_MINUTES, MAX_ROOM_IDLE_DAYS, RoomCreation,
 };
 use crate::util::RateLimiter;
@@ -183,6 +183,7 @@ async fn state_json(st: &AppState, me: Option<&crate::db::SessionRow>) -> Result
             "cache_ttl_minutes": st.live.cache_ttl_secs() / 60,
             "room_idle_days": st.live.room_idle_days(),
             "klipy_key": text.klipy_key,
+            "app_name": text.app_name,
         },
         "limits": { "cache_ttl_minutes": MAX_CACHE_TTL_MINUTES, "room_idle_days": MAX_ROOM_IDLE_DAYS },
     }))
@@ -267,6 +268,8 @@ struct Basics {
     room_idle_days: u64,
     #[serde(default)]
     klipy_key: String,
+    #[serde(default)]
+    app_name: String,
 }
 
 async fn finish(
@@ -298,7 +301,10 @@ async fn finish(
     if !crate::admin::valid_klipy_key(&key) {
         return json_error(StatusCode::BAD_REQUEST, "Der KLIPY-Schlüssel enthält ungültige Zeichen");
     }
-    let (ttl, idle, creation, k) = (b.cache_ttl_minutes, b.room_idle_days, b.room_creation, key.clone());
+    let Some(name) = crate::settings::clean_app_name(&b.app_name) else {
+        return json_error(StatusCode::BAD_REQUEST, "Der Name darf höchstens 40 Zeichen lang sein und nur eine Zeile haben");
+    };
+    let (ttl, idle, creation, k, n) = (b.cache_ttl_minutes, b.room_idle_days, b.room_creation, key.clone(), name.clone());
     if let Err(e) = st
         .db
         .call(move |c| {
@@ -306,6 +312,7 @@ async fn finish(
             q::set_setting(c, KEY_ROOM_IDLE, &idle.to_string())?;
             q::set_setting(c, KEY_ROOM_CREATION, creation.as_str())?;
             q::set_setting(c, KEY_KLIPY, &k)?;
+            q::set_setting(c, KEY_APP_NAME, &n)?;
             q::set_setting(c, KEY_SETUP_DONE, "1")
         })
         .await
@@ -317,6 +324,7 @@ async fn finish(
     st.live.update_text(|t| {
         t.room_creation = creation;
         t.klipy_key = key;
+        t.app_name = name;
     });
     st.setup.set_done(true);
     tracing::info!("Einrichtung abgeschlossen. Admin: {} ({})", me.name, me.discord_id);

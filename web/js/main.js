@@ -1,11 +1,11 @@
-import { brand, el } from './api.js';
+import { appName, brand, el } from './api.js';
 import { lightButtons } from './buttons.js';
 import { monitorServer } from './connection.js';
 import { icon } from './icons.js';
 import { routeFor } from './ui.js';
 
 const base = new URL(document.baseURI);
-const titles = { dashboard: 'rusttogether', room: 'Raum – rusttogether', admin: 'Admin · rusttogether', setup: 'Einrichtung · rusttogether' };
+const titles = { dashboard: '', room: 'Raum – ', admin: 'Admin · ', setup: 'Einrichtung · ' };
 let page;
 let curtain;
 let scene = 0;
@@ -140,7 +140,7 @@ function navigate(url, { push = false, animate = true } = {}) {
     document.getElementById('app').replaceWith(app);
     document.getElementById('toasts').replaceChildren();
     document.body.className = route === 'room' ? 'page-room' : route === 'dashboard' ? 'page-dashboard' : `page-dashboard page-${route}`;
-    document.title = titles[route];
+    document.title = titles[route] + appName();
     window.scrollTo(0, 0);
     if (animate) app.focus({ preventScroll: true });
     const refresh = () => {

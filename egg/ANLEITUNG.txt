@@ -35,14 +35,15 @@ Inhalt dieser ZIP:
    Den Link öffnen und drei Schritte erledigen:
      1. Discord-Anwendung (entfällt, wenn sie im Panel steht)
      2. Mit Discord anmelden und Admin werden
-     3. Grundeinstellungen: wer Räume erstellen darf, Löschfristen, optional GIFs
+     3. Grundeinstellungen: optional ein eigener Name statt "rusttogether",
+        wer Räume erstellen darf, Löschfristen, optional GIFs
    Bis dahin zeigt die Seite allen anderen nur "wird eingerichtet".
    Der Code ändert sich bei jedem Neustart.
 
 6. Verwaltung
    Der Admin erreicht über den Knopf "Admin" (oder /admin) alle Einstellungen,
    die sich ohne Neustart ändern lassen: wer Räume erstellen darf, WatchMaster,
-   7TV-Emotes, KLIPY-GIFs, Löschfristen.
+   7TV-Emotes, KLIPY-GIFs, Löschfristen, Name der Seite.
    Admin vergessen oder neu einrichten: Server stoppen, in der Konsole bzw. per
    Startbefehl einmal "./rusttogether reset-setup" ausführen, dann neu starten.
 

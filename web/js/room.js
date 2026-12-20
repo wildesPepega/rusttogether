@@ -1,4 +1,4 @@
-import { api, el, clear, copyText, toast, brand, confirmDialog, closeDialog, animateEscape, avatar } from './api.js';
+import { api, appName, el, clear, copyText, toast, brand, confirmDialog, closeDialog, animateEscape, avatar } from './api.js';
 import { estimateOffset, expectedPosition, formatTime, decideSync } from './sync.js';
 import { Player, pickCodecs, CATEGORY_NAMES } from './player.js';
 import { icon } from './icons.js';
@@ -908,7 +908,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     const name = (st.room && st.room.name) || st.roomName;
     st.ui.title.textContent = name;
     st.ui.title.title = name;
-    document.title = `${name} – rusttogether`;
+    document.title = `${name} – ${appName()}`;
     st.ui.settingsBtn.classList.toggle('hidden', !st.moderator);
   }
 

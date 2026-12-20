@@ -2,6 +2,7 @@
 import { api, el, clear, toast, brand, copyText, avatar } from './api.js';
 import { icon } from './icons.js';
 import { CREATION } from './admin.js';
+import { footer } from './footer.js';
 
 const CODE_KEY = 'rt_setup_code';
 
@@ -42,7 +43,7 @@ export async function mount(app, { signal }) {
     el('div', { class: 'intro' },
       el('h1', {}, 'Einrichtung'),
       el('p', {}, 'Einmal kurz einrichten, dann geht es los. Danach erreichst du alles Weitere unter Admin.')),
-    body);
+    body, footer());
 
   async function load() {
     if (!code) return codeForm();
@@ -165,10 +166,14 @@ export async function mount(app, { signal }) {
       el('span', {}, title, el('small', { class: 'muted block' }, hint))));
     const number = (name, value, max, unit, hint) => el('label', {}, hint,
       el('span', { class: 'row' }, el('input', { type: 'number', name, min: 0, max, value, required: true }), unit));
+    const appName = el('input', { name: 'app_name', maxlength: 40, autocomplete: 'off', value: st.app_name || '',
+      placeholder: 'rusttogether' });
     const klipy = el('input', { name: 'klipy_key', maxlength: 100, autocomplete: 'off', spellcheck: false, value: st.klipy_key,
       placeholder: 'Optional' });
     const done = el('button', { class: 'primary big', type: 'submit' }, icon('check'), 'Einrichtung abschließen');
     const form = el('form', { class: 'admin-form' },
+      el('label', {}, 'Name der Seite', appName,
+        el('span', { class: 'small muted' }, 'Optional. Ersetzt „rusttogether“ im Logo, im Fenstertitel und im Footer.')),
       el('fieldset', { class: 'plain' }, el('legend', {}, 'Wer darf Räume erstellen?'), ...radios),
       number('cache_ttl_minutes', st.cache_ttl_minutes, s.limits.cache_ttl_minutes, 'Minuten',
         'Ungenutzte Videos löschen nach (0 = nie)'),
@@ -185,6 +190,7 @@ export async function mount(app, { signal }) {
           cache_ttl_minutes: form.elements.cache_ttl_minutes.valueAsNumber,
           room_idle_days: form.elements.room_idle_days.valueAsNumber,
           klipy_key: klipy.value.trim(),
+          app_name: appName.value,
         });
         sessionStorage.removeItem(CODE_KEY);
         toast('Fertig eingerichtet');

@@ -125,6 +125,14 @@ export class Seen {
   }
 }
 
+/** The logo in two colors: "rust" + "together", or a custom name with its last word in the second color. */
+export function brandParts(name) {
+  const n = (name || '').trim();
+  if (!n || n === 'rusttogether') return ['rust', 'together'];
+  const cut = n.lastIndexOf(' ');
+  return cut < 0 ? [n, ''] : [n.slice(0, cut + 1), n.slice(cut + 1)];
+}
+
 /** Only the three application views use client-side navigation. */
 export function routeFor(url, base) {
   if (url.origin !== base.origin || !url.pathname.startsWith(base.pathname)) return null;

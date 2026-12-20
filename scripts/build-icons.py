@@ -22,6 +22,7 @@ ICONS = {
     "gear": ("gear-six", "bold"),
     "sync": ("arrows-clockwise", "bold"),
     "check": ("check", "bold"),
+    "github": ("github-logo", "bold"),
     "dice": ("dice-five", "bold"),
     "up": ("arrow-up", "bold"),
     "down": ("arrow-down", "bold"),

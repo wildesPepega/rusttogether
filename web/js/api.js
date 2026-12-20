@@ -1,7 +1,7 @@
 // Small helpers shared by the pages. All URLs are relative to <base href>.
 
 import { icon } from './icons.js';
-import { guestAvatar } from './ui.js';
+import { guestAvatar, brandParts } from './ui.js';
 
 const reducedMotion = () => window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -139,8 +139,25 @@ export function confirmDialog({ title, text, confirm = 'OK', danger = false, ico
 }
 
 /** The header links home. The same mark on the curtain is purely decorative. */
+/** The name of this site (admin setting), "rusttogether" unless the admin chose another. */
+export function appName() {
+  return document.querySelector('meta[name="app-name"]')?.content || 'rusttogether';
+}
+
+function brandName() {
+  const [a, b] = brandParts(appName());
+  return el('span', { class: 'brand-name' }, el('span', { class: 'a' }, a), el('span', { class: 'b' }, b));
+}
+
 export function brand({ link = true } = {}) {
-  return el(link ? 'a' : 'span', { class: 'brand', href: link ? './' : null },
-    el('span', {}, el('span', { class: 'a' }, 'rust'), el('span', { class: 'b' }, 'together')),
-    el('span', { class: 'sticker' }, 'Kino'));
+  return el(link ? 'a' : 'span', { class: 'brand', href: link ? './' : null }, brandName(), el('span', { class: 'sticker' }, 'Kino'));
+}
+
+/** After the admin renamed the site: update the logo and title without a reload. */
+export function setAppName(name) {
+  const old = appName();
+  document.querySelector('meta[name="app-name"]')?.setAttribute('content', name || 'rusttogether');
+  for (const b of document.querySelectorAll('.brand-name')) b.replaceWith(brandName());
+  for (const n of document.querySelectorAll('.app-name')) n.textContent = appName();
+  document.title = document.title.replace(old, appName());
 }

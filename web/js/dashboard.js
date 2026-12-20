@@ -1,6 +1,6 @@
 import { api, el, clear, copyText, toast, brand, confirmDialog, avatar, leave } from './api.js';
 import { icon } from './icons.js';
-import { openPrivacy } from './privacy.js';
+import { footer } from './footer.js';
 
 const NOTE_COLORS = ['mint', 'peach', 'rose', 'green'];
 
@@ -321,13 +321,6 @@ function publicSection(signal, connection) {
   const timer = setInterval(load, 30000);
   signal.addEventListener('abort', () => clearInterval(timer), { once: true });
   return box;
-}
-
-function footer() {
-  return el('footer', { class: 'footer' },
-    el('p', {}, 'rusttogether · YouTube zusammen schauen'),
-    el('span', { class: 'sticker' }, 'BETA'),
-    el('p', {}, el('button', { class: 'link', type: 'button', onclick: openPrivacy }, 'Datenschutz')));
 }
 
 export async function mount(app, { signal, refresh, connection }) {

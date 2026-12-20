@@ -280,6 +280,10 @@ input[type=checkbox] { min-height: 0; width: 1.15rem; height: 1.15rem; accent-co
 .room-actions { display: flex; gap: .5rem; flex-wrap: wrap; }
 .footer { margin-top: 3rem; text-align: center; color: var(--soft); font-size: .9rem; }
 .footer .sticker { background: var(--pin); color: var(--on-pin); font-size: .8rem; }
+.footer-links { justify-content: center; gap: 1rem; }
+.footer-icon { display: inline-grid; place-items: center; color: var(--ink); border-radius: 50%; padding: .2rem; }
+.footer-icon:hover, .footer-icon:focus-visible { color: var(--petrol); }
+.footer .footer-icon svg { width: 2rem; height: 2rem; }
 
 /* ---------- administration ---------- */
 

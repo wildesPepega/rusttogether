@@ -36,7 +36,8 @@ It is a single Linux binary with the web interface and SQLite built in. It runs 
 - **Rooms.** Every room has an invite link and a 6-character join code. Rooms can be listed publicly, protected with a password (Argon2id) or shared with other room creators.
 - **Moderation.** The owner (and the admin) can kick or ban people, with an optional reason. Bans cover the browser and, if logged in, the Discord account.
 - **Guests need no account.** They type or roll a name. Creating rooms needs a Discord login by default; the admin can change that.
-- **Admin page** (`/admin`). Manage who may create rooms, emote sets, GIFs and cleanup times without a restart.
+- **Admin page** (`/admin`). Manage who may create rooms, emote sets, GIFs, cleanup times and the site name without a restart.
+- **Your own name.** Optionally replace "rusttogether" in the logo, the window title and the footer with a name of your choice.
 - **Fallback download.** If a video cannot be streamed, a download button fetches it to the server first.
 - **Console in Log4j style** (`[12:00:00] [Room/INFO]: …`), also written to `logs/latest.log`.
 
@@ -124,7 +125,7 @@ The setup has three steps:
 
 1. **Discord application.** It shows the redirect URL to enter in the Discord Developer Portal. If client ID and secret are not configured yet, enter them here; they are stored in the database. If they come from the configuration, this step only shows them and they cannot be changed here.
 2. **Admin.** Log in with Discord and make that account the admin. The admin gets the admin page (`/admin`), may always create rooms, skips room passwords and can moderate every room.
-3. **Basic settings.** Who may create rooms, after how many minutes unused videos are deleted, after how many days empty rooms are deleted, and an optional KLIPY key for GIFs. All of it can be changed later on the admin page.
+3. **Basic settings.** An optional site name (replaces "rusttogether" in the logo, window title and footer), who may create rooms, after how many minutes unused videos are deleted, after how many days empty rooms are deleted, and an optional KLIPY key for GIFs. All of it can be changed later on the admin page.
 
 To run the setup again (for example to choose a different admin):
 
@@ -143,7 +144,7 @@ Every setting has an environment variable and a command-line flag with the same 
 4. **TOML file** given with `--config FILE` or `RT_CONFIG=FILE`. Keys are the `RT_` variable names in lower case without the prefix: `public_url = "https://watch.example.com"`.
 5. **Defaults**
 
-Empty values count as "not set". `./rusttogether --help` lists all flags with German descriptions. The cleanup times, the room-creation policy and the KLIPY key are set during the setup and on the admin page; values stored there win over the configuration.
+Empty values count as "not set". `./rusttogether --help` lists all flags with German descriptions. The site name, the cleanup times, the room-creation policy and the KLIPY key are set during the setup and on the admin page; values stored there win over the configuration.
 
 ### Network
 

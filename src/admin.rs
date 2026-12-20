@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::auth::session::{CurrentUser, json_error};
 use crate::db::q;
-use crate::settings::{KEY_EMOTE_SETS, KEY_KLIPY, KEY_ROOM_CREATION, MAX_EMOTE_SETS, RoomCreation, KEY_CACHE_TTL, KEY_ROOM_IDLE, MAX_CACHE_TTL_MINUTES, MAX_ROOM_IDLE_DAYS};
+use crate::settings::{KEY_APP_NAME, KEY_EMOTE_SETS, KEY_KLIPY, KEY_ROOM_CREATION, MAX_EMOTE_SETS, RoomCreation, KEY_CACHE_TTL, KEY_ROOM_IDLE, MAX_CACHE_TTL_MINUTES, MAX_ROOM_IDLE_DAYS};
 use crate::util::now_unix;
 
 pub fn routes() -> Router<AppState> {
@@ -114,6 +114,7 @@ async fn payload(st: &AppState) -> anyhow::Result<Value> {
             "room_idle_days": st.live.room_idle_days(),
             "room_creation": text.room_creation,
             "klipy_key": text.klipy_key,
+            "app_name": text.app_name,
         },
         "emote_sets": text.emote_sets,
         "limits": { "cache_ttl_minutes": MAX_CACHE_TTL_MINUTES, "room_idle_days": MAX_ROOM_IDLE_DAYS },
@@ -195,6 +196,8 @@ struct UpdateSettings {
     room_creation: Option<RoomCreation>,
     /// Empty turns GIFs off.
     klipy_key: Option<String>,
+    /// Empty: "rusttogether".
+    app_name: Option<String>,
 }
 
 /// KLIPY app keys: letters, digits, `-` and `_`, at most 100 characters (they end up in the page).
@@ -209,6 +212,7 @@ async fn store_text(st: &AppState) -> anyhow::Result<()> {
         .call(move |c| {
             q::set_setting(c, KEY_ROOM_CREATION, t.room_creation.as_str())?;
             q::set_setting(c, KEY_KLIPY, &t.klipy_key)?;
+            q::set_setting(c, KEY_APP_NAME, &t.app_name)?;
             q::set_setting(c, KEY_EMOTE_SETS, &sets)
         })
         .await
@@ -267,9 +271,20 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
     if key.is_some_and(|k| !valid_klipy_key(k)) {
         return json_error(StatusCode::BAD_REQUEST, "Der KLIPY-Schlüssel enthält ungültige Zeichen");
     }
-    if body.room_creation.is_some() || key.is_some() {
+    let name = match body.app_name.as_deref().map(crate::settings::clean_app_name) {
+        Some(None) => return json_error(StatusCode::BAD_REQUEST, "Der Name darf höchstens 40 Zeichen lang sein und nur eine Zeile haben"),
+        Some(Some(n)) => Some(n),
+        None => None,
+    };
+    if body.room_creation.is_some() || key.is_some() || name.is_some() {
         let (creation, key) = (body.room_creation, key.map(str::to_string));
+        if let Some(n) = &name {
+            tracing::info!("Name der Seite: {}", if n.is_empty() { crate::settings::DEFAULT_APP_NAME } else { n });
+        }
         st.live.update_text(|t| {
+            if let Some(n) = name {
+                t.app_name = n;
+            }
             if let Some(c) = creation {
                 t.room_creation = c;
             }

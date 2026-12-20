@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText, guestAvatar, SearchQueue, Seen, routeFor } from '../js/ui.js';
+import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText, guestAvatar, SearchQueue, Seen, routeFor, brandParts } from '../js/ui.js';
 
 test('isLink tells links from search words', () => {
   for (const s of ['https://youtu.be/jNQXAC9IVRw', 'youtube.com/watch?v=jNQXAC9IVRw', 'www.youtube.com/playlist?list=PL1', 'm.youtube.com/shorts/abc', 'http://example.com']) {
@@ -118,4 +118,11 @@ test('soft navigation stays under the configured base and leaves OAuth and exter
   for (const path of ['auth/login?next=r/Ab', 'https://else.test/watch/admin', '/admin', 'r/', 'r/a/b', 'r/a%2Fb', 'api/me']) {
     assert.equal(route(path), null, path);
   }
+});
+
+test('brandParts colors the last word of a custom name', () => {
+  assert.deepEqual(brandParts('rusttogether'), ['rust', 'together']);
+  assert.deepEqual(brandParts('Kino'), ['Kino', '']);
+  assert.deepEqual(brandParts('Paulas Kino Abend'), ['Paulas Kino ', 'Abend']);
+  assert.deepEqual(brandParts(''), ['rust', 'together']);
 });

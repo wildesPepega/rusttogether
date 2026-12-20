@@ -1,0 +1,16 @@
+// Page footer: name of the site, privacy notice and a link to the source code.
+import { appName, el } from './api.js';
+import { icon } from './icons.js';
+import { openPrivacy } from './privacy.js';
+
+export const REPO_URL = 'https://github.com/wildesPepega/rusttogether';
+
+export function footer() {
+  return el('footer', { class: 'footer' },
+    el('p', {}, el('span', { class: 'app-name' }, appName()), ' · YouTube zusammen schauen'),
+    el('span', { class: 'sticker' }, 'BETA'),
+    el('p', { class: 'row footer-links' },
+      el('button', { class: 'link', type: 'button', onclick: openPrivacy }, 'Datenschutz'),
+      el('a', { class: 'footer-icon', href: REPO_URL, target: '_blank', rel: 'noopener', title: 'Quellcode auf GitHub',
+        'aria-label': 'Quellcode auf GitHub' }, icon('github'))));
+}

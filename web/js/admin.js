@@ -1,4 +1,5 @@
-import { animateEscape, api, avatar, brand, clear, closeDialog, confirmDialog, el, leave, toast } from './api.js';
+import { animateEscape, api, avatar, brand, clear, closeDialog, confirmDialog, el, leave, setAppName, toast } from './api.js';
+import { footer } from './footer.js';
 import { icon } from './icons.js';
 
 function card(color, symbol, title, ...content) {
@@ -187,6 +188,25 @@ function gifs({ settings }) {
       + 'Er steht sichtbar in der Seite, weil Browser KLIPY direkt fragen müssen. Ein Proxy über diesen Server ist laut KLIPY nicht erlaubt.'));
 }
 
+function siteName({ settings }) {
+  const name = el('input', { name: 'app_name', maxlength: 40, autocomplete: 'off', value: settings.app_name, placeholder: 'rusttogether' });
+  const save = el('button', { class: 'primary', type: 'submit' }, icon('check'), 'Speichern');
+  const form = el('form', { class: 'admin-form' }, el('label', {}, 'Name', name), save);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      const result = await api('api/admin/settings', { method: 'PATCH', body: { app_name: name.value } });
+      name.value = result.settings.app_name;
+      setAppName(name.value);
+      toast('Gespeichert');
+    } catch (e) { toast(e.message, { kind: 'error' }); }
+    finally { save.disabled = false; }
+  });
+  return card('peach', 'pencil', 'Name der Seite', form,
+    el('p', { class: 'small muted' }, 'Ersetzt „rusttogether“ im Logo, im Fenstertitel und im Footer. Leer lassen für den Standard.'));
+}
+
 function emotes(data) {
   const input = el('input', { name: 'source', maxlength: 200, required: true, autocomplete: 'off',
     placeholder: 'https://7tv.app/users/… oder /emote-sets/…' });
@@ -227,7 +247,7 @@ function emotes(data) {
 async function fill(container, read = api) {
   try {
     const data = await read('api/admin');
-    clear(container).append(watchmasters(data), rooms(data), cleanup(data), emotes(data), gifs(data));
+    clear(container).append(watchmasters(data), rooms(data), cleanup(data), siteName(data), emotes(data), gifs(data));
   } catch (e) {
     clear(container).append(el('p', { class: 'error center' }, e.message));
   }
@@ -237,7 +257,7 @@ export function mount(app, { connection }) {
   const header = el('header', { class: 'topbar' }, brand(), el('span', { class: 'spacer' }),
     el('a', { class: 'button small', href: './' }, icon('arrow-left'), 'Räume'));
   const grid = el('main', { class: 'admin-grid' });
-  clear(app).append(header, el('h1', {}, 'Verwaltung'), grid);
+  clear(app).append(header, el('h1', {}, 'Verwaltung'), grid, footer());
   return fill(grid, connection.read);
 }
 

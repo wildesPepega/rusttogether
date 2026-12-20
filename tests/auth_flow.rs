@@ -774,7 +774,7 @@ async fn a_new_server_sends_everybody_to_the_setup() {
     // admin: whoever logs in with Discord and claims it
     let admin_uri = with_code(&e, "/api/setup/admin");
     assert_eq!(call(&e, "POST", &admin_uri, None, Some(ORIGIN), None).await.status, StatusCode::UNAUTHORIZED);
-    let finish = json!({"room_creation": "discord", "cache_ttl_minutes": 120, "room_idle_days": 7, "klipy_key": ""});
+    let finish = json!({"room_creation": "discord", "cache_ttl_minutes": 120, "room_idle_days": 7, "klipy_key": "", "app_name": " Kino   Abend "});
     let session = login(&e).await;
     assert_eq!(
         call(&e, "POST", &with_code(&e, "/api/setup/finish"), Some(&session), Some(ORIGIN), Some(finish.clone())).await.status,
@@ -786,7 +786,13 @@ async fn a_new_server_sends_everybody_to_the_setup() {
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
     assert_eq!(r.json()["admin"]["id"], ADMIN);
 
-    for bad in [json!({"room_creation": "alle"}), json!({"cache_ttl_minutes": 999999}), json!({"klipy_key": "<x>"}), json!({"x": 1})] {
+    for bad in [
+        json!({"room_creation": "alle"}),
+        json!({"cache_ttl_minutes": 999999}),
+        json!({"klipy_key": "<x>"}),
+        json!({"app_name": "x".repeat(41)}),
+        json!({"x": 1}),
+    ] {
         let mut body = finish.clone();
         body.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
         let r = call(&e, "POST", &with_code(&e, "/api/setup/finish"), Some(&session), Some(ORIGIN), Some(body)).await;
@@ -796,7 +802,9 @@ async fn a_new_server_sends_everybody_to_the_setup() {
     assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
 
     // done: normal pages, settings applied, admin rights, setup closed
-    assert_eq!(call(&e, "GET", "/", None, None, None).await.status, StatusCode::OK);
+    let page = call(&e, "GET", "/", None, None, None).await;
+    assert_eq!(page.status, StatusCode::OK);
+    assert!(String::from_utf8_lossy(&page.body).contains("<title>Kino Abend</title>"));
     assert_eq!(e.state.live.room_creation().as_str(), "discord");
     assert_eq!(e.state.live.cache_ttl_secs(), 7200);
     assert_eq!(e.state.live.room_idle_days(), 7);
@@ -876,4 +884,33 @@ async fn setup_can_be_opened_again_while_running() {
     // the stored state agrees after a restart
     let again = AppState::new(e.state.cfg.clone(), e.state.db.clone(), Overrides::default()).await.unwrap();
     assert!(!again.setup.done());
+}
+
+#[tokio::test]
+async fn the_app_name_replaces_rusttogether() {
+    let e = env(&[], ADMIN).await;
+    let html = |r: &Resp| String::from_utf8_lossy(&r.body).to_string();
+    let page = call(&e, "GET", "/", None, None, None).await;
+    assert!(html(&page).contains("<title>rusttogether</title>"));
+    assert!(html(&page).contains(r#"<meta name="app-name" content="rusttogether">"#));
+    assert!(!html(&page).contains("%APP_NAME%"));
+    let admin = login(&e).await;
+    let set = |v: Value| call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({ "app_name": v })));
+    let r = set(json!("  Paulas <Kino> & \"Co\"  ")).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", html(&r));
+    assert_eq!(r.json()["settings"]["app_name"], "Paulas <Kino> & \"Co\"");
+    for path in ["/", "/admin", "/r/abc"] {
+        let body = html(&call(&e, "GET", path, Some(&admin), None, None).await);
+        assert!(body.contains("Paulas &lt;Kino&gt; &amp; &quot;Co&quot;"), "{path}: escaped name in title and meta");
+        assert!(!body.contains("<Kino>"), "{path}");
+    }
+    assert!(html(&call(&e, "GET", "/admin", Some(&admin), None, None).await).contains("<title>Admin · Paulas"));
+    for bad in [json!("x".repeat(41)), json!("a\u{7}b"), json!("zwei\nZeilen")] {
+        assert_eq!(set(bad.clone()).await.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // stored, and empty goes back to the default
+    let again = AppState::new(e.state.cfg.clone(), e.state.db.clone(), Overrides::default()).await.unwrap();
+    assert_eq!(again.live.app_name(), "Paulas <Kino> & \"Co\"");
+    assert_eq!(set(json!("")).await.json()["settings"]["app_name"], "");
+    assert!(html(&call(&e, "GET", "/", None, None, None).await).contains("<title>rusttogether</title>"));
 }
