@@ -41,6 +41,8 @@ pub fn component(target: &str) -> &str {
         "Web"
     } else if starts("db") {
         "DB"
+    } else if starts("setup") {
+        "Setup"
     } else {
         "Server"
     }
@@ -52,6 +54,7 @@ const GRAY: &str = "\x1b[90m";
 fn component_color(component: &str) -> &'static str {
     match component {
         "Server" => "\x1b[96m",                        // cyan
+        "Setup" => "\x1b[93m",                         // yellow
         "Room" => "\x1b[94m",                          // blue
         "Chat" => "\x1b[95m",                          // magenta
         "Media" | "Download" | "yt-dlp" => "\x1b[36m", // teal
@@ -143,8 +146,9 @@ fn console_ansi() -> bool {
 
 /// Installs console logging and, with `file_dir`, `latest.log` there (after rotating the old one).
 /// `RUST_LOG` sets the levels (default `info`).
-pub fn init(file_dir: Option<&Path>, keep_days: u64) {
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+/// `filter` is a `RUST_LOG`-style directive such as `info` or `info,rusttogether=debug`.
+pub fn init(file_dir: Option<&Path>, keep_days: u64, filter: &str) {
+    let filter = tracing_subscriber::EnvFilter::try_new(filter).unwrap_or_else(|_| "info".into());
     let console = tracing_subscriber::fmt::layer().event_format(Log4j { ansi: console_ansi() }).with_writer(std::io::stdout);
     let mut file_error = None;
     let file = file_dir.and_then(|dir| {

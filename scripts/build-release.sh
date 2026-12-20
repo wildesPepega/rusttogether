@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Baut das statische Linux-Binary (musl), legt es mit dem Egg in dist/ ab und
-# erzeugt deploy/ (Binary, Egg, Anleitung) plus rusttogether-pterodactyl.zip daraus.
+# Baut das statische Linux-Binary (musl), legt es mit dem Egg in dist/ ab und erzeugt:
+#   deploy/ + rusttogether-pterodactyl.zip     (Binary, Egg, Anleitung) für Pterodactyl
+#   rusttogether-linux-x86_64.tar.gz           (Binary, .env.example, install-tools.sh, systemd-Unit, README) für Linux
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -13,7 +14,7 @@ cp "target/$TARGET/release/rusttogether" dist/rusttogether
 cp egg/egg-rusttogether.json dist/egg-rusttogether.json
 file dist/rusttogether
 
-rm -rf deploy rusttogether-pterodactyl.zip
+rm -rf deploy rusttogether-pterodactyl.zip rusttogether-linux-x86_64.tar.gz
 mkdir -p deploy
 cp dist/rusttogether dist/egg-rusttogether.json egg/ANLEITUNG.txt deploy/
 chmod 755 deploy/rusttogether
@@ -29,4 +30,13 @@ with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         with open(path, "rb") as f:
             z.writestr(info, f.read())
 PY
-ls -lh deploy/ rusttogether-pterodactyl.zip
+
+# natives Paket: ein Ordner rusttogether/ zum Entpacken, z. B. nach /opt
+NATIVE=dist/native/rusttogether
+rm -rf dist/native
+mkdir -p "$NATIVE"
+cp dist/rusttogether .env.example README.md scripts/install-tools.sh contrib/rusttogether.service "$NATIVE/"
+chmod 755 "$NATIVE/rusttogether" "$NATIVE/install-tools.sh"
+tar -C dist/native --owner=0 --group=0 -czf rusttogether-linux-x86_64.tar.gz rusttogether
+
+ls -lh deploy/ rusttogether-pterodactyl.zip rusttogether-linux-x86_64.tar.gz

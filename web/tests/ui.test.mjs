@@ -112,6 +112,8 @@ test('soft navigation stays under the configured base and leaves OAuth and exter
   const route = (path) => routeFor(new URL(path, base), new URL(base));
   assert.equal(route('./'), 'dashboard');
   assert.equal(route('admin'), 'admin');
+  assert.equal(route('setup'), 'setup');
+  assert.equal(route('setup?code=AB'), 'setup');
   assert.equal(route('r/Ab_C-42'), 'room');
   for (const path of ['auth/login?next=r/Ab', 'https://else.test/watch/admin', '/admin', 'r/', 'r/a/b', 'r/a%2Fb', 'api/me']) {
     assert.equal(route(path), null, path);

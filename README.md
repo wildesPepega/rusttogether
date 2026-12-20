@@ -1,70 +1,249 @@
 # rusttogether
 
-Gemeinsam YouTube schauen – synchron, werbefrei und mit SponsorBlock.
+A self-hosted server for watching YouTube together: one shared, synchronized player per room, a chat, a shared queue and SponsorBlock, without YouTube ads.
 
-- Der Server holt die Videos per **yt-dlp** und reicht sie als DASH-Stream an alle im Raum weiter. Jeder Browser wählt Codec und Qualität selbst; Daten, die einmal geladen wurden, liegen im gemeinsamen Cache und werden nicht noch einmal bei YouTube abgerufen.
-- **Alle im Raum steuern**: Abspielen, Pause, Spulen, Warteschlange (auch Playlists), Verlauf. **YouTube-Suche** oben in der Leiste – Begriff eingeben oder Link einfügen.
-- **Chat mit Profilbildern und 7TV-Emotes** (globale Emotes plus beliebige Emote-Sets, z. B. das deines Twitch-Kanals). Zeiten wie `1:23` oder `1:02:03` werden zu Knöpfen, die das Video für alle dorthin spulen. Optional **GIFs über KLIPY** (siehe Abschnitt 5). Wie in der Gästeliste siehst du das Discord-Profilbild oder ein automatisch erzeugtes Gästebild. Ereignisse wie „X ist beigetreten“ stehen getrennt davon im Tab **Log**.
-- **Player** mit Zahnrad-Menü für die Auflösung. Ein Klick ins Bild startet oder pausiert das Video für alle. Ein Doppelklick wechselt ins Vollbild. Beim Verlassen des Raums oder beim Wechsel zur Startseite klingt dein Ton sanft aus. Die Bedienelemente blenden sich beim Abspielen nach kurzer Zeit aus. Die Zeitleiste zeigt **Kapitel** und beim Überfahren ein **Vorschaubild**. Im Zahnrad-Menü lassen sich **Untertitel** einschalten (echte Untertitel und YouTubes automatische Untertitel in der Originalsprache; die Wahl gilt nur für dich). Wo der Browser es kann, löst der Knopf neben dem Vollbild das Video als **Bild-in-Bild** heraus; in Firefox geht das über den Knopf, den Firefox selbst am Video anzeigt.
-- **Emote-Reaktionen**: Ein Klick auf den Smiley im Player lässt ein Emote bei allen kurz übers Bild fliegen – auch im Vollbild.
-- **Wer lädt noch?** Der Player zeigt „Warte auf Anna…“ bzw. „Anna puffert gerade“, im Tab „Gäste“ steht der Zustand jeder Person.
-- **SponsorBlock** überspringt Sponsor-Abschnitte für alle gleichzeitig, mit „Rückgängig“. Kategorien stellt der Raumbesitzer ein.
-- **Räume erstellen** dürfen standardmäßig nur freigeschaltete Personen, die **WatchMaster** (Login mit Discord). Unter **Admin** lässt sich das auf alle mit Discord-Login oder auf alle ohne Login erweitern. Ohne Login gehört der Raum dem Browser (Cookie `rt_guest`). Gehen die Browserdaten verloren, kann nur noch der Admin den Raum verwalten.
-- **Räume finden**: Jeder Raum hat einen 6-stelligen **Joincode**, mit dem man auf der Startseite ohne Link beitritt. Wahlweise steht ein Raum in der **öffentlichen Raumliste** auf der Startseite und/oder hat ein **Passwort** (Argon2id-gehasht). Raumbesitzer und Admin brauchen das Passwort nicht. Nach 10 falschen Versuchen in 10 Minuten sperrt der Server die IP kurz.
-- **Rauswerfen und Bannen** mit optionalem Grund, den die betroffene Person sieht. Ein Bann gilt für den Browser und, falls angemeldet, das Discord-Konto, übersteht Neustarts und lässt sich in den Raumeinstellungen wieder aufheben.
-- **Räume teilen**: Ein Raum kann **für alle WatchMaster sichtbar** geschaltet werden; sie sehen ihn dann auf ihrer Startseite, verwalten kann ihn nur der Besitzer. **Gäste** geben einen Namen ein oder würfeln einen. Unter dem Namensfeld können sie sich optional mit Discord anmelden und kehren danach in denselben Raum zurück. Unter **Gäste** erscheinen Discord-Profilbilder oder farbige Gesichter passend zum Namen.
-- Lässt sich ein Video nicht streamen, gibt es einen Knopf **„Herunterladen“** mit Fortschrittsbalken; danach läuft es aus der lokalen Datei.
-- Unter **Admin** lassen sich WatchMaster und Löschfristen ohne Neustart verwalten. Standardmäßig räumt der Server ungenutzte Videos nach einer Stunde und leere Räume nach 30 Tagen auf.
-- **Konsole im Log4J-Stil** (`[12:00:00] [Room/INFO]: …`), zusätzlich in `logs/latest.log`; ältere Logs werden gepackt.
+> **The whole user interface is in German.** Buttons, messages, the setup wizard, the admin page and the server console are German. This README is in English.
 
-Ein einzelnes, statisch gelinktes Linux-Binary (Weboberfläche eingebaut, SQLite eingebaut). Dazu braucht es nur `yt-dlp`, eine JavaScript-Laufzeit für yt-dlp (`deno`) und `ffmpeg` – das Pterodactyl-Egg installiert alle drei.
+It is a single Linux binary with the web interface and SQLite built in. It runs natively on any Linux machine or as a [Pterodactyl](https://pterodactyl.io) server.
 
-## 1. Discord-Anwendung anlegen
+## Contents
 
-1. <https://discord.com/developers/applications> → **New Application**.
-2. **OAuth2** → **Client ID** und **Client Secret** notieren.
-3. **OAuth2 → Redirects**: `<RT_PUBLIC_URL>/auth/callback` eintragen, z. B. `https://kino.example.de/auth/callback`.
-4. Nur das Discord-Konto `479277901171392532` hat Zugriff auf **Admin** und darf immer Räume erstellen. Die ID ist in `src/auth/session.rs` als `ADMIN_ID` festgelegt. Für eine andere Betreiberin oder einen anderen Betreiber vor dem Build anpassen.
-5. Für zusätzliche WatchMaster kannst du diese Möglichkeiten kombinieren.
-   - **Admin** – Discord-ID unter `/admin` eingeben oder ein kürzlich angemeldetes Konto auswählen. Die Änderung gilt sofort für bestehende Sitzungen. Bei bereits geöffneter Startseite einmal neu laden.
-   - **Liste**: Discord-IDs in `RT_ALLOWED_USER_IDS` (Discord → Einstellungen → Erweitert → Entwicklermodus, dann Rechtsklick auf die Person → „ID kopieren“).
-   - **Rolle**: `RT_GUILD_ID` (Server-ID) und `RT_ROLE_ID` (Rollen-ID). Beim Login wird dann zusätzlich die Berechtigung `guilds.members.read` abgefragt; die Rolle wird alle 10 Minuten neu geprüft.
+1. [Features](#features)
+2. [How it works](#how-it-works)
+3. [Requirements](#requirements)
+4. [Quick start (Linux, without Pterodactyl)](#quick-start-linux-without-pterodactyl)
+5. [Running on Pterodactyl](#running-on-pterodactyl)
+6. [First start: the setup](#first-start-the-setup)
+7. [Configuration](#configuration)
+8. [Discord application and room permissions](#discord-application-and-room-permissions)
+9. [Reverse proxy (HTTPS)](#reverse-proxy-https)
+10. [When YouTube blocks the server](#when-youtube-blocks-the-server)
+11. [Emotes, GIFs and subtitles](#emotes-gifs-and-subtitles)
+12. [Housekeeping and logs](#housekeeping-and-logs)
+13. [Files and folders](#files-and-folders)
+14. [Commands](#commands)
+15. [Updating](#updating)
+16. [Privacy and third-party services](#privacy-and-third-party-services)
+17. [Development](#development)
 
-Ein Bot ist nicht nötig.
+## Features
 
-## 2. Pterodactyl
+- **Synchronized playback.** Everyone in a room can play, pause, seek and skip. The player shows who is still loading or buffering.
+- **Search and queue.** Search YouTube from the top bar or paste a link (videos and playlists). The room keeps a queue and a history.
+- **SponsorBlock.** Sponsor segments are skipped for everyone at once, with an undo button. The room owner picks the categories.
+- **Player.** Quality menu, chapters, preview thumbnails on the timeline, subtitles (including YouTube's automatic ones), picture-in-picture, fullscreen and flying emote reactions.
+- **Chat.** Profile pictures, [7TV](https://7tv.app) emotes (global emotes plus any emote sets) and optional GIFs via [KLIPY](https://klipy.com). Timestamps like `1:23` become buttons that seek the video for everyone.
+- **Rooms.** Every room has an invite link and a 6-character join code. Rooms can be listed publicly, protected with a password (Argon2id) or shared with other room creators.
+- **Moderation.** The owner (and the admin) can kick or ban people, with an optional reason. Bans cover the browser and, if logged in, the Discord account.
+- **Guests need no account.** They type or roll a name. Creating rooms needs a Discord login by default; the admin can change that.
+- **Admin page** (`/admin`). Manage who may create rooms, emote sets, GIFs and cleanup times without a restart.
+- **Fallback download.** If a video cannot be streamed, a download button fetches it to the server first.
+- **Console in Log4j style** (`[12:00:00] [Room/INFO]: …`), also written to `logs/latest.log`.
 
-1. **Egg importieren**: Admin → Nests → *Import Egg* → `dist/egg-rusttogether.json`.
-2. **Server erstellen** mit diesem Egg. Eine Port-Zuweisung (Allocation) genügt; der Server lauscht automatisch auf `SERVER_PORT`.
-3. **Variablen** ausfüllen – mindestens:
-   - `RT_PUBLIC_URL` – die Adresse **genau so, wie sie im Browser steht** (Schema, Host, ggf. Port und Unterpfad). Sie wird für Einladungslinks, den Discord-Login und als Herkunftsprüfung (CSRF) verwendet; passt sie nicht, schlagen Anmeldung und Raumverwaltung fehl.
-   - `RT_DISCORD_CLIENT_ID`, `RT_DISCORD_CLIENT_SECRET`
-   - Optional sind `RT_ALLOWED_USER_IDS` und die Kombination aus `RT_GUILD_ID` und `RT_ROLE_ID`.
-4. Die Installation lädt `yt-dlp`, `deno` und `ffmpeg` nach `bin/`.
-5. **Binary hochladen**: `dist/rusttogether` per Dateimanager oder SFTP ins Hauptverzeichnis des Servers legen (neben `bin/`, `data/`, `cache/`). Ausführbar machen ist nicht nötig, das erledigt der Start.
-6. **Starten**. Bei jedem Start aktualisiert sich yt-dlp selbst (`yt-dlp -U`), zusätzlich einmal täglich im laufenden Betrieb.
+## How it works
 
-Ordner im Server:
+- The server resolves videos with **yt-dlp** and serves them to the browsers as a **DASH stream** through its own cache. Each browser picks codec and quality itself. Parts that one person loaded are not fetched from YouTube again.
+- Rooms are actors on the server. Browsers talk to them over a WebSocket (`/ws/…`); the server is the clock everyone follows.
+- **Discord OAuth2** is the only login. No bot is needed.
+- State lives in **SQLite** (`data/rusttogether.db`): rooms, queues, sessions, bans and the admin settings.
 
-| Pfad | Inhalt |
-|------|--------|
-| `rusttogether` | das hochgeladene Binary |
-| `bin/` | yt-dlp, deno, ffmpeg (werden bei „Reinstall“ neu geladen) |
-| `data/` | Datenbank (Räume, Warteschlangen, Sitzungen) und `secret.key` – **sichern** |
-| `cache/` | Video-Cache, Downloads, Vorschaubilder (`thumbs/`, `storyboards/`) und Emotes, begrenzt durch `RT_CACHE_MAX_GB` und `RT_CACHE_TTL_MINUTES` – darf gelöscht werden |
-| `logs/` | `latest.log` und gepackte ältere Logs (`2026-12-20-1.log.gz`) |
+Helper programs the server calls:
 
-Für ein Update den Server stoppen, `data/` sichern, das neue Binary hochladen und starten. Beim Wechsel auf Datenbankschema 3 beginnt die Frist für bestehende Räume mit der Umstellung, da ältere Versionen keine Besuchszeiten erfasst haben.
+| Program | Used for | Required |
+|---------|----------|----------|
+| `yt-dlp` | Finding and loading videos, search, subtitles | yes |
+| `deno` or `node` | JavaScript runtime that yt-dlp needs for YouTube | yes |
+| `ffmpeg` | The fallback download only | recommended |
 
-## 3. Reverse Proxy (HTTPS)
+## Requirements
 
-Empfohlen ist ein Reverse Proxy mit HTTPS vor dem Pterodactyl-Port. WebSockets (`/ws/…`) müssen durchgereicht werden. Die Client-IP (`X-Forwarded-For`) wird nur für die Begrenzung von Beitritten genutzt.
+- Linux. The release binary (x86_64) is static (musl) and needs no libraries. On other architectures such as aarch64, build from source; `install-tools.sh` supports x86_64 and aarch64.
+- `yt-dlp`, `deno` (or `node`) and `ffmpeg`. `install-tools.sh` downloads all three into `bin/` without root, and the Pterodactyl egg does the same.
+- A Discord application (free, takes two minutes, see [below](#discord-application-and-room-permissions)).
+- For use beyond your own machine: a domain or public IP, ideally behind a [reverse proxy with HTTPS](#reverse-proxy-https).
+
+## Quick start (Linux, without Pterodactyl)
+
+1. **Get the program.** Either build the release bundle with `scripts/build-release.sh`, which produces `rusttogether-linux-x86_64.tar.gz`, or build from source with `cargo build --release` (Rust 1.88 or newer; the binary is then `target/release/rusttogether`).
+
+2. **Unpack and install the helper programs.**
+
+   ```sh
+   tar -xzf rusttogether-linux-x86_64.tar.gz      # creates ./rusttogether/
+   cd rusttogether
+   ./install-tools.sh                             # yt-dlp, deno, ffmpeg into ./bin (run again to update)
+   ```
+
+   If `yt-dlp`, `ffmpeg` and `deno` or `node` are already installed system-wide, you can skip `install-tools.sh`. The server uses `bin/` first and then the `PATH`.
+
+3. **Configure.** Copy the example and set at least the public address:
+
+   ```sh
+   cp .env.example .env
+   # edit .env: RT_PUBLIC_URL=https://watch.example.com
+   ```
+
+   Every setting can also be a flag: `./rusttogether --public-url https://watch.example.com --port 8080`. See [Configuration](#configuration).
+
+4. **Start.**
+
+   ```sh
+   ./rusttogether
+   ```
+
+   The console prints a setup link. Open it and finish the [setup](#first-start-the-setup).
+
+To keep it running, use the example systemd unit `rusttogether.service` from the bundle (or `contrib/rusttogether.service` in the repository). It expects the folder at `/opt/rusttogether` and a system user `rusttogether`; the steps are in the file. Under systemd the setup link is in `journalctl -u rusttogether`.
+
+Trying it locally needs no configuration at all: `./rusttogether` listens on port 8080 and assumes `http://localhost:8080`. It then warns that the public address is not set.
+
+## Running on Pterodactyl
+
+1. **Import the egg.** Admin area → Nests → *Import Egg* → `egg-rusttogether.json` (from `deploy/` or `dist/` after `scripts/build-release.sh`).
+2. **Create a server** with that egg. One port allocation is enough; the server listens on `SERVER_PORT` automatically.
+3. **Fill in the variables.** Only the **public URL** is required: the exact address people will type into the browser. Discord client ID and secret are optional there; you can also enter them during the setup.
+4. The installation downloads `yt-dlp`, `deno` and `ffmpeg` into `bin/`.
+5. **Upload the program.** Upload `rusttogether-pterodactyl.zip` with the file manager into the server's main folder and unpack it there. `rusttogether` must end up next to `bin/`, `data/` and `cache/`.
+6. **Start the server.** The console shows the setup link (see the next section). yt-dlp updates itself at every start and once a day while running.
+
+`deploy/ANLEITUNG.txt` contains the same steps in German for the people who run the panel.
+
+## First start: the setup
+
+Until the setup is finished, the server shows every visitor only a "being set up" page. On every start without a finished setup, the console prints a one-time link:
+
+```
+[12:00:00] [Setup/WARN]: Der Server ist noch nicht eingerichtet.
+[12:00:00] [Setup/WARN]: Öffne diesen Link im Browser: https://watch.example.com/setup?code=ABCD-EFGH-JKLM
+[12:00:00] [Setup/WARN]: Einrichtungscode: ABCD-EFGH-JKLM (gilt bis zum nächsten Neustart)
+```
+
+The code changes at every start. Wrong codes are rate-limited per IP. Opening `/setup` without the code asks for it.
+
+The setup has three steps:
+
+1. **Discord application.** It shows the redirect URL to enter in the Discord Developer Portal. If client ID and secret are not configured yet, enter them here; they are stored in the database. If they come from the configuration, this step only shows them and they cannot be changed here.
+2. **Admin.** Log in with Discord and make that account the admin. The admin gets the admin page (`/admin`), may always create rooms, skips room passwords and can moderate every room.
+3. **Basic settings.** Who may create rooms, after how many minutes unused videos are deleted, after how many days empty rooms are deleted, and an optional KLIPY key for GIFs. All of it can be changed later on the admin page.
+
+To run the setup again (for example to choose a different admin):
+
+- **Pterodactyl or a terminal:** type `reset-setup` into the console of the running server. The setup link appears right away. `setup` prints the current link again.
+- **systemd or a stopped server:** run `./rusttogether reset-setup` in the server folder, then start the server.
+
+Resetting removes the admin and asks for the basic settings again. Rooms, sessions and other settings stay.
+
+## Configuration
+
+Every setting has an environment variable and a command-line flag with the same meaning. Sources, strongest first:
+
+1. **Command-line flags**, e.g. `--public-url https://watch.example.com`
+2. **Environment variables**, e.g. `RT_PUBLIC_URL=…` (Pterodactyl variables are environment variables)
+3. **`.env` file** in the current folder, or the file given with `--env-file`
+4. **TOML file** given with `--config FILE` or `RT_CONFIG=FILE`. Keys are the `RT_` variable names in lower case without the prefix: `public_url = "https://watch.example.com"`.
+5. **Defaults**
+
+Empty values count as "not set". `./rusttogether --help` lists all flags with German descriptions. The cleanup times, the room-creation policy and the KLIPY key are set during the setup and on the admin page; values stored there win over the configuration.
+
+### Network
+
+| Variable | Flag | Default | Meaning |
+|----------|------|---------|---------|
+| `RT_PUBLIC_URL` | `--public-url` | `http://localhost:<port>` | The address exactly as in the browser (scheme, host, port, sub-path). Used for invite links, the Discord login and the CSRF origin check. If it does not match, logins and room management fail. |
+| `RT_BIND` | `--bind` | `0.0.0.0:<port>` | Address and port to listen on |
+| `SERVER_PORT` | `--port` | `8080` | Port used when `RT_BIND` is empty. Pterodactyl sets it. |
+
+### Discord
+
+| Variable | Flag | Default | Meaning |
+|----------|------|---------|---------|
+| `RT_DISCORD_CLIENT_ID` | `--discord-client-id` | empty (setup) | Client ID of the Discord application |
+| `RT_DISCORD_CLIENT_SECRET` | `--discord-client-secret` | empty (setup) | Client secret. Prefer `.env` over the command line, where other users can see it. |
+| `RT_ALLOWED_USER_IDS` | `--allowed-user-ids` | empty | Discord user IDs that may always create rooms, separated by commas or spaces |
+| `RT_GUILD_ID` | `--guild-id` | empty | Discord server whose role allows creating rooms (together with `RT_ROLE_ID`) |
+| `RT_ROLE_ID` | `--role-id` | empty | That role's ID |
+
+### Storage and video
+
+| Variable | Flag | Default | Meaning |
+|----------|------|---------|---------|
+| `RT_DATA_DIR` | `--data-dir` | `data` | Database and secret key. Back this up. |
+| `RT_CACHE_DIR` | `--cache-dir` | `cache` | Video cache, downloads, thumbnails, subtitles, emotes. Safe to delete. |
+| `RT_CACHE_MAX_GB` | `--cache-max-gb` | `20` | Maximum cache size in GB |
+| `RT_CACHE_TTL_MINUTES` | `--cache-ttl-minutes` | `60` | Delete videos nobody watched for this long (`0` = never). Setup and admin page override it. |
+| `RT_ROOM_IDLE_DAYS` | `--room-idle-days` | `30` | Delete empty rooms after this many days (`0` = never). Setup and admin page override it. |
+| `RT_MAX_HEIGHT` | `--max-height` | `1080` | Highest offered resolution in lines |
+| `RT_SPONSORBLOCK_CATEGORIES` | `--sponsorblock-categories` | `sponsor,selfpromo,interaction` | SponsorBlock categories of new rooms |
+
+### Helper programs
+
+| Variable | Flag | Default | Meaning |
+|----------|------|---------|---------|
+| `RT_YTDLP` | `--ytdlp` | `bin/yt-dlp`, else `yt-dlp` from `PATH` | yt-dlp |
+| `RT_JS_RUNTIME` | `--js-runtime` | `deno:bin/deno`, else `deno` or `node` from `PATH` | JavaScript runtime for yt-dlp (`--js-runtimes` syntax, e.g. `node`) |
+| `RT_FFMPEG` | `--ffmpeg` | `bin/ffmpeg`, else `ffmpeg` from `PATH` | ffmpeg |
+| `RT_YTDLP_COOKIES` | `--ytdlp-cookies` | empty | `cookies.txt` for yt-dlp, see [blocking](#when-youtube-blocks-the-server) |
+| `RT_YTDLP_EXTRA_ARGS` | `--ytdlp-extra-args` | empty | Extra yt-dlp arguments |
+
+At start the console says which helper programs it uses and warns about missing ones.
+
+### Chat, security, logs
+
+| Variable | Flag | Default | Meaning |
+|----------|------|---------|---------|
+| `RT_EMOTES` | `--emotes` | `true` | 7TV emotes in the chat |
+| `RT_7TV_EMOTE_SETS` | `--7tv-emote-sets` | empty | Fixed 7TV emote-set IDs, comma-separated. More can be added on the admin page. |
+| `RT_SECRET` | `--secret` | generated into `data/secret.key` | Key that signs media tokens |
+| `RT_LOG_DIR` | `--log-dir` | `logs` | Folder for `latest.log` and archives |
+| `RT_LOG_KEEP_DAYS` | `--log-keep-days` | `14` | Keep packed logs this many days (`0` = forever) |
+| `RT_LOG_CHAT` | `--log-chat` | `true` | Write chat messages to the console and the log |
+| `RUST_LOG` | `--log-level` | `info` | `error`, `warn`, `info`, `debug` or a filter like `info,rusttogether::room=debug` |
+
+`NO_COLOR=1` turns off console colors.
+
+### Advanced (hidden from `--help`)
+
+These exist for tests and unusual setups. Normally leave them alone.
+
+| Variable | Flag | Default |
+|----------|------|---------|
+| `RT_DISCORD_API_BASE` | `--discord-api-base` | `https://discord.com/api/v10` |
+| `RT_DISCORD_AUTHORIZE_URL` | `--discord-authorize-url` | `https://discord.com/oauth2/authorize` |
+| `RT_SPONSORBLOCK_API` | `--sponsorblock-api` | `https://sponsor.ajay.app` |
+| `RT_7TV_API` | `--7tv-api` | `https://7tv.io/v3` |
+| `RT_7TV_CDN` | `--7tv-cdn` | `https://cdn.7tv.app` |
+
+## Discord application and room permissions
+
+1. Open <https://discord.com/developers/applications> and choose **New Application**.
+2. Under **OAuth2 → Redirects**, add `<public URL>/auth/callback`, e.g. `https://watch.example.com/auth/callback`. The setup shows this exact URL.
+3. Copy the **Client ID** and the **Client Secret** (OAuth2 → *Reset Secret*). Put them into the configuration or enter them during the setup.
+
+**Who may create rooms** is chosen during the setup and on the admin page:
+
+| Setting | Who may create rooms |
+|---------|----------------------|
+| Only WatchMasters (default) | The admin, plus the accounts allowed below |
+| Everyone with Discord login | Every logged-in Discord account |
+| Everyone | Also visitors without login. Their rooms belong to the browser (cookie `rt_guest`). |
+
+With "Only WatchMasters", these ways add room creators and can be combined:
+
+- **Admin page:** enter a Discord user ID or pick a recently logged-in account. Applies at once.
+- **`RT_ALLOWED_USER_IDS`:** a fixed list. In Discord, turn on Developer Mode (Settings → Advanced), then right-click a person → *Copy User ID*.
+- **Discord role:** `RT_GUILD_ID` and `RT_ROLE_ID`. The login then also asks for the `guilds.members.read` permission; the role is checked again every 10 minutes.
+
+Losing the permission keeps existing rooms.
+
+## Reverse proxy (HTTPS)
+
+Put a reverse proxy with HTTPS in front of the server. It must pass WebSockets (`/ws/…`). The client IP from `X-Forwarded-For` is used for rate limits only.
 
 **Caddy**
 
 ```caddy
-kino.example.de {
-    reverse_proxy 10.0.0.5:25565
+watch.example.com {
+    reverse_proxy 127.0.0.1:8080
 }
 ```
 
@@ -73,11 +252,11 @@ kino.example.de {
 ```nginx
 server {
     listen 443 ssl http2;
-    server_name kino.example.de;
+    server_name watch.example.com;
     # ssl_certificate …
 
     location / {
-        proxy_pass http://10.0.0.5:25565;
+        proxy_pass http://127.0.0.1:8080;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade;
@@ -88,113 +267,106 @@ server {
     }
 }
 
-# im http-Block:
+# in the http block:
 map $http_upgrade $connection_upgrade {
     default upgrade;
     ''      close;
 }
 ```
 
-Läuft die Seite unter einem **Unterpfad** (z. B. `https://example.de/kino/`), trägst du diesen in `RT_PUBLIC_URL` ein und lässt den Proxy das Präfix entfernen (nginx: `location /kino/ { proxy_pass http://10.0.0.5:25565/; … }`).
+**Sub-path** (e.g. `https://example.com/watch/`): put the sub-path into `RT_PUBLIC_URL` and let the proxy strip it (nginx: `location /watch/ { proxy_pass http://127.0.0.1:8080/; … }`).
 
-## 4. Wenn YouTube blockt
+## When YouTube blocks the server
 
-YouTube sperrt Rechenzentrums-IPs gelegentlich („Sign in to confirm you're not a bot“). Dann helfen:
+YouTube sometimes blocks data-center IPs ("Sign in to confirm you're not a bot"). Things that help:
 
-- **Cookies**: Mit einem Browser-Add-on (z. B. „Get cookies.txt LOCALLY“) eine `cookies.txt` eines (Zweit-)Google-Kontos exportieren, ins Hauptverzeichnis hochladen und `RT_YTDLP_COOKIES=cookies.txt` setzen.
-- **Andere Clients**: `RT_YTDLP_EXTRA_ARGS`, z. B. `--extractor-args "youtube:player_client=default,mweb"`.
-- yt-dlp aktuell halten (passiert beim Start automatisch).
+- **Cookies.** Export a `cookies.txt` of a (secondary) Google account with a browser add-on such as "Get cookies.txt LOCALLY", put it into the server folder and set `RT_YTDLP_COOKIES=cookies.txt`.
+- **Other clients.** `RT_YTDLP_EXTRA_ARGS`, e.g. `--extractor-args "youtube:player_client=default,mweb"`.
+- **A current yt-dlp.** The bundled one updates itself at start and daily. A yt-dlp from your distribution's packages cannot update itself; update it with the package manager or run `install-tools.sh`.
 
-Videos, die YouTube nur noch über sein eigenes Protokoll ausliefert, zeigen „Dieses Video kann gerade nicht gestreamt werden“ und den Knopf **Herunterladen**.
+Videos that YouTube only serves through its own protocol show "Dieses Video kann gerade nicht gestreamt werden" and a **Herunterladen** (download) button.
 
-## 5. Emotes, GIFs, Aufräumen, Logs
+## Emotes, GIFs and subtitles
 
-**7TV-Emotes**: Die globalen 7TV-Emotes sind immer dabei. Weitere Sets fügst du unter **Admin → 7TV-Emotes** ohne Neustart hinzu: Link eines 7TV-Profils (`https://7tv.app/users/<ID>`, folgt immer dem gerade aktiven Set dieser Person) oder eines Emote-Sets einfügen, höchstens 20 Einträge. Fest eingestellte Sets trägst du in `RT_7TV_EMOTE_SETS` ein, durch Komma getrennt. Die ID eines Sets findest du auf <https://7tv.app>: Kanal oder Set öffnen, die Adresse lautet dann `https://7tv.app/emote-sets/<ID>`. Gibt es einen Namen in mehreren Sets, gewinnt das zuerst genannte Set, danach die globalen. Der Server lädt die Listen alle 6 Stunden neu und speichert die Bilder in `cache/emotes/`; die Browser laden Emotes nur über den Server, nicht direkt bei 7TV. Im Chat ergänzt die Tab-Taste Emote-Namen, der Smiley-Knopf öffnet die Auswahl. Twitch-eigene Emotes sind nicht dabei – dafür bräuchte es Twitch-API-Schlüssel.
+- **7TV emotes.** The global 7TV emotes are always there. Add emote sets on the admin page (a 7TV profile link follows that person's active set; up to 20 entries) or fixed ones in `RT_7TV_EMOTE_SETS`. The server reloads the lists every 6 hours and serves the images itself from `cache/emotes/`, so browsers never contact 7TV. In the chat, Tab completes emote names.
+- **GIFs (KLIPY).** Enter an app key from the KLIPY partner area during the setup or on the admin page; empty turns GIFs off. KLIPY's terms forbid proxying, so the **browser** calls KLIPY directly (`api.klipy.com`, images from `*.klipy.com`). The key is visible in the page, and the Content-Security-Policy allows these hosts only while a key is set. The chat accepts GIF URLs from `https://…klipy.com` only.
+- **Subtitles** come from YouTube through the server and are cached in `cache/subs/`.
 
-**GIFs (KLIPY)**: Unter **Admin → GIFs im Chat** den App-Key aus dem KLIPY-Partnerbereich eintragen; leer schaltet GIFs aus. KLIPYs Bedingungen verbieten einen Proxy über den eigenen Server. Deshalb fragt der **Browser** KLIPY direkt (`api.klipy.com`, Bilder von `*.klipy.com`), der Schlüssel steht sichtbar in der Seite, und die Content-Security-Policy öffnet diese Adressen nur, solange ein Schlüssel eingetragen ist. KLIPY sieht dabei IP-Adresse und Suchbegriffe; darüber informiert der **Datenschutz**-Knopf im Footer und in der GIF-Auswahl. Ein Testschlüssel schafft 100 Anfragen pro Stunde. Der Server lässt im Chat nur GIF-Adressen von `https://…klipy.com` zu.
+## Housekeeping and logs
 
-**Untertitel** holt der Server bei YouTube und speichert sie in `cache/subs/`; sie werden wie Vorschaubilder nach `RT_CACHE_TTL_MINUTES` gelöscht.
+- **Videos.** Every minute the server deletes cached videos, downloads, thumbnails and subtitles that nobody watched for the cache time (default 60 minutes). The video currently playing in an occupied room stays. With `0`, only the size limit `RT_CACHE_MAX_GB` applies.
+- **Rooms.** At start and then hourly the server deletes rooms that were empty longer than the room time (default 30 days). The time starts at creation and again when the last person leaves. **Deleting a room also deletes its invite link, queue and history.**
+- **Logs.** The console shows lines like `[20:15:41] [Room/INFO]: [Filmabend] Anna ist beigetreten`, colored by source. The same lines without colors go to `logs/latest.log`. At start, the previous log is packed to `logs/<date>-<n>.log.gz`; archives older than `RT_LOG_KEEP_DAYS` are deleted.
 
-**Aufräumen**: Jede Minute löscht der Server Videos (gestreamte Abschnitte und Downloads) und Vorschaubilder (auch die der Zeitleiste), die länger als `RT_CACHE_TTL_MINUTES` (Standard 60) niemand angesehen hat. Das Video, das in einem Raum mit Leuten gerade läuft, bleibt. Wird ein gelöschtes Video wieder abgespielt, lädt der Server es neu von YouTube. Bei `0` bleibt nur die Größenbegrenzung durch `RT_CACHE_MAX_GB`.
+## Files and folders
 
-Beim Start und danach stündlich sucht der Server nach leeren Räumen, die länger als `RT_ROOM_IDLE_DAYS` (Standard 30) ungenutzt sind. Die Frist beginnt bei der Erstellung und erneut, wenn die letzte Person geht. **Die Löschung entfernt auch den Einladungslink, die Warteschlange und den Verlauf.** Mit `0` bleiben Räume dauerhaft erhalten.
+All paths are relative to the folder the server is started in.
 
-Unter **Admin → Automatisch aufräumen** lassen sich die Fristen unabhängig voneinander ändern (Videos bis 10.080 Minuten, Räume bis 365 Tage). Jede dort geänderte Frist wird in SQLite gespeichert und hat auch nach dem Neustart Vorrang vor dem entsprechenden Wert aus der Serverkonfiguration.
+| Path | Content |
+|------|---------|
+| `rusttogether` | The program |
+| `.env` | Your configuration (optional) |
+| `bin/` | yt-dlp, deno, ffmpeg from `install-tools.sh` or the egg |
+| `data/` | `rusttogether.db` (rooms, sessions, bans, settings, the Discord app from the setup) and `secret.key`. **Back this up**; it contains secrets. |
+| `cache/` | Video cache and other downloaded media. Safe to delete. |
+| `logs/` | `latest.log` and packed older logs |
 
-**Logs**: Die Konsole zeigt Zeilen wie
+## Commands
 
-```
-[20:15:03] [Server/INFO]: rusttogether listening on 0.0.0.0:25565
-[20:15:41] [Room/INFO]: [Filmabend] Anna ist beigetreten
-[20:16:02] [Chat/INFO]: [Filmabend] <Anna> moin
-[20:17:10] [yt-dlp/WARN]: …
-```
+| Command | What it does |
+|---------|--------------|
+| `rusttogether` or `rusttogether serve` | Start the server |
+| `rusttogether reset-setup` | Reset the setup for the next start (admin and basic settings) |
+| `rusttogether create-room --owner <discord-id> --name "Movie night"` | Create a room and print its invite link |
+| `rusttogether --help` | All flags and commands |
 
-In Pterodactyl und im Terminal sind die Uhrzeiten grau und die Quellen farblich markiert, etwa **Server** in Cyan, **Room** in Blau und **Chat** in Magenta. **INFO** erscheint grün. Bei Warnungen ist auch der Meldungstext gelb, bei Fehlern rot. Mit `NO_COLOR=1` schaltest du die Farben aus.
+All commands accept the configuration flags and read `.env`. While the server runs, its console accepts `setup` (print the setup link) and `reset-setup` (start the setup again).
 
-Dieselben Zeilen landen ohne Farben in `logs/latest.log`. Beim Start wird die alte `latest.log` zu `logs/<Datum>-<n>.log.gz` gepackt. Archive älter als `RT_LOG_KEEP_DAYS` werden gelöscht. Chatnachrichten schreibt der Server nur mit, solange `RT_LOG_CHAT` an ist.
+## Updating
 
-## 6. Alle Einstellungen
+Stop the server, back up `data/`, replace the `rusttogether` binary (on Pterodactyl: upload and unpack the new zip) and start again. The database is migrated automatically.
 
-Alle Werte kommen aus Umgebungsvariablen (im Egg: Variablen). Optional zusätzlich eine TOML-Datei über `RT_CONFIG=pfad` oder `--config pfad`; Schlüssel ohne `RT_`-Präfix in Kleinbuchstaben (`public_url = "…"`), Umgebungsvariablen haben Vorrang. Leere Werte zählen als nicht gesetzt.
+Servers from before the setup wizard existed show the setup once after the update, because the admin account is now stored in the database. Rooms and settings stay.
 
-| Variable | Standard | Bedeutung |
-|----------|----------|-----------|
-| `RT_PUBLIC_URL` | – (Pflicht) | Öffentliche Adresse, exakt wie im Browser |
-| `RT_DISCORD_CLIENT_ID` | – | Client-ID der Discord-Anwendung |
-| `RT_DISCORD_CLIENT_SECRET` | – | Client-Secret der Discord-Anwendung |
-| `RT_ALLOWED_USER_IDS` | leer | Discord-IDs mit Erstell-Recht, durch Komma/Leerzeichen getrennt |
-| `RT_GUILD_ID`, `RT_ROLE_ID` | leer | Alternativ: Rolle auf einem Discord-Server |
-| `RT_BIND` | `0.0.0.0:$SERVER_PORT` (sonst `:8080`) | Adresse, auf der der Server lauscht |
-| `RT_CACHE_MAX_GB` | `20` | Maximale Cache-Größe in GB |
-| `RT_ROOM_IDLE_DAYS` | `30` | Leere Räume nach so vielen Tagen ohne Besuch löschen (`0` = nie) |
-| `RT_CACHE_TTL_MINUTES` | `60` | Videos und Vorschaubilder löschen, die so lange niemand angesehen hat (`0` = nie) |
-| `RT_MAX_HEIGHT` | `1080` | Höchste angebotene Auflösung |
-| `RT_SPONSORBLOCK_CATEGORIES` | `sponsor,selfpromo,interaction` | Standard-Kategorien neuer Räume |
-| `RT_YTDLP_COOKIES` | leer | Pfad zu einer `cookies.txt` |
-| `RT_YTDLP_EXTRA_ARGS` | leer | Zusätzliche yt-dlp-Argumente |
-| `RT_SECRET` | leer (→ `data/secret.key`) | Schlüssel für Medien-Tokens |
-| `RT_YTDLP` | `bin/yt-dlp` | Pfad zu yt-dlp |
-| `RT_JS_RUNTIME` | `deno:bin/deno` | JS-Laufzeit für yt-dlp (`--js-runtimes`), z. B. `node` |
-| `RT_FFMPEG` | `bin/ffmpeg` | Pfad zu ffmpeg (nur für Downloads) |
-| `RT_DATA_DIR` | `data` | Datenbank und Schlüssel |
-| `RT_CACHE_DIR` | `cache` | Video-Cache und Downloads |
-| `RT_SPONSORBLOCK_API` | `https://sponsor.ajay.app` | SponsorBlock-Server |
-| `RT_EMOTES` | `true` | 7TV-Emotes im Chat |
-| `RT_7TV_EMOTE_SETS` | leer | Weitere 7TV-Emote-Set-IDs, durch Komma getrennt |
-| `RT_7TV_API`, `RT_7TV_CDN` | `https://7tv.io/v3`, `https://cdn.7tv.app` | 7TV-Server |
-| `RUST_LOG` | `info` | Log-Level, z. B. `info,rusttogether::room=debug` |
-| `RT_LOG_DIR` | `logs` | Ordner für `latest.log` und Archive |
-| `RT_LOG_KEEP_DAYS` | `14` | Gepackte Logs so viele Tage behalten (`0` = immer) |
-| `RT_LOG_CHAT` | `true` | Chatnachrichten ins Log schreiben |
+## Privacy and third-party services
 
-## 7. Bedienung
+- **YouTube** (videos, search, subtitles) and **SponsorBlock** are contacted by the server only, never by the browsers.
+- **Discord** handles the login. Profile pictures are loaded through the server (`/avatar/…`).
+- **7TV** is contacted by the server only.
+- **KLIPY** is contacted by the browsers directly, and only when a KLIPY key is set. KLIPY then sees IP addresses and search terms. The **Datenschutz** (privacy) button in the footer and in the GIF picker explains this to visitors.
+- Cookies: `rt_session` (login), `rt_oauth` (during the login only), `rt_guest` (rooms created without login). No tracking, no analytics.
 
-Beim Wechsel zwischen Startseite, Raum und Verwaltung schließt und öffnet sich ein Theatervorhang. Die Seite bleibt geladen, auch beim erneuten Beitritt. Bei reduzierter Bewegung im Betriebssystem entfällt die Animation. Die Anmeldung über Discord führt weiterhin zu Discord und zurück.
-
-- **Startseite** (`/`): Räume erstellen (je nach Admin-Einstellung mit oder ohne Login), eigene Räume verwalten (Link kopieren oder erneuern, Joincode kopieren oder erneuern, Passwort setzen oder entfernen, öffentlich listen, löschen), mit **Joincode beitreten** und die **öffentlichen Räume**. Unten im Footer steht der **Datenschutz**-Hinweis.
-- **Admin** (`/admin`) – wer Räume erstellen darf, WatchMaster hinzufügen, Notizen bearbeiten und Freigaben entfernen, 7TV-Emotes, KLIPY-Schlüssel, Löschfristen. Wer eine Freigabe verliert, behält bestehende Räume. Rechte aus der Serverkonfiguration oder Discord-Rolle gelten unabhängig davon weiter. Im Raum öffnet der Schild-Knopf die Verwaltung als Dialog. Video und Chat bleiben verbunden. Unter **Gäste** markiert ein grünes Admin-Abzeichen das angemeldete Admin-Konto. Die Krone zeigt weiterhin den Raumbesitzer.
-- **Raum** (`/r/<link>`): oben suchen oder einen YouTube-Link bzw. eine Playlist einfügen, Treffer mit **Einreihen** in die Liste legen. Rechts die Tabs Liste, Chat, Log, Gäste, Verlauf. Tastatur: Leertaste (Pause), ←/→ (±5 s), `f` (Vollbild), `p` (Bild-in-Bild), `m` (stumm), `/` (Suche). Lautstärke und Auflösung (Zahnrad im Player) gelten nur für dich.
-- **Einreihen** ist wieder möglich, sobald der letzte Eintrag für das Video aus der Warteschlange in die Wiedergabe wechselt oder entfernt wird. Die Suchergebnisse bleiben dabei offen.
-- **Raumbesitzer**: Einstellungen (Regler-Symbol: Einladungslink, Joincode, öffentliche Liste, Sichtbarkeit für andere WatchMaster, Passwort, Bannliste mit **Entbannen**, SponsorBlock-Kategorien). Unter **Gäste** wirft der Knopf neben einer Person sie raus, mit optionalem Grund und wahlweise als Bann. Der Admin kann das in jedem Raum. Ein neuer Einladungslink geht über **Link erneuern**; wer im Raum bleibt, bekommt ihn automatisch.
-- **Bei einem Serverneustart** schließt sich auf bereits geöffneten Seiten der Vorhang. Lass die Seite offen. Sobald der Server wieder erreichbar ist, kehrst du automatisch zur bisherigen Ansicht zurück. Im Raum bleiben Tab und Chatentwurf erhalten. Videos stehen nach einem Neustart an der zuletzt gespeicherten Position auf Pause.
-- Auf der Server-Konsole legt `./rusttogether create-room --owner <discord-id> --name "Filmabend"` einen Raum an und gibt den Einladungslink aus.
-
-## 8. Entwicklung
+## Development
 
 ```sh
-cargo test                    # Rust-Tests
-node --test web/tests/        # Tests des Browser-Codes (Sync, Chat, Oberfläche)
+cargo test                                    # Rust tests
+node --test web/tests/                        # browser code tests
 cargo clippy --all-targets -- -D warnings
 
-# lokal starten (yt-dlp und ffmpeg aus dem System, node als JS-Laufzeit)
-RT_PUBLIC_URL=http://localhost:8080 RT_JS_RUNTIME=node RT_YTDLP=$(which yt-dlp) RT_FFMPEG=$(which ffmpeg) \
-RT_DISCORD_CLIENT_ID=x RT_DISCORD_CLIENT_SECRET=x cargo run -- serve
-cargo run -- create-room --owner 1 --name Test   # gleiche Variablen; gibt den Einladungslink aus
+# local server: tools from PATH, no configuration needed
+cargo run
+cargo run -- --port 9000 --log-level debug
 
-scripts/build-release.sh      # statisches Binary + Egg nach dist/ (braucht cargo-zigbuild und zig)
-python3 -I egg/build-egg.py   # Egg aus egg/install.sh neu erzeugen
-python3 -I scripts/build-icons.py <@phosphor-icons/core>/assets   # web/js/icons.js neu erzeugen
+scripts/build-release.sh      # static binary, egg, Pterodactyl zip and Linux tarball (needs cargo-zigbuild and zig)
+python3 -I egg/build-egg.py   # regenerate the egg from egg/install.sh
+python3 -I scripts/build-icons.py <@phosphor-icons/core>/assets   # regenerate web/js/icons.js
 ```
 
-Aufbau: `src/media/` (yt-dlp-Auflösung, Index-Probing, DASH-Manifest, Chunk-Cache, Download-Weg), `src/room/` (Raum-Actor, WebSocket-Protokoll, Sync- und Skip-Logik), `src/auth/` (Discord-OAuth, Sitzungen), `src/web.rs` (REST-API, Seiten), `src/emotes.rs` (7TV), `src/logging.rs` (Konsole und Logdateien), `web/` (Oberfläche). Fremdes in `web/vendor/` umfasst shaka-player (Apache-2.0), Three.js (MIT), die Schrift Fredoka (OFL-1.1) und Phosphor Icons (MIT, als `web/js/icons.js`).
+Layout:
+
+| Path | Content |
+|------|---------|
+| `src/config.rs` | All settings (`OPTIONS`), their sources and defaults |
+| `src/setup.rs` | First-start setup: one-time code, gate, `/api/setup` |
+| `src/media/` | yt-dlp, DASH manifest, chunk cache, downloads |
+| `src/room/` | Room actor, WebSocket protocol, sync and SponsorBlock logic |
+| `src/auth/` | Discord OAuth and sessions |
+| `src/admin.rs`, `src/settings.rs` | Admin page API and settings that change at runtime |
+| `src/web.rs` | REST API and pages |
+| `src/emotes.rs` | 7TV |
+| `src/logging.rs` | Console and log files |
+| `web/` | The (German) web interface, embedded into the binary |
+| `egg/` | Pterodactyl egg and its install script |
+| `tests/` | Integration tests, including a check that this README and `.env.example` list every setting |
+
+Third-party code in `web/vendor/`: shaka-player (Apache-2.0), Three.js (MIT), the Fredoka font (OFL-1.1) and Phosphor Icons (MIT, as `web/js/icons.js`).

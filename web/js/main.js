@@ -5,7 +5,7 @@ import { icon } from './icons.js';
 import { routeFor } from './ui.js';
 
 const base = new URL(document.baseURI);
-const titles = { dashboard: 'rusttogether', room: 'Raum – rusttogether', admin: 'Admin · rusttogether' };
+const titles = { dashboard: 'rusttogether', room: 'Raum – rusttogether', admin: 'Admin · rusttogether', setup: 'Einrichtung · rusttogether' };
 let page;
 let curtain;
 let scene = 0;
@@ -14,6 +14,7 @@ let shakaScript;
 function loadPage(route) {
   if (route === 'dashboard') return import('./dashboard.js');
   if (route === 'admin') return import('./admin.js');
+  if (route === 'setup') return import('./setup.js');
   // A direct room visit already includes the player. Load it once on a soft visit.
   if (!window.shaka && !shakaScript) {
     shakaScript = new Promise((resolve) => {
@@ -138,7 +139,7 @@ function navigate(url, { push = false, animate = true } = {}) {
       el('p', { class: 'muted center', role: 'status' }, 'Lädt…'));
     document.getElementById('app').replaceWith(app);
     document.getElementById('toasts').replaceChildren();
-    document.body.className = route === 'room' ? 'page-room' : route === 'admin' ? 'page-dashboard page-admin' : 'page-dashboard';
+    document.body.className = route === 'room' ? 'page-room' : route === 'dashboard' ? 'page-dashboard' : `page-dashboard page-${route}`;
     document.title = titles[route];
     window.scrollTo(0, 0);
     if (animate) app.focus({ preventScroll: true });

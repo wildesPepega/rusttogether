@@ -75,8 +75,9 @@ async fn send_and_close(mut socket: WebSocket, msg: ServerMsg) {
 }
 
 /// Owners and the admin never need the room password.
-pub(crate) fn skips_password(room: &RoomRow, discord: Option<u64>, guest: Option<&str>) -> bool {
-    discord.is_some_and(|d| d == crate::auth::session::ADMIN_ID || (d == room.owner_id && d != 0))
+pub(crate) fn skips_password(room: &RoomRow, discord: Option<u64>, guest: Option<&str>, admin: bool) -> bool {
+    admin
+        || discord.is_some_and(|d| d == room.owner_id && d != 0)
         || (room.owner_guest.is_some() && room.owner_guest.as_deref() == guest)
 }
 
@@ -104,8 +105,9 @@ async fn run_socket(
     if !valid_client_id(&client_id) || tab_id.len() > 64 {
         return send_and_close(socket, ServerMsg::Error { message: "Ungültige Client-ID".into() }).await;
     }
+    let admin = discord.as_ref().is_some_and(|d| st.live.is_admin(d.0));
     if let Some(hash) = room.password_hash.clone()
-        && !skips_password(&room, discord.as_ref().map(|d| d.0), guest.as_deref())
+        && !skips_password(&room, discord.as_ref().map(|d| d.0), guest.as_deref(), admin)
     {
         let Some(pw) = password.filter(|p| crate::password::valid(p)) else {
             return send_and_close(socket, ServerMsg::PasswordRequired { wrong: false }).await;
@@ -125,7 +127,7 @@ async fn run_socket(
             Err(e) => return send_and_close(socket, ServerMsg::Error { message: e.to_string() }).await,
         },
     };
-    let info = JoinInfo { name, client_id, tab_id, discord: discord_info, ip, guest_key: guest };
+    let info = JoinInfo { name, client_id, tab_id, discord: discord_info, ip, guest_key: guest, admin };
     let (out_tx, mut out_rx) = mpsc::channel::<ServerMsg>(256);
     let mut joined = None;
     for _ in 0..2 {

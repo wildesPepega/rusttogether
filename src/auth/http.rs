@@ -38,6 +38,9 @@ struct LoginQuery {
 
 /// Pages a login may return to: a room link `r/<token>`. Anything else goes to the start page.
 fn safe_next(next: &str) -> Option<String> {
+    if next == "setup" {
+        return Some(next.to_string());
+    }
     let token = next.strip_prefix("r/")?;
     let ok = (1..=64).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     ok.then(|| next.to_string())
@@ -45,7 +48,12 @@ fn safe_next(next: &str) -> Option<String> {
 
 async fn login(State(st): State<AppState>, Query(qs): Query<LoginQuery>) -> Response {
     let state = st.oauth_states.create_with(qs.next.as_deref().and_then(safe_next));
-    let loc = authorize_url(&st.cfg.discord, &redirect_uri(&st), &state);
+    let discord = st.live.discord(&st.cfg.discord);
+    if discord.client_id.is_empty() || discord.client_secret.is_empty() {
+        st.oauth_states.take(&state);
+        return text_error(StatusCode::SERVICE_UNAVAILABLE, "Der Discord-Login ist auf diesem Server noch nicht eingerichtet.");
+    }
+    let loc = authorize_url(&discord, &redirect_uri(&st), &state);
     let mut resp = see_other(&loc);
     resp.headers_mut().append(header::SET_COOKIE, set_cookie(&st.cfg, OAUTH_COOKIE, &state, "/auth", 600));
     resp
@@ -84,7 +92,8 @@ async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(qs): Que
             );
         }
     };
-    let api = DiscordApi { http: &st.http, cfg: &st.cfg.discord };
+    let discord = st.live.discord(&st.cfg.discord);
+    let api = DiscordApi { http: &st.http, cfg: &discord };
     let result = async {
         let tok = api.exchange_code(&code, &redirect_uri(&st)).await?;
         let user = api.me(&tok.access_token).await?;

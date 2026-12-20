@@ -298,6 +298,8 @@ dialog.admin-modal {
 .admin-form label .muted { font-weight: 400; }
 .admin-form input { width: 100%; font-weight: 400; }
 .admin-form input[type=number] { width: 8rem; }
+.admin-form label.check { display: flex; }
+.admin-form label.check > input { width: auto; }
 .admin-grid summary { color: var(--petrol); cursor: pointer; font-weight: 600; margin-top: .8rem; }
 .admin-grid details .people { max-height: 16rem; overflow: auto; }
 .people { list-style: none; margin: 0; padding: 0; }
@@ -757,3 +759,15 @@ dialog.confirm p { margin: 0 0 1.1rem; color: var(--soft); }
 }
 .menu-note { margin: .3rem .6rem; }
 @keyframes rt-fade { 0%, 100% { opacity: 0; } 15%, 75% { opacity: 1; } }
+/* first-start setup */
+.step-title { gap: .6rem; }
+.step-num {
+  display: inline-grid; place-items: center; flex: none; width: 2rem; height: 2rem; border: var(--line-thin); border-radius: 50%;
+  background: var(--paper); font-size: 1rem;
+}
+.step-num.done { background: var(--note-green); }
+.setup-steps { padding-left: 1.2rem; line-height: 1.5; }
+.setup-steps li + li { margin-top: .5rem; }
+.setup-steps .room-link { margin-top: .4rem; }
+fieldset.plain { border: 0; margin: 0; padding: 0; display: grid; gap: .5rem; }
+fieldset.plain legend { font-weight: 600; margin-bottom: .4rem; }

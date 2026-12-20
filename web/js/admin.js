@@ -141,8 +141,8 @@ function cleanup({ settings, limits, rooms }) {
     form, el('p', { class: 'small muted' }, 'Der Server prüft Videos jede Minute und Räume stündlich sowie beim Start.'));
 }
 
-const CREATION = [
-  ['watchmasters', 'Nur WatchMaster', 'Wie bisher: nur freigeschaltete Discord-Konten.'],
+export const CREATION = [
+  ['watchmasters', 'Nur WatchMaster', 'Nur freigeschaltete Discord-Konten: unter Admin eingetragen, per RT_ALLOWED_USER_IDS oder Discord-Rolle.'],
   ['discord', 'Alle mit Discord-Login', 'Jedes Discord-Konto kann nach dem Login Räume erstellen.'],
   ['everyone', 'Alle, auch ohne Login', 'Räume gehören dann dem Browser. Höchstens 10 pro Browser und 5 pro Stunde und IP.'],
 ];

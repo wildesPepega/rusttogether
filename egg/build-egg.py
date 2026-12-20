@@ -35,9 +35,11 @@ VARIABLES = [
         "Muss exakt der Browser-Adresse entsprechen (für Discord-Login, Einladungslinks und Cookies).",
         "", "required|url"),
     var("Discord Client ID", "RT_DISCORD_CLIENT_ID",
-        "Client ID der Discord-Anwendung (Developer Portal → OAuth2).", "", "required|string|max:64"),
+        "Optional: Client ID der Discord-Anwendung (Developer Portal → OAuth2). Leer lassen, um sie bei der "
+        "Einrichtung im Browser einzugeben.", "", "nullable|string|max:64"),
     var("Discord Client Secret", "RT_DISCORD_CLIENT_SECRET",
-        "Client Secret der Discord-Anwendung. Für Unternutzer nicht sichtbar.", "", "required|string|max:128",
+        "Optional: Client Secret der Discord-Anwendung. Leer lassen, um es bei der Einrichtung im Browser einzugeben. "
+        "Für Unternutzer nicht sichtbar.", "", "nullable|string|max:128",
         viewable=False, editable=False),
     var("Erlaubte Discord-IDs", "RT_ALLOWED_USER_IDS",
         "Discord-User-IDs, die Räume erstellen dürfen, durch Komma getrennt.", "", "nullable|string|max:2000"),

@@ -10,6 +10,7 @@ pub mod names;
 pub mod password;
 pub mod room;
 pub mod settings;
+pub mod setup;
 pub mod sponsorblock;
 pub mod tokens;
 pub mod util;

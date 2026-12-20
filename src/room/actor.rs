@@ -58,6 +58,8 @@ pub struct JoinInfo {
     pub ip: IpAddr,
     /// Browser key of people without Discord login who created rooms.
     pub guest_key: Option<String>,
+    /// A logged-in admin of this server.
+    pub admin: bool,
 }
 
 enum Cmd {
@@ -754,7 +756,7 @@ impl Actor {
         let uid = info.discord.as_ref().map(|(uid, _)| *uid);
         let owner = uid.is_some_and(|u| u == self.row.owner_id && u != 0)
             || (self.row.owner_guest.is_some() && self.row.owner_guest == info.guest_key);
-        let admin = uid == Some(crate::auth::session::ADMIN_ID);
+        let admin = info.admin && uid.is_some();
         if !owner && !admin
             && let Some(b) = self.bans.iter().find(|b| b.client_id == info.client_id || (b.discord_id.is_some() && b.discord_id == uid))
         {

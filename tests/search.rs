@@ -6,7 +6,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use rusttogether::app::{AppState, Overrides, build_router};
-use rusttogether::db::Db;
 use rusttogether::tokens::MediaClaims;
 use serde_json::Value;
 use support::*;
@@ -25,7 +24,7 @@ async fn env() -> Env {
     let (addr, _stats) = fake_upstream(files.clone()).await;
     let resolver = Arc::new(FakeResolver::new(addr, &files));
     let cfg = Arc::new(test_config(dir.path(), &[]));
-    let state = AppState::new(cfg, Db::open_memory().unwrap(), Overrides { resolver: Some(resolver.clone()), ..Default::default() })
+    let state = AppState::new(cfg, support::ready_db(), Overrides { resolver: Some(resolver.clone()), ..Default::default() })
         .await
         .unwrap();
     let token = state.tokens.sign(&MediaClaims { room: 1, sid: "s1".into(), exp: rusttogether::util::now_unix() + 600 });

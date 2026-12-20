@@ -254,6 +254,21 @@ pub fn test_config(dir: &std::path::Path, extra: &[(&str, &str)]) -> Config {
     Config::from_vars(&vars, None).unwrap()
 }
 
+/// The Discord id the tests use as admin.
+pub const TEST_ADMIN: u64 = 479277901171392532;
+
+/// An in-memory database of a server that went through the first-start setup.
+#[allow(dead_code)]
+pub fn ready_db() -> rusttogether::db::Db {
+    let db = rusttogether::db::Db::open_memory().unwrap();
+    db.call_blocking(|c| {
+        rusttogether::db::q::set_setting(c, rusttogether::settings::KEY_ADMINS, &TEST_ADMIN.to_string())?;
+        rusttogether::db::q::set_setting(c, rusttogether::settings::KEY_SETUP_DONE, "1")
+    })
+    .unwrap();
+    db
+}
+
 pub async fn spawn_app(state: rusttogether::app::AppState) -> SocketAddr {
     let app = rusttogether::app::build_router(state);
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -40,22 +40,22 @@
         },
         {
             "name": "Discord Client ID",
-            "description": "Client ID der Discord-Anwendung (Developer Portal → OAuth2).",
+            "description": "Optional: Client ID der Discord-Anwendung (Developer Portal → OAuth2). Leer lassen, um sie bei der Einrichtung im Browser einzugeben.",
             "env_variable": "RT_DISCORD_CLIENT_ID",
             "default_value": "",
             "user_viewable": true,
             "user_editable": true,
-            "rules": "required|string|max:64",
+            "rules": "nullable|string|max:64",
             "field_type": "text"
         },
         {
             "name": "Discord Client Secret",
-            "description": "Client Secret der Discord-Anwendung. Für Unternutzer nicht sichtbar.",
+            "description": "Optional: Client Secret der Discord-Anwendung. Leer lassen, um es bei der Einrichtung im Browser einzugeben. Für Unternutzer nicht sichtbar.",
             "env_variable": "RT_DISCORD_CLIENT_SECRET",
             "default_value": "",
             "user_viewable": false,
             "user_editable": false,
-            "rules": "required|string|max:128",
+            "rules": "nullable|string|max:128",
             "field_type": "text"
         },
         {

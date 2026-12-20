@@ -1,0 +1,33 @@
+# Example systemd unit for a native install.
+# 1. Put the release in /opt/rusttogether (binary, .env, bin/ from scripts/install-tools.sh).
+# 2. Create a user:   sudo useradd --system --home /opt/rusttogether rusttogether
+#                     sudo chown -R rusttogether: /opt/rusttogether
+# 3. Install:         sudo cp rusttogether.service /etc/systemd/system/
+#                     sudo systemctl daemon-reload && sudo systemctl enable --now rusttogether
+# 4. Setup link:      journalctl -u rusttogether | grep setup
+# Console commands (reset-setup) are not available under systemd; use
+#   sudo -u rusttogether /opt/rusttogether/rusttogether reset-setup   (then restart)
+
+[Unit]
+Description=rusttogether (watch YouTube together)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=rusttogether
+WorkingDirectory=/opt/rusttogether
+# Reads /opt/rusttogether/.env; flags can be added here, e.g. --port 8080
+ExecStart=/opt/rusttogether/rusttogether
+Restart=on-failure
+RestartSec=5
+# The console already has timestamps; journald adds its own.
+Environment=NO_COLOR=1
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/rusttogether
+
+[Install]
+WantedBy=multi-user.target

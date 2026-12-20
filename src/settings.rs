@@ -13,6 +13,12 @@ pub const KEY_ROOM_IDLE: &str = "room_idle_days";
 pub const KEY_ROOM_CREATION: &str = "room_creation";
 pub const KEY_KLIPY: &str = "klipy_key";
 pub const KEY_EMOTE_SETS: &str = "emote_sets";
+/// Comma-separated Discord ids, set by the first-start setup.
+pub const KEY_ADMINS: &str = "admin_ids";
+pub const KEY_SETUP_DONE: &str = "setup_done";
+/// The Discord app, when it was entered during the setup instead of the configuration.
+pub const KEY_DISCORD_ID: &str = "discord_client_id";
+pub const KEY_DISCORD_SECRET: &str = "discord_client_secret";
 /// At most this many extra 7TV emote sets.
 pub const MAX_EMOTE_SETS: usize = 20;
 
@@ -58,6 +64,13 @@ pub struct LiveSettings {
     room_idle_days: AtomicU64,
     watchmasters: RwLock<HashSet<u64>>,
     text: RwLock<TextSettings>,
+    admins: RwLock<Vec<u64>>,
+    /// Discord client id and secret from the setup (used only when the configuration has none).
+    discord_app: RwLock<(String, String)>,
+}
+
+pub fn parse_ids(s: &str) -> Vec<u64> {
+    s.split(',').filter_map(|p| p.trim().parse().ok()).filter(|id| *id > 0).collect()
 }
 
 fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
@@ -70,15 +83,18 @@ fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
 impl LiveSettings {
     /// Database values where present, else the configured defaults.
     pub async fn load(cfg: &Config, db: &Db) -> anyhow::Result<LiveSettings> {
-        let (ttl, idle, wm, creation, klipy, sets) = db
+        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret)) = db
             .call(|c| {
                 Ok((
-                    q::setting(c, KEY_CACHE_TTL)?,
-                    q::setting(c, KEY_ROOM_IDLE)?,
-                    q::watchmasters(c)?,
-                    q::setting(c, KEY_ROOM_CREATION)?,
-                    q::setting(c, KEY_KLIPY)?,
-                    q::setting(c, KEY_EMOTE_SETS)?,
+                    (
+                        q::setting(c, KEY_CACHE_TTL)?,
+                        q::setting(c, KEY_ROOM_IDLE)?,
+                        q::watchmasters(c)?,
+                        q::setting(c, KEY_ROOM_CREATION)?,
+                        q::setting(c, KEY_KLIPY)?,
+                        q::setting(c, KEY_EMOTE_SETS)?,
+                    ),
+                    (q::setting(c, KEY_ADMINS)?, q::setting(c, KEY_DISCORD_ID)?, q::setting(c, KEY_DISCORD_SECRET)?),
                 ))
             })
             .await?;
@@ -94,7 +110,36 @@ impl LiveSettings {
             room_idle_days: AtomicU64::new(idle_days),
             watchmasters: RwLock::new(wm.into_iter().map(|(id, _, _)| id).collect()),
             text: RwLock::new(text),
+            admins: RwLock::new(admins.as_deref().map(parse_ids).unwrap_or_default()),
+            discord_app: RwLock::new((app_id.unwrap_or_default(), app_secret.unwrap_or_default())),
         })
+    }
+
+    pub fn is_admin(&self, id: u64) -> bool {
+        self.admins.read().unwrap_or_else(|e| e.into_inner()).contains(&id)
+    }
+
+    pub fn admins(&self) -> Vec<u64> {
+        self.admins.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_admins(&self, ids: Vec<u64>) {
+        *self.admins.write().unwrap_or_else(|e| e.into_inner()) = ids;
+    }
+
+    /// The Discord app: from the configuration, else the one entered during the setup.
+    pub fn discord(&self, cfg: &crate::config::DiscordConfig) -> crate::config::DiscordConfig {
+        let mut d = cfg.clone();
+        if d.client_id.is_empty() || d.client_secret.is_empty() {
+            let (id, secret) = self.discord_app.read().unwrap_or_else(|e| e.into_inner()).clone();
+            d.client_id = id;
+            d.client_secret = secret;
+        }
+        d
+    }
+
+    pub fn set_discord_app(&self, id: String, secret: String) {
+        *self.discord_app.write().unwrap_or_else(|e| e.into_inner()) = (id, secret);
     }
 
     /// Cached videos and pictures are deleted this long after their last use (0 = keep).

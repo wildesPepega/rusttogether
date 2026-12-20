@@ -13,7 +13,7 @@ use serde_json::json;
 
 use crate::app::AppState;
 use crate::auth::session::{
-    ADMIN_ID, GUEST_COOKIE, MaybeUser, effective_can_create, guest_key, json_error, same_origin, set_cookie,
+    GUEST_COOKIE, MaybeUser, effective_can_create, guest_key, json_error, same_origin, set_cookie,
 };
 use crate::settings::RoomCreation;
 use crate::db::{RoomRow, q};
@@ -30,6 +30,7 @@ pub fn page_routes() -> Router<AppState> {
         .route("/", get(index_page))
         .route("/r/{token}", get(room_page))
         .route("/admin", get(admin_page))
+        .route("/setup", get(setup_page))
         .route("/static/{*path}", get(static_file))
 }
 
@@ -92,6 +93,10 @@ async fn index_page(State(st): State<AppState>) -> Response {
 
 async fn room_page(State(st): State<AppState>) -> Response {
     page(&st, "room.html")
+}
+
+async fn setup_page(State(st): State<AppState>) -> Response {
+    page(&st, "setup.html")
 }
 
 async fn admin_page(State(st): State<AppState>, _admin: crate::admin::AdminUser) -> Response {
@@ -255,7 +260,7 @@ async fn me(State(st): State<AppState>, MaybeUser(s): MaybeUser) -> Response {
             "name": s.name,
             "avatar": avatar_url(&st, s.discord_id, s.avatar.as_deref()),
             "can_create": effective_can_create(&st, &s),
-            "admin": s.discord_id == ADMIN_ID,
+            "admin": st.live.is_admin(s.discord_id),
             "room_idle_days": st.live.room_idle_days(),
         }))
         .into_response(),
@@ -547,7 +552,8 @@ async fn join_info(State(st): State<AppState>, owner: Owner, Path(token): Path<S
             let key = st.live.text().klipy_key;
             // only a hint for the name form; the socket checks again
             let discord = owner.session.as_ref().map(|s| s.discord_id);
-            let skips = crate::room::ws::skips_password(&r, discord, owner.guest.as_deref());
+            let admin = discord.is_some_and(|d| st.live.is_admin(d));
+            let skips = crate::room::ws::skips_password(&r, discord, owner.guest.as_deref(), admin);
             Json(json!({
                 "room_name": r.name,
                 "password": r.password_hash.is_some() && !skips,

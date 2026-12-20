@@ -1,19 +1,30 @@
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::{Parser, Subcommand};
+use clap::{Arg, CommandFactory, FromArgMatches, Parser, Subcommand};
 use rusttogether::app::{AppState, Overrides, build_router};
-use rusttogether::config::Config;
+use rusttogether::config::{Config, OPTIONS};
 use rusttogether::db::{Db, q};
 use rusttogether::tokens::random_token;
 use rusttogether::youtube::ytdlp::Ytdlp;
 
 #[derive(Parser)]
-#[command(name = "rusttogether", about = "Watch-Together-Server für YouTube")]
+#[command(
+    name = "rusttogether",
+    version,
+    about = "Watch-Together-Server für YouTube",
+    after_help = "Jede Option geht auch als Umgebungsvariable oder als Zeile in .env, z. B. RT_PUBLIC_URL=https://kino.example.de.\n\
+                  Vorrang: Kommandozeile, dann Umgebung, dann .env, dann die Datei aus --config."
+)]
 struct Cli {
-    /// TOML-Konfigurationsdatei (sonst RT_CONFIG; Umgebungsvariablen haben Vorrang)
-    #[arg(long, global = true)]
-    config: Option<std::path::PathBuf>,
+    /// TOML-Konfigurationsdatei (sonst RT_CONFIG)
+    #[arg(long, global = true, value_name = "FILE")]
+    config: Option<PathBuf>,
+    /// .env-Datei (Standard: .env im aktuellen Ordner, falls vorhanden)
+    #[arg(long, global = true, value_name = "FILE")]
+    env_file: Option<PathBuf>,
     #[command(subcommand)]
     cmd: Option<Cmd>,
 }
@@ -22,6 +33,8 @@ struct Cli {
 enum Cmd {
     /// Server starten (Standard)
     Serve,
+    /// Einrichtung zurücksetzen: beim nächsten Start Admin und Grundeinstellungen neu festlegen
+    ResetSetup,
     /// Raum anlegen und Einladungslink ausgeben (für Admins und lokale Tests)
     CreateRoom {
         /// Discord-ID des Besitzers
@@ -33,17 +46,42 @@ enum Cmd {
     },
 }
 
+/// Parses the command line; every entry of `config::OPTIONS` is a flag, before or after the subcommand.
+fn parse_cli() -> (Cli, HashMap<String, String>) {
+    let mut cmd = Cli::command();
+    for o in OPTIONS {
+        cmd = cmd.arg(Arg::new(o.var).long(o.flag).value_name(o.value).help(o.help).hide(o.hidden).global(true));
+    }
+    let matches = cmd.get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let sub = matches.subcommand().map(|(_, m)| m);
+    let mut flags = HashMap::new();
+    for o in OPTIONS {
+        if let Some(v) = sub.and_then(|m| m.get_one::<String>(o.var)).or_else(|| matches.get_one::<String>(o.var)) {
+            flags.insert(o.var.to_string(), v.clone());
+        }
+    }
+    (cli, flags)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
-    let cfg = Arc::new(Config::load(cli.config.as_deref())?);
+    let (cli, flags) = parse_cli();
+    let cfg = Arc::new(Config::load(cli.config.as_deref(), cli.env_file.as_deref(), flags)?);
     match cli.cmd.unwrap_or(Cmd::Serve) {
         Cmd::Serve => {
-            rusttogether::logging::init(Some(&cfg.log_dir), cfg.log_keep_days);
+            rusttogether::logging::init(Some(&cfg.log_dir), cfg.log_keep_days, &cfg.log_filter);
             serve(cfg).await
         }
+        Cmd::ResetSetup => {
+            std::fs::create_dir_all(&cfg.data_dir)?;
+            let db = Db::open(&cfg.data_dir.join("rusttogether.db"))?;
+            rusttogether::setup::reset(&db)?;
+            println!("Einrichtung zurückgesetzt. Starte den Server neu; der Einrichtungslink steht dann in der Konsole.");
+            Ok(())
+        }
         Cmd::CreateRoom { owner, name } => {
-            rusttogether::logging::init(None, 0);
+            rusttogether::logging::init(None, 0, &cfg.log_filter);
             create_room(cfg, owner, name).await
         }
     }
@@ -83,8 +121,29 @@ fn spawn_daily(cfg: Arc<Config>, db: Db) {
     });
 }
 
+/// Says early which helper programs are missing, instead of failing at the first video.
+fn check_tools(cfg: &Config) {
+    let dirs: Vec<PathBuf> = std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect()).unwrap_or_default();
+    let tools = [
+        ("yt-dlp", cfg.ytdlp.path.display().to_string()),
+        ("ffmpeg", cfg.ffmpeg_path.display().to_string()),
+        ("JS-Laufzeit (deno oder node)", cfg.ytdlp.js_runtime.clone()),
+    ];
+    for (name, spec) in tools {
+        if rusttogether::config::tool_available(&spec, &dirs) {
+            tracing::info!("{name}: {spec}");
+        } else {
+            tracing::warn!("{name} nicht gefunden ({spec}). Installieren oder scripts/install-tools.sh ausführen.");
+        }
+    }
+}
+
 async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     tracing::info!("Starte rusttogether {}", env!("CARGO_PKG_VERSION"));
+    if cfg.public_url_defaulted {
+        tracing::warn!("RT_PUBLIC_URL ist nicht gesetzt: nehme {}. Für Zugriff von anderen Geräten die Adresse aus der Browserzeile eintragen.", cfg.public_url);
+    }
+    check_tools(&cfg);
     std::fs::create_dir_all(&cfg.data_dir)?;
     let db = Db::open(&cfg.data_dir.join("rusttogether.db"))?;
     let now = rusttogether::util::now_unix() as i64;
@@ -113,16 +172,51 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
             n += 1;
         }
     });
+    let setup = state.setup.clone();
+    spawn_console(state.clone());
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     let addr = listener.local_addr()?;
     tracing::info!("rusttogether listening on {addr}");
     tracing::info!("Öffentliche Adresse: {}", cfg.public_url);
+    if !setup.done() {
+        announce_setup(&cfg, &setup);
+    }
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     tracing::info!("rusttogether stopped");
     Ok(())
+}
+
+fn announce_setup(cfg: &Config, setup: &rusttogether::setup::Setup) {
+    let link = cfg.url(&format!("/setup?code={}", setup.code()));
+    tracing::warn!(target: "rusttogether::setup", "Der Server ist noch nicht eingerichtet.");
+    tracing::warn!(target: "rusttogether::setup", "Öffne diesen Link im Browser: {link}");
+    tracing::warn!(target: "rusttogether::setup", "Einrichtungscode: {} (gilt bis zum nächsten Neustart)", setup.code());
+}
+
+/// Commands typed into the console (terminal or Pterodactyl): `reset-setup`, `setup`, `help`.
+fn spawn_console(state: AppState) {
+    use tokio::io::AsyncBufReadExt;
+    tokio::spawn(async move {
+        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            match line.trim() {
+                "" => {}
+                "reset-setup" => match state.reopen_setup().await {
+                    Ok(()) => {
+                        tracing::warn!(target: "rusttogether::setup", "Einrichtung zurückgesetzt. Bis sie abgeschlossen ist, zeigt die Seite nur die Einrichtung.");
+                        announce_setup(&state.cfg, &state.setup);
+                    }
+                    Err(e) => tracing::error!("Einrichtung zurücksetzen: {e:#}"),
+                },
+                "setup" if !state.setup.done() => announce_setup(&state.cfg, &state.setup),
+                "setup" => tracing::info!("Der Server ist eingerichtet. Neu einrichten: reset-setup"),
+                other => tracing::info!("Unbekannter Befehl „{other}“. Befehle: setup (Einrichtungslink zeigen), reset-setup (Admin und Grundeinstellungen neu festlegen)"),
+            }
+        }
+    });
 }
 
 async fn shutdown_signal() {

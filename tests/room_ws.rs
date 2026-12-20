@@ -8,7 +8,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
 use rusttogether::app::{AppState, Overrides};
-use rusttogether::db::{Db, q};
+use rusttogether::db::q;
 use rusttogether::media::{MediaService, MediaStatus, VideoMeta};
 use rusttogether::room::actor::JoinInfo;
 use rusttogether::room::protocol::{ClientMsg, ServerMsg};
@@ -76,7 +76,7 @@ const OWNER: u64 = 4242;
 async fn env() -> Env {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Arc::new(test_config(dir.path(), &[]));
-    let db = Db::open_memory().unwrap();
+    let db = support::ready_db();
     let (tx, _) = broadcast::channel(16);
     let state = AppState::new(
         cfg,
@@ -377,6 +377,7 @@ async fn join_owner(e: &Env) -> (rusttogether::room::actor::RoomHandle, u64, mps
         discord: Some((OWNER, None)),
         ip: "127.0.0.1".parse().unwrap(),
         guest_key: None,
+        admin: false,
     };
     let owner = handle.join(info, tx).await.unwrap();
     match rx.recv().await.unwrap() {
@@ -616,7 +617,7 @@ async fn admin_badge_comes_only_from_the_discord_session() {
     let now = rusttogether::util::now_unix() as i64;
     let session = rusttogether::db::SessionRow {
         id: "admin_login".into(),
-        discord_id: rusttogether::auth::session::ADMIN_ID,
+        discord_id: support::TEST_ADMIN,
         name: "Paul".into(),
         avatar: None,
         access_token: "a".into(),

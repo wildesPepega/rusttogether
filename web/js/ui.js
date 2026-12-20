@@ -131,5 +131,6 @@ export function routeFor(url, base) {
   const path = url.pathname.slice(base.pathname.length);
   if (!path) return 'dashboard';
   if (path === 'admin') return 'admin';
+  if (path === 'setup') return 'setup';
   return /^r\/[A-Za-z0-9_-]+$/.test(path) ? 'room' : null;
 }

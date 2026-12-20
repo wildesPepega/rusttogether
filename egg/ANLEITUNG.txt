@@ -7,22 +7,20 @@ Inhalt dieser ZIP:
   ANLEITUNG.txt            diese Datei
 
 1. Discord-Anwendung anlegen (https://discord.com/developers/applications)
-   - OAuth2 → Client ID und Client Secret notieren.
+   - "New Application", dann unter OAuth2 die Client ID und das Client Secret notieren.
    - OAuth2 → Redirects: <Öffentliche URL>/auth/callback eintragen,
      z. B. https://kino.example.de/auth/callback
+   Client ID und Secret kannst du im Panel eintragen oder später bei der
+   Einrichtung im Browser.
 
 2. Egg importieren
    Admin → Nests → "Import Egg" → egg-rusttogether.json auswählen.
 
 3. Server erstellen
    - Egg "rusttogether" wählen, eine Port-Zuweisung genügt.
-   - Variablen ausfüllen, mindestens:
-       Öffentliche URL       genau die Adresse aus der Browser-Zeile
-       Discord Client-ID / Client-Secret
-   - Weitere WatchMaster kannst du später unter /admin hinzufügen oder über
-     erlaubte Discord-IDs bzw. eine Discord-Server-ID und Rollen-ID festlegen.
-   - Optional: 7TV-Emote-Sets (ID aus der Adresse https://7tv.app/emote-sets/<ID>),
-     "Videos löschen nach (Minuten)" (Standard 60), Log-Einstellungen.
+   - Pflicht ist nur die "Öffentliche URL": genau die Adresse aus der Browserzeile.
+   - Optional: Discord Client ID/Secret, erlaubte Discord-IDs oder Discord-Server-ID
+     plus Rollen-ID, 7TV-Emote-Sets, Cache-Größe, Log-Einstellungen.
    - Die Installation lädt yt-dlp, deno und ffmpeg nach bin/ (dauert etwas).
 
 4. Programm hochladen
@@ -31,26 +29,26 @@ Inhalt dieser ZIP:
    - Danach liegt "rusttogether" neben den Ordnern bin/, data/ und cache/.
      Die ZIP selbst kann gelöscht werden.
 
-5. Server starten
-   In der Konsole erscheint
-     [12:00:00] [Server/INFO]: rusttogether listening on 0.0.0.0:<Port>
-   Dann die Öffentliche URL im Browser öffnen und mit Discord anmelden.
-   In der Konsole erkennst du Servermeldungen an der türkisen Kennzeichnung,
-   Raumereignisse an der blauen und den Chat an der pinken. Warnungen sind
-   gelb, Fehler rot. In logs/latest.log stehen die Meldungen ohne Farbcodes.
-   Ältere Logs liegen gepackt daneben (logs/<Datum>-<n>.log.gz).
+5. Server starten und einrichten
+   Beim ersten Start steht in der Konsole:
+     [12:00:00] [Setup/WARN]: Öffne diesen Link im Browser: https://…/setup?code=ABCD-EFGH-JKLM
+   Den Link öffnen und drei Schritte erledigen:
+     1. Discord-Anwendung (entfällt, wenn sie im Panel steht)
+     2. Mit Discord anmelden und Admin werden
+     3. Grundeinstellungen: wer Räume erstellen darf, Löschfristen, optional GIFs
+   Bis dahin zeigt die Seite allen anderen nur "wird eingerichtet".
+   Der Code ändert sich bei jedem Neustart.
 
 6. Verwaltung
-   Nur das Discord-Konto 479277901171392532 hat über den Knopf "Admin" Zugriff.
-   Dort lassen sich WatchMaster und Löschfristen ohne Neustart ändern.
-   Standardmäßig löscht der Server nach 60 Minuten ungenutzte Videos und
-   nach 30 Tagen ohne Besuch leere Räume samt Link, Warteschlange und Verlauf.
-   0 schaltet die jeweilige Frist ab. Das Cache-Größenlimit gilt weiterhin.
-   Gespeicherte Fristen haben Vorrang vor den Werten aus dem Panel.
-   Gäste können ihren Namen frei wählen oder optional Discord verwenden.
+   Der Admin erreicht über den Knopf "Admin" (oder /admin) alle Einstellungen,
+   die sich ohne Neustart ändern lassen: wer Räume erstellen darf, WatchMaster,
+   7TV-Emotes, KLIPY-GIFs, Löschfristen.
+   Admin vergessen oder neu einrichten: Server stoppen, in der Konsole bzw. per
+   Startbefehl einmal "./rusttogether reset-setup" ausführen, dann neu starten.
 
-Update: Server stoppen, neue ZIP hochladen und entpacken (überschreiben), starten.
-Vor dem Update data/ sichern. Beim ersten Update auf diese Version beginnt
-die Frist für bestehende Räume mit der Datenbankumstellung.
+7. Konsole und Logs
+   Servermeldungen sind türkis, Raumereignisse blau, der Chat pink, die Einrichtung
+   gelb. Warnungen sind gelb, Fehler rot. logs/latest.log enthält dieselben Zeilen
+   ohne Farben, ältere Logs liegen gepackt daneben (logs/<Datum>-<n>.log.gz).
 
-Empfohlen: HTTPS über einen Reverse Proxy (Caddy/nginx), siehe README im Repository.
+Die gesamte Oberfläche ist auf Deutsch.

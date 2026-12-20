@@ -14,7 +14,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::app::AppState;
-use crate::auth::session::{ADMIN_ID, CurrentUser, json_error};
+use crate::auth::session::{CurrentUser, json_error};
 use crate::db::q;
 use crate::settings::{KEY_EMOTE_SETS, KEY_KLIPY, KEY_ROOM_CREATION, MAX_EMOTE_SETS, RoomCreation, KEY_CACHE_TTL, KEY_ROOM_IDLE, MAX_CACHE_TTL_MINUTES, MAX_ROOM_IDLE_DAYS};
 use crate::util::now_unix;
@@ -37,7 +37,7 @@ impl FromRequestParts<AppState> for AdminUser {
 
     async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, Self::Rejection> {
         let CurrentUser(s) = CurrentUser::from_request_parts(parts, st).await?;
-        if s.discord_id == ADMIN_ID {
+        if st.live.is_admin(s.discord_id) {
             Ok(AdminUser)
         } else {
             Err(json_error(StatusCode::FORBIDDEN, "Nur für Admins"))
@@ -96,7 +96,7 @@ async fn payload(st: &AppState) -> anyhow::Result<Value> {
             p
         })
         .collect();
-    let has_rights = |id: &u64| *id == ADMIN_ID || configured.contains(id) || listed.iter().any(|(l, _, _)| l == id);
+    let has_rights = |id: &u64| st.live.is_admin(*id) || configured.contains(id) || listed.iter().any(|(l, _, _)| l == id);
     let others: Vec<Value> = known
         .iter()
         .filter(|(id, _, _)| !has_rights(id))
@@ -104,7 +104,7 @@ async fn payload(st: &AppState) -> anyhow::Result<Value> {
         .map(|(id, _, _)| person(*id))
         .collect();
     Ok(json!({
-        "admins": [person(ADMIN_ID)],
+        "admins": st.live.admins().into_iter().map(person).collect::<Vec<_>>(),
         "configured": configured.iter().map(|id| person(*id)).collect::<Vec<_>>(),
         "watchmasters": watchmasters,
         "known": others,
@@ -143,7 +143,7 @@ async fn add_watchmaster(State(st): State<AppState>, _admin: AdminUser, Json(bod
     let Some(id) = parse_discord_id(&body.id) else {
         return json_error(StatusCode::BAD_REQUEST, "Das ist keine Discord-ID (15 bis 20 Ziffern)");
     };
-    if id == ADMIN_ID || st.cfg.discord.allowed_user_ids.contains(&id) {
+    if st.live.is_admin(id) || st.cfg.discord.allowed_user_ids.contains(&id) {
         return json_error(StatusCode::BAD_REQUEST, "Dieses Konto darf bereits Räume erstellen");
     }
     let note = clean_note(&body.note);
@@ -198,7 +198,7 @@ struct UpdateSettings {
 }
 
 /// KLIPY app keys: letters, digits, `-` and `_`, at most 100 characters (they end up in the page).
-fn valid_klipy_key(k: &str) -> bool {
+pub(crate) fn valid_klipy_key(k: &str) -> bool {
     k.len() <= 100 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 

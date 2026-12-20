@@ -6,14 +6,13 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use rusttogether::app::{AppState, Overrides, build_router};
-use rusttogether::db::Db;
 use support::*;
 use tower::ServiceExt;
 
 async fn get(public: &str, uri: &str) -> (StatusCode, axum::http::HeaderMap, String) {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Arc::new(test_config(dir.path(), &[("RT_PUBLIC_URL", public)]));
-    let st = AppState::new(cfg, Db::open_memory().unwrap(), Overrides::default()).await.unwrap();
+    let st = AppState::new(cfg, support::ready_db(), Overrides::default()).await.unwrap();
     let resp = build_router(st).oneshot(Request::get(uri).body(Body::empty()).unwrap()).await.unwrap();
     let status = resp.status();
     let headers = resp.headers().clone();
@@ -49,7 +48,7 @@ async fn room_page_with_subpath() {
 async fn csp_opens_for_klipy_only_with_a_key() {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Arc::new(test_config(dir.path(), &[]));
-    let st = AppState::new(cfg, Db::open_memory().unwrap(), Overrides::default()).await.unwrap();
+    let st = AppState::new(cfg, support::ready_db(), Overrides::default()).await.unwrap();
     let csp = |st: &AppState| {
         let st = st.clone();
         async move {

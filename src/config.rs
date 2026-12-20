@@ -2,6 +2,72 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+/// One setting: environment variable, command-line flag and `.env`/TOML key are the same thing.
+#[derive(Debug, Clone, Copy)]
+pub struct ConfOption {
+    pub var: &'static str,
+    /// Long flag without the dashes.
+    pub flag: &'static str,
+    pub value: &'static str,
+    pub help: &'static str,
+    /// Test seams and endpoints for self-hosted mirrors: not shown in `--help`.
+    pub hidden: bool,
+}
+
+const fn opt(var: &'static str, flag: &'static str, value: &'static str, help: &'static str) -> ConfOption {
+    ConfOption { var, flag, value, help, hidden: false }
+}
+
+const fn hidden(var: &'static str, flag: &'static str, value: &'static str, help: &'static str) -> ConfOption {
+    ConfOption { var, flag, value, help, hidden: true }
+}
+
+/// Every setting the server reads. README.md and .env.example list the same (checked by tests).
+pub const OPTIONS: &[ConfOption] = &[
+    opt("RT_PUBLIC_URL", "public-url", "URL", "Adresse der Seite im Browser, z. B. https://kino.example.de (Standard: http://localhost:<Port>)"),
+    opt("RT_BIND", "bind", "ADDR:PORT", "Adresse und Port, auf denen der Server lauscht (Standard: 0.0.0.0:<Port>)"),
+    opt("SERVER_PORT", "port", "PORT", "Port, wenn --bind fehlt (Standard 8080; setzt Pterodactyl automatisch)"),
+    opt("RT_DISCORD_CLIENT_ID", "discord-client-id", "ID", "Client ID der Discord-Anwendung (sonst bei der Einrichtung)"),
+    opt("RT_DISCORD_CLIENT_SECRET", "discord-client-secret", "SECRET", "Client Secret der Discord-Anwendung (besser in .env als auf der Kommandozeile)"),
+    opt("RT_ALLOWED_USER_IDS", "allowed-user-ids", "IDS", "Discord-IDs, die immer Räume erstellen dürfen, durch Komma getrennt"),
+    opt("RT_GUILD_ID", "guild-id", "ID", "Discord-Server, dessen Rolle zum Erstellen berechtigt"),
+    opt("RT_ROLE_ID", "role-id", "ID", "Rolle auf diesem Discord-Server, die zum Erstellen berechtigt"),
+    opt("RT_DATA_DIR", "data-dir", "DIR", "Ordner für Datenbank und Schlüssel (Standard data)"),
+    opt("RT_CACHE_DIR", "cache-dir", "DIR", "Ordner für Video-Cache, Vorschaubilder, Untertitel (Standard cache)"),
+    opt("RT_CACHE_MAX_GB", "cache-max-gb", "GB", "Höchstgröße des Video-Caches in GB (Standard 20)"),
+    opt("RT_CACHE_TTL_MINUTES", "cache-ttl-minutes", "MIN", "Ungenutzte Videos löschen nach so vielen Minuten, 0 = nie (Standard 60; die Einrichtung und /admin überschreiben das)"),
+    opt("RT_ROOM_IDLE_DAYS", "room-idle-days", "DAYS", "Leere Räume löschen nach so vielen Tagen, 0 = nie (Standard 30; die Einrichtung und /admin überschreiben das)"),
+    opt("RT_MAX_HEIGHT", "max-height", "PIXELS", "Höchste Videoauflösung in Zeilen (Standard 1080)"),
+    opt("RT_SPONSORBLOCK_CATEGORIES", "sponsorblock-categories", "LIST", "SponsorBlock-Kategorien neuer Räume (Standard sponsor,selfpromo,interaction)"),
+    opt("RT_YTDLP", "ytdlp", "PATH", "yt-dlp (Standard bin/yt-dlp, sonst yt-dlp aus dem PATH)"),
+    opt("RT_JS_RUNTIME", "js-runtime", "RUNTIME", "JS-Laufzeit für yt-dlp (Standard deno:bin/deno, sonst deno oder node aus dem PATH)"),
+    opt("RT_FFMPEG", "ffmpeg", "PATH", "ffmpeg (Standard bin/ffmpeg, sonst ffmpeg aus dem PATH)"),
+    opt("RT_YTDLP_COOKIES", "ytdlp-cookies", "FILE", "cookies.txt für yt-dlp, falls YouTube den Server blockt"),
+    opt("RT_YTDLP_EXTRA_ARGS", "ytdlp-extra-args", "ARGS", "Weitere Argumente für yt-dlp"),
+    opt("RT_EMOTES", "emotes", "BOOL", "7TV-Emotes im Chat (Standard true)"),
+    opt("RT_7TV_EMOTE_SETS", "7tv-emote-sets", "IDS", "Feste 7TV-Emote-Set-IDs, durch Komma getrennt (weitere unter /admin)"),
+    opt("RT_SECRET", "secret", "SECRET", "Schlüssel für Medien-Tokens (Standard: erzeugt und in data/ gespeichert)"),
+    opt("RT_LOG_DIR", "log-dir", "DIR", "Ordner für logs/latest.log und Archive (Standard logs)"),
+    opt("RT_LOG_KEEP_DAYS", "log-keep-days", "DAYS", "Log-Archive löschen nach so vielen Tagen, 0 = nie (Standard 14)"),
+    opt("RT_LOG_CHAT", "log-chat", "BOOL", "Chatnachrichten ins Log schreiben (Standard true)"),
+    opt("RUST_LOG", "log-level", "FILTER", "Ausführlichkeit: error, warn, info, debug (Standard info)"),
+    hidden("RT_DISCORD_API_BASE", "discord-api-base", "URL", "Discord-API (Standard https://discord.com/api/v10)"),
+    hidden("RT_DISCORD_AUTHORIZE_URL", "discord-authorize-url", "URL", "Discord-Anmeldeseite (Standard https://discord.com/oauth2/authorize)"),
+    hidden("RT_SPONSORBLOCK_API", "sponsorblock-api", "URL", "SponsorBlock-API (Standard https://sponsor.ajay.app)"),
+    hidden("RT_7TV_API", "7tv-api", "URL", "7TV-API (Standard https://7tv.io/v3)"),
+    hidden("RT_7TV_CDN", "7tv-cdn", "URL", "7TV-Bilder (Standard https://cdn.7tv.app)"),
+];
+
+/// Where settings come from, strongest first: flags, environment, `.env` file, TOML file.
+#[derive(Debug, Default)]
+pub struct Sources {
+    pub flags: HashMap<String, String>,
+    pub env: HashMap<String, String>,
+    /// Read when it exists; a missing file is fine.
+    pub dotenv: Option<PathBuf>,
+    pub toml: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DiscordConfig {
     pub client_id: String,
@@ -34,6 +100,10 @@ pub struct EmoteConfig {
 pub struct Config {
     pub bind: SocketAddr,
     pub public_url: url::Url,
+    /// No public URL was configured; http://localhost:<port> is used.
+    pub public_url_defaulted: bool,
+    /// tracing filter (`RUST_LOG`).
+    pub log_filter: String,
     pub discord: DiscordConfig,
     pub ytdlp: YtdlpConfig,
     pub ffmpeg_path: PathBuf,
@@ -56,8 +126,6 @@ pub struct Config {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("{0} fehlt")]
-    Missing(&'static str),
     #[error("{0} ist ungültig: {1}")]
     Invalid(&'static str, String),
 }
@@ -90,6 +158,7 @@ struct Vars(HashMap<String, String>);
 
 impl Vars {
     fn get(&self, k: &str) -> Option<&str> {
+        debug_assert!(OPTIONS.iter().any(|o| o.var == k), "{k} fehlt in config::OPTIONS");
         self.0.get(k).map(|s| s.trim()).filter(|s| !s.is_empty())
     }
     fn string(&self, k: &str, default: &str) -> String {
@@ -146,15 +215,6 @@ impl Config {
         }
         let v = Vars(merged);
 
-        let public_url: url::Url = v
-            .get("RT_PUBLIC_URL")
-            .ok_or(ConfigError::Missing("RT_PUBLIC_URL"))?
-            .parse()
-            .map_err(|e: url::ParseError| ConfigError::Invalid("RT_PUBLIC_URL", e.to_string()))?;
-        if public_url.scheme() != "http" && public_url.scheme() != "https" {
-            return Err(ConfigError::Invalid("RT_PUBLIC_URL", "nur http/https".into()));
-        }
-
         let bind = match v.get("RT_BIND") {
             Some(b) => b.parse().map_err(|e: std::net::AddrParseError| ConfigError::Invalid("RT_BIND", e.to_string()))?,
             None => {
@@ -162,6 +222,16 @@ impl Config {
                 SocketAddr::from(([0, 0, 0, 0], port))
             }
         };
+        let public_url_defaulted = v.get("RT_PUBLIC_URL").is_none();
+        let public_url: url::Url = v
+            .get("RT_PUBLIC_URL")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("http://localhost:{}", bind.port()))
+            .parse()
+            .map_err(|e: url::ParseError| ConfigError::Invalid("RT_PUBLIC_URL", e.to_string()))?;
+        if public_url.scheme() != "http" && public_url.scheme() != "https" {
+            return Err(ConfigError::Invalid("RT_PUBLIC_URL", "nur http/https".into()));
+        }
 
         let mut allowed_user_ids = Vec::new();
         for id in v.list("RT_ALLOWED_USER_IDS", "") {
@@ -194,6 +264,8 @@ impl Config {
         Ok(Config {
             bind,
             public_url,
+            public_url_defaulted,
+            log_filter: v.string("RUST_LOG", "info"),
             discord: DiscordConfig {
                 client_id: v.string("RT_DISCORD_CLIENT_ID", ""),
                 client_secret: v.string("RT_DISCORD_CLIENT_SECRET", ""),
@@ -231,13 +303,37 @@ impl Config {
         })
     }
 
-    /// Loads from the process environment plus an optional TOML file: `config_path` (CLI `--config`)
-    /// or else the file named by `RT_CONFIG`. Environment variables win over the file.
-    pub fn load(config_path: Option<&std::path::Path>) -> anyhow::Result<Config> {
-        let vars: HashMap<String, String> = std::env::vars().collect();
+    /// Merges the sources (flags > environment > `.env` > TOML) and builds the config.
+    pub fn from_sources(src: Sources) -> anyhow::Result<Config> {
+        let mut vars: HashMap<String, String> = HashMap::new();
+        if let Some(path) = &src.dotenv
+            && path.exists()
+        {
+            let items = dotenvy::from_path_iter(path)
+                .map_err(|e| anyhow::anyhow!("{} nicht lesbar: {e}", path.display()))?;
+            for item in items {
+                let (k, v) = item.map_err(|e| anyhow::anyhow!("{} ist fehlerhaft: {e}", path.display()))?;
+                vars.insert(k, v);
+            }
+        }
+        for layer in [src.env, src.flags] {
+            for (k, v) in layer {
+                if !v.trim().is_empty() {
+                    vars.insert(k, v);
+                }
+            }
+        }
+        Ok(Config::from_vars(&vars, src.toml.as_deref())?)
+    }
+
+    /// The real start: process environment, `env_file` (default `.env` in the working directory),
+    /// the TOML file from `--config` or `RT_CONFIG`, and the command-line flags. Then the helper
+    /// programs: the bundled ones in `bin/`, else those on the PATH.
+    pub fn load(config_path: Option<&std::path::Path>, env_file: Option<&std::path::Path>, flags: HashMap<String, String>) -> anyhow::Result<Config> {
+        let env: HashMap<String, String> = std::env::vars().collect();
         let path = config_path
             .map(|p| p.to_path_buf())
-            .or_else(|| vars.get("RT_CONFIG").filter(|s| !s.trim().is_empty()).map(PathBuf::from));
+            .or_else(|| env.get("RT_CONFIG").filter(|s| !s.trim().is_empty()).map(PathBuf::from));
         let toml = match path {
             Some(path) => Some(
                 std::fs::read_to_string(&path)
@@ -245,7 +341,22 @@ impl Config {
             ),
             None => None,
         };
-        Ok(Config::from_vars(&vars, toml.as_deref())?)
+        let dotenv = env_file.map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(".env"));
+        let explicit = |k: &str| flags.get(k).or_else(|| env.get(k)).filter(|v| !v.trim().is_empty()).cloned();
+        let (ytdlp_set, ffmpeg_set, js_set) = (explicit("RT_YTDLP"), explicit("RT_FFMPEG"), explicit("RT_JS_RUNTIME"));
+        let mut cfg = Config::from_sources(Sources { flags, env: env.clone(), dotenv: Some(dotenv.clone()), toml })?;
+        // values from .env or the TOML file count as explicit too
+        let configured = |set: Option<String>, current: &std::path::Path, default: &str| {
+            set.or_else(|| (current != std::path::Path::new(default)).then(|| current.display().to_string()))
+        };
+        let dirs: Vec<PathBuf> = env.get("PATH").map(|p| std::env::split_paths(p).collect()).unwrap_or_default();
+        let ytdlp = configured(ytdlp_set, &cfg.ytdlp.path, "bin/yt-dlp");
+        cfg.ytdlp.path = PathBuf::from(pick_tool(ytdlp.as_deref(), std::path::Path::new("bin/yt-dlp"), &["yt-dlp"], &dirs));
+        let ffmpeg = configured(ffmpeg_set, &cfg.ffmpeg_path, "bin/ffmpeg");
+        cfg.ffmpeg_path = PathBuf::from(pick_tool(ffmpeg.as_deref(), std::path::Path::new("bin/ffmpeg"), &["ffmpeg"], &dirs));
+        let js = js_set.or_else(|| (cfg.ytdlp.js_runtime != "deno:bin/deno").then(|| cfg.ytdlp.js_runtime.clone()));
+        cfg.ytdlp.js_runtime = js_runtime(js.as_deref(), std::path::Path::new("bin/deno"), &dirs);
+        Ok(cfg)
     }
 
     pub fn secure_cookies(&self) -> bool {
@@ -262,6 +373,49 @@ impl Config {
     pub fn base_path(&self) -> String {
         self.public_url.path().trim_end_matches('/').to_string()
     }
+}
+
+/// Is a helper program there? `spec` is a path (`bin/ffmpeg`), a name on the PATH (`ffmpeg`) or a
+/// yt-dlp runtime spec (`deno:bin/deno`, `node`).
+pub fn tool_available(spec: &str, dirs: &[PathBuf]) -> bool {
+    let spec = spec.split_once(':').map_or(spec, |(_, p)| p);
+    if spec.contains('/') { executable(std::path::Path::new(spec)) } else { on_path(spec, dirs) }
+}
+
+fn executable(p: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+fn on_path(name: &str, dirs: &[PathBuf]) -> bool {
+    dirs.iter().any(|d| executable(&d.join(name)))
+}
+
+/// A helper program: the configured path, else the bundled one, else one on the PATH, else the
+/// bundled path anyway (the start check then says what is missing).
+pub fn pick_tool(explicit: Option<&str>, bundled: &std::path::Path, names: &[&str], dirs: &[PathBuf]) -> String {
+    if let Some(e) = explicit {
+        return e.to_string();
+    }
+    if executable(bundled) {
+        return bundled.display().to_string();
+    }
+    names.iter().find(|n| on_path(n, dirs)).map(|n| n.to_string()).unwrap_or_else(|| bundled.display().to_string())
+}
+
+/// yt-dlp's `--js-runtimes` value: configured, bundled deno, deno or node from the PATH.
+pub fn js_runtime(explicit: Option<&str>, bundled_deno: &std::path::Path, dirs: &[PathBuf]) -> String {
+    if let Some(e) = explicit {
+        return e.to_string();
+    }
+    if executable(bundled_deno) {
+        return format!("deno:{}", bundled_deno.display());
+    }
+    ["deno", "node"]
+        .iter()
+        .find(|n| on_path(n, dirs))
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| format!("deno:{}", bundled_deno.display()))
 }
 
 #[cfg(test)]
@@ -312,8 +466,100 @@ mod tests {
     }
 
     #[test]
-    fn missing_public_url_errors() {
-        assert!(Config::from_vars(&vars(&[]), None).is_err());
+    fn public_url_defaults_to_localhost() {
+        let c = Config::from_vars(&vars(&[]), None).unwrap();
+        assert_eq!(c.public_url.as_str(), "http://localhost:8080/");
+        assert!(c.public_url_defaulted);
+        let c = Config::from_vars(&vars(&[("SERVER_PORT", "9000")]), None).unwrap();
+        assert_eq!(c.public_url.as_str(), "http://localhost:9000/");
+        let c = Config::from_vars(&vars(&[("RT_BIND", "127.0.0.1:7000")]), None).unwrap();
+        assert_eq!(c.public_url.as_str(), "http://localhost:7000/");
+        let c = Config::from_vars(&vars(&[("RT_PUBLIC_URL", "https://w.example")]), None).unwrap();
+        assert!(!c.public_url_defaulted);
+        assert!(Config::from_vars(&vars(&[("RT_PUBLIC_URL", "ftp://w.example")]), None).is_err());
+    }
+
+    #[test]
+    fn options_table_is_consistent() {
+        let mut flags = std::collections::HashSet::new();
+        let mut names = std::collections::HashSet::new();
+        for o in OPTIONS {
+            assert!(flags.insert(o.flag), "flag twice: {}", o.flag);
+            assert!(names.insert(o.var), "variable twice: {}", o.var);
+            assert!(o.flag.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'), "{}", o.flag);
+            assert!(!o.help.is_empty(), "{}", o.var);
+        }
+        // every variable from_vars reads is in the table (Vars::get checks this in debug builds)
+        Config::from_vars(&vars(&[]), None).unwrap();
+    }
+
+    #[test]
+    fn sources_in_order_flag_env_dotenv_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let dotenv = dir.path().join(".env");
+        std::fs::write(
+            &dotenv,
+            "# comment\nRT_MAX_HEIGHT=720\nexport RT_CACHE_MAX_GB=\"5\"\nRT_LOG_KEEP_DAYS=3\nRT_ROOM_IDLE_DAYS=9\n",
+        )
+        .unwrap();
+        let toml = "max_height = 480\ncache_max_gb = 7\nlog_keep_days = 4\nroom_idle_days = 8\nmax_height_unused = 1";
+        let c = Config::from_sources(Sources {
+            flags: vars(&[("RT_MAX_HEIGHT", "1440")]),
+            env: vars(&[("RT_CACHE_MAX_GB", "2")]),
+            dotenv: Some(dotenv.clone()),
+            toml: Some(toml.to_string()),
+        })
+        .unwrap();
+        assert_eq!(c.max_height, 1440, "flag wins");
+        assert_eq!(c.cache_max_bytes, 2_000_000_000, "then the environment");
+        assert_eq!(c.log_keep_days, 3, "then .env");
+        assert_eq!(c.room_idle_days, 9, ".env over the TOML file");
+        // a missing .env file is fine, a broken one is not
+        assert!(Config::from_sources(Sources { dotenv: Some(dir.path().join("nope")), ..Sources::default() }).is_ok());
+        std::fs::write(&dotenv, "RT_MAX_HEIGHT=\"unterminated\n").unwrap();
+        assert!(Config::from_sources(Sources { dotenv: Some(dotenv), ..Sources::default() }).is_err());
+    }
+
+    #[test]
+    fn log_filter_from_rust_log() {
+        assert_eq!(Config::from_vars(&vars(&[]), None).unwrap().log_filter, "info");
+        assert_eq!(Config::from_vars(&vars(&[("RUST_LOG", "debug")]), None).unwrap().log_filter, "debug");
+    }
+
+    #[test]
+    fn tools_fall_back_to_the_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        let path = dir.path().join("path");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&path).unwrap();
+        let exe = |p: &std::path::Path| {
+            std::fs::write(p, "#!/bin/sh\n").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let dirs = vec![path.clone()];
+        // nothing anywhere: keep the default, the start check reports it
+        assert_eq!(pick_tool(None, &bin.join("yt-dlp"), &["yt-dlp"], &dirs), bin.join("yt-dlp").display().to_string());
+        exe(&path.join("yt-dlp"));
+        assert_eq!(pick_tool(None, &bin.join("yt-dlp"), &["yt-dlp"], &dirs), "yt-dlp");
+        // the bundled one wins over the PATH, an explicit setting over both
+        exe(&bin.join("yt-dlp"));
+        assert_eq!(pick_tool(None, &bin.join("yt-dlp"), &["yt-dlp"], &dirs), bin.join("yt-dlp").display().to_string());
+        assert_eq!(pick_tool(Some("/opt/yt"), &bin.join("yt-dlp"), &["yt-dlp"], &dirs), "/opt/yt");
+        // JS runtime: bundled deno, else deno or node from the PATH
+        assert_eq!(js_runtime(None, &bin.join("deno"), &dirs), format!("deno:{}", bin.join("deno").display()));
+        exe(&path.join("node"));
+        assert_eq!(js_runtime(None, &bin.join("deno"), &dirs), "node");
+        exe(&path.join("deno"));
+        assert_eq!(js_runtime(None, &bin.join("deno"), &dirs), "deno");
+        exe(&bin.join("deno"));
+        assert_eq!(js_runtime(None, &bin.join("deno"), &dirs), format!("deno:{}", bin.join("deno").display()));
+        assert_eq!(js_runtime(Some("node"), &bin.join("deno"), &dirs), "node");
+        assert!(tool_available("node", &dirs));
+        assert!(tool_available(&format!("deno:{}", bin.join("deno").display()), &dirs));
+        assert!(!tool_available("ffmpeg", &dirs));
+        assert!(!tool_available(&bin.join("ffmpeg").display().to_string(), &dirs));
     }
 
     #[test]

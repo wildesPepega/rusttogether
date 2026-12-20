@@ -10,7 +10,6 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use rusttogether::app::{AppState, Overrides, build_router};
 use rusttogether::config::YtdlpConfig;
-use rusttogether::db::Db;
 use rusttogether::media::download::{DownloadEvent, Downloads};
 use rusttogether::media::{MediaService, MediaStatus};
 use rusttogether::tokens::MediaClaims;
@@ -192,7 +191,7 @@ async fn manager_serves_downloaded_video() {
     r.hls_only = true;
     let script = fake_ytdlp(dir.path(), None);
     let cfg = Arc::new(test_config(dir.path(), &[("RT_YTDLP", script.to_str().unwrap())]));
-    let state = AppState::new(cfg, Db::open_memory().unwrap(), Overrides { resolver: Some(Arc::new(r)), ..Default::default() })
+    let state = AppState::new(cfg, support::ready_db(), Overrides { resolver: Some(Arc::new(r)), ..Default::default() })
         .await
         .unwrap();
     state.access.set_room(1, HashSet::from([vid()]));
@@ -246,7 +245,7 @@ async fn unused_download_expires() {
     r.hls_only = true;
     let script = fake_ytdlp(dir.path(), None);
     let cfg = Arc::new(test_config(dir.path(), &[("RT_YTDLP", script.to_str().unwrap())]));
-    let state = AppState::new(cfg, Db::open_memory().unwrap(), Overrides { resolver: Some(Arc::new(r)), ..Default::default() })
+    let state = AppState::new(cfg, support::ready_db(), Overrides { resolver: Some(Arc::new(r)), ..Default::default() })
         .await
         .unwrap();
     state.access.set_room(1, HashSet::from([vid()]));

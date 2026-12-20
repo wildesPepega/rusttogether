@@ -34,6 +34,7 @@ pub struct AppState {
     pub oauth_states: Arc<crate::auth::discord::OAuthStates>,
     pub emotes: Arc<crate::emotes::Emotes>,
     pub live: Arc<crate::settings::LiveSettings>,
+    pub setup: Arc<crate::setup::Setup>,
 }
 
 /// Test seams; production passes `Overrides::default()`.
@@ -84,13 +85,27 @@ impl AppState {
         let emote_sources = live.text().emote_sets;
         let emotes = Arc::new(crate::emotes::Emotes::new(http.clone(), cfg.emotes.clone(), cfg.cache_dir.join("emotes")));
         emotes.set_sources(emote_sources);
-        Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms, emotes, live,
+        let setup = Arc::new(crate::setup::Setup::load(&db).await?);
+        Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms, emotes, live, setup,
             join_limits: Arc::new(Mutex::new(HashMap::new())),
             search_limits: Arc::new(Mutex::new(HashMap::new())),
             password_limits: Arc::new(Mutex::new(HashMap::new())),
             ip_limits: Arc::new(Mutex::new(HashMap::new())),
             oauth_states: Arc::default(),
         })
+    }
+
+    /// Back to the first-start setup without a restart (console command `reset-setup`).
+    pub async fn reopen_setup(&self) -> anyhow::Result<()> {
+        self.db
+            .call(|c| {
+                q::delete_setting(c, crate::settings::KEY_SETUP_DONE)?;
+                q::delete_setting(c, crate::settings::KEY_ADMINS)
+            })
+            .await?;
+        self.live.set_admins(Vec::new());
+        self.setup.set_done(false);
+        Ok(())
     }
 
     /// Deletes cached videos and pictures unused for the configured time (0 = keep).
@@ -185,6 +200,8 @@ pub fn build_router(state: AppState) -> Router {
         .merge(crate::auth::http::routes())
         .merge(crate::web::api_routes())
         .merge(crate::admin::routes())
+        .merge(crate::setup::routes())
         .merge(crate::web::page_routes());
-    crate::web::with_csrf(router, &state).with_state(state)
+    let router = crate::web::with_csrf(router, &state);
+    router.layer(axum::middleware::from_fn_with_state(state.clone(), crate::setup::gate)).with_state(state)
 }

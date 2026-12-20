@@ -11,7 +11,6 @@ use axum::response::IntoResponse;
 use axum::routing::get;
 use http_body_util::BodyExt;
 use rusttogether::app::{AppState, Overrides, build_router};
-use rusttogether::db::Db;
 use serde_json::{Value, json};
 use support::*;
 use tower::ServiceExt;
@@ -63,7 +62,7 @@ async fn state(dir: &std::path::Path, addr: SocketAddr, extra: &[(&str, &str)]) 
     let mut vars = vec![("RT_7TV_API", api.as_str()), ("RT_7TV_CDN", cdn.as_str()), ("RT_7TV_EMOTE_SETS", "01SETONE")];
     vars.extend_from_slice(extra);
     let cfg = Arc::new(test_config(dir, &vars));
-    AppState::new(cfg, Db::open_memory().unwrap(), Overrides::default()).await.unwrap()
+    AppState::new(cfg, support::ready_db(), Overrides::default()).await.unwrap()
 }
 
 async fn get_raw(state: &AppState, uri: &str) -> (StatusCode, Option<String>, Vec<u8>) {

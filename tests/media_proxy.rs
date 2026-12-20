@@ -7,7 +7,6 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use rusttogether::app::{AppState, Overrides, build_router};
-use rusttogether::db::Db;
 use rusttogether::media::{MediaService, MediaStatus};
 use rusttogether::tokens::MediaClaims;
 use rusttogether::youtube::VideoId;
@@ -29,7 +28,7 @@ async fn env_with(files: HashMap<String, Vec<u8>>, tweak: impl FnOnce(&mut FakeR
     tweak(&mut r);
     let resolver = Arc::new(r);
     let cfg = Arc::new(test_config(dir.path(), &[]));
-    let state = AppState::new(cfg, Db::open_memory().unwrap(), Overrides { resolver: Some(resolver.clone()), ..Default::default() })
+    let state = AppState::new(cfg, support::ready_db(), Overrides { resolver: Some(resolver.clone()), ..Default::default() })
         .await
         .unwrap();
     let vid = VideoId::parse(FIXTURE_ID).unwrap();

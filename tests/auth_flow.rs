@@ -63,6 +63,10 @@ struct Env {
 }
 
 async fn env(extra: &[(&str, &str)], user: &str) -> Env {
+    env_db(extra, user, support::ready_db()).await
+}
+
+async fn env_db(extra: &[(&str, &str)], user: &str, db: Db) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let fd = Arc::new(FakeDiscord::default());
     *fd.user_id.lock().unwrap() = user.into();
@@ -71,7 +75,7 @@ async fn env(extra: &[(&str, &str)], user: &str) -> Env {
     let mut vars = vec![("RT_DISCORD_API_BASE", api.as_str()), ("RT_ALLOWED_USER_IDS", "111")];
     vars.extend_from_slice(extra);
     let cfg = Arc::new(test_config(dir.path(), &vars));
-    let state = AppState::new(cfg, Db::open_memory().unwrap(), Overrides::default()).await.unwrap();
+    let state = AppState::new(cfg, db, Overrides::default()).await.unwrap();
     Env { state, fd, _dir: dir }
 }
 
@@ -725,4 +729,151 @@ async fn admin_adds_7tv_emotes_without_restart() {
     let r = call(&e, "DELETE", "/api/admin/emote-sets/user/01FE9DRF000009TR6M9N941CYW", Some(&admin), Some(ORIGIN), None).await;
     assert_eq!(r.json()["emote_sets"], json!([]));
     assert_eq!(names(&e).await, vec!["Glob"]);
+}
+
+
+// ---------- first start ----------
+
+fn with_code(e: &Env, uri: &str) -> String {
+    format!("{uri}{}code={}", if uri.contains('?') { "&" } else { "?" }, e.state.setup.code())
+}
+
+#[tokio::test]
+async fn a_new_server_sends_everybody_to_the_setup() {
+    let e = env_db(&[], ADMIN, Db::open_memory().unwrap()).await;
+    for page in ["/", "/r/abc", "/admin"] {
+        let r = call(&e, "GET", page, None, None, None).await;
+        assert_eq!(r.status, StatusCode::SEE_OTHER, "{page}");
+        assert_eq!(r.header("location"), "http://localhost:8080/setup");
+    }
+    let r = call(&e, "GET", "/api/rooms", None, None, None).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(r.json()["error"].as_str().unwrap().contains("eingerichtet"));
+    assert_eq!(call(&e, "GET", "/setup", None, None, None).await.status, StatusCode::OK);
+    assert_eq!(call(&e, "GET", "/static/js/main.js", None, None, None).await.status, StatusCode::OK);
+    assert_eq!(call(&e, "GET", "/healthz", None, None, None).await.status, StatusCode::OK);
+    assert_eq!(call(&e, "GET", "/api/me", None, None, None).await.status, StatusCode::OK);
+
+    // the setup API needs the code from the console
+    assert_eq!(call(&e, "GET", "/api/setup", None, None, None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&e, "GET", "/api/setup?code=AAAA-BBBB-CCCC", None, None, None).await.status, StatusCode::FORBIDDEN);
+    let code = e.state.setup.code().to_string();
+    let typed = code.to_lowercase().replace('-', " ");
+    let s = call(&e, "GET", &format!("/api/setup?code={}", typed.replace(' ', "%20")), None, None, None).await;
+    assert_eq!(s.status, StatusCode::OK, "case and separators do not matter");
+    let s = s.json();
+    assert_eq!(s["discord"]["configured"], true);
+    assert_eq!(s["discord"]["from_config"], true);
+    assert_eq!(s["discord"]["redirect_url"], "http://localhost:8080/auth/callback");
+    assert!(s["admin"].is_null());
+    assert_eq!(s["me"]["logged_in"], false);
+    assert_eq!(s["settings"]["room_creation"], "watchmasters");
+    assert_eq!(s["settings"]["cache_ttl_minutes"], 60);
+    assert!(!s.to_string().contains("\"secret\""), "the client secret stays on the server");
+
+    // admin: whoever logs in with Discord and claims it
+    let admin_uri = with_code(&e, "/api/setup/admin");
+    assert_eq!(call(&e, "POST", &admin_uri, None, Some(ORIGIN), None).await.status, StatusCode::UNAUTHORIZED);
+    let finish = json!({"room_creation": "discord", "cache_ttl_minutes": 120, "room_idle_days": 7, "klipy_key": ""});
+    let session = login(&e).await;
+    assert_eq!(
+        call(&e, "POST", &with_code(&e, "/api/setup/finish"), Some(&session), Some(ORIGIN), Some(finish.clone())).await.status,
+        StatusCode::BAD_REQUEST,
+        "no admin yet"
+    );
+    assert_eq!(call(&e, "POST", &admin_uri, Some(&session), None, None).await.status, StatusCode::FORBIDDEN, "CSRF guard");
+    let r = call(&e, "POST", &admin_uri, Some(&session), Some(ORIGIN), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["admin"]["id"], ADMIN);
+
+    for bad in [json!({"room_creation": "alle"}), json!({"cache_ttl_minutes": 999999}), json!({"klipy_key": "<x>"}), json!({"x": 1})] {
+        let mut body = finish.clone();
+        body.as_object_mut().unwrap().extend(bad.as_object().unwrap().clone());
+        let r = call(&e, "POST", &with_code(&e, "/api/setup/finish"), Some(&session), Some(ORIGIN), Some(body)).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let r = call(&e, "POST", &with_code(&e, "/api/setup/finish"), Some(&session), Some(ORIGIN), Some(finish)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+
+    // done: normal pages, settings applied, admin rights, setup closed
+    assert_eq!(call(&e, "GET", "/", None, None, None).await.status, StatusCode::OK);
+    assert_eq!(e.state.live.room_creation().as_str(), "discord");
+    assert_eq!(e.state.live.cache_ttl_secs(), 7200);
+    assert_eq!(e.state.live.room_idle_days(), 7);
+    let me = call(&e, "GET", "/api/me", Some(&session), None, None).await.json();
+    assert_eq!((me["admin"].as_bool(), me["can_create"].as_bool()), (Some(true), Some(true)));
+    assert_eq!(call(&e, "GET", "/api/admin", Some(&session), None, None).await.status, StatusCode::OK);
+    let r = call(&e, "GET", "/setup", None, None, None).await;
+    assert_eq!((r.status, r.header("location")), (StatusCode::SEE_OTHER, "http://localhost:8080/"));
+    assert_eq!(call(&e, "GET", &with_code(&e, "/api/setup"), None, None, None).await.status, StatusCode::NOT_FOUND);
+
+    // and it stays done after a restart
+    let db = e.state.db.clone();
+    let cfg = e.state.cfg.clone();
+    let again = AppState::new(cfg, db, Overrides::default()).await.unwrap();
+    assert!(again.setup.done());
+    assert!(again.live.is_admin(ADMIN.parse().unwrap()));
+}
+
+#[tokio::test]
+async fn discord_app_can_be_entered_during_setup() {
+    let e = env_db(&[("RT_DISCORD_CLIENT_ID", ""), ("RT_DISCORD_CLIENT_SECRET", "")], ADMIN, Db::open_memory().unwrap()).await;
+    let s = call(&e, "GET", &with_code(&e, "/api/setup"), None, None, None).await.json();
+    assert_eq!((s["discord"]["configured"].as_bool(), s["discord"]["from_config"].as_bool()), (Some(false), Some(false)));
+    let r = call(&e, "GET", "/auth/login", None, None, None).await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE, "no login without a Discord app");
+
+    let uri = with_code(&e, "/api/setup/discord");
+    for bad in [json!({"client_id": "abc", "client_secret": "s3cretValue"}), json!({"client_id": "123456789012345678", "client_secret": "x"}),
+                json!({"client_id": "123456789012345678", "client_secret": "has space here"})] {
+        assert_eq!(call(&e, "POST", &uri, None, Some(ORIGIN), Some(bad.clone())).await.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    let good = json!({"client_id": " 123456789012345678 ", "client_secret": "AbC-def_123456789"});
+    let r = call(&e, "POST", &uri, None, Some(ORIGIN), Some(good)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["discord"]["configured"], true);
+    assert_eq!(r.json()["discord"]["client_id"], "123456789012345678");
+    let r = call(&e, "GET", "/auth/login", None, None, None).await;
+    assert!(r.header("location").contains("client_id=123456789012345678"));
+    // a full login uses the stored secret
+    let session = login(&e).await;
+    assert!(session.starts_with("rt_session="));
+    assert_eq!(e.fd.token_calls.lock().unwrap().last().unwrap()["client_secret"], "AbC-def_123456789");
+
+    // configured by the environment: the setup does not touch it
+    let e = env_db(&[], ADMIN, Db::open_memory().unwrap()).await;
+    let r = call(&e, "POST", &with_code(&e, "/api/setup/discord"), None, Some(ORIGIN), Some(json!({"client_id": "123456789012345678", "client_secret": "AbC-def_123456789"}))).await;
+    assert_eq!(r.status, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn setup_codes_cannot_be_guessed() {
+    let e = env_db(&[], ADMIN, Db::open_memory().unwrap()).await;
+    let mut limited = false;
+    for _ in 0..40 {
+        let r = call(&e, "GET", "/api/setup?code=AAAABBBBCCCC", None, None, None).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(r.status, StatusCode::FORBIDDEN);
+    }
+    assert!(limited);
+    // even the right code waits now
+    assert_eq!(call(&e, "GET", &with_code(&e, "/api/setup"), None, None, None).await.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn setup_can_be_opened_again_while_running() {
+    let e = env(&[], ADMIN).await;
+    assert!(e.state.setup.done());
+    e.state.reopen_setup().await.unwrap();
+    assert!(!e.state.setup.done());
+    assert!(!e.state.live.is_admin(ADMIN.parse().unwrap()));
+    let r = call(&e, "GET", "/", None, None, None).await;
+    assert_eq!(r.header("location"), "http://localhost:8080/setup");
+    assert!(call(&e, "GET", &with_code(&e, "/api/setup"), None, None, None).await.json()["admin"].is_null());
+    // the stored state agrees after a restart
+    let again = AppState::new(e.state.cfg.clone(), e.state.db.clone(), Overrides::default()).await.unwrap();
+    assert!(!again.setup.done());
 }

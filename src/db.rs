@@ -243,6 +243,12 @@ impl Db {
         Ok(Db(Arc::new(Mutex::new(c))))
     }
 
+    /// For the command line, outside the async runtime.
+    pub fn call_blocking<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> anyhow::Result<T> {
+        let conn = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(f(&conn)?)
+    }
+
     pub async fn call<T, F>(&self, f: F) -> anyhow::Result<T>
     where
         T: Send + 'static,
@@ -527,6 +533,11 @@ pub mod q {
 
     pub fn setting(c: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
         c.query_row("SELECT value FROM settings WHERE key = ?1", params![key], |r| r.get(0)).optional()
+    }
+
+    pub fn delete_setting(c: &Connection, key: &str) -> rusqlite::Result<()> {
+        c.execute("DELETE FROM settings WHERE key = ?1", params![key])?;
+        Ok(())
     }
 
     pub fn set_setting(c: &Connection, key: &str, value: &str) -> rusqlite::Result<()> {
