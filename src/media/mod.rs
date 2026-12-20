@@ -1,0 +1,76 @@
+pub mod access;
+pub mod cache;
+pub mod download;
+pub mod http;
+pub mod manager;
+pub mod mpd;
+pub mod probe;
+
+use async_trait::async_trait;
+use serde::Serialize;
+use tokio::sync::broadcast;
+
+use crate::youtube::ytdlp::{PlaylistItem, VideoInfo, Ytdlp, YtdlpError};
+use crate::youtube::{PlaylistId, VideoId, YtRef};
+
+pub use access::AccessList;
+pub use manager::MediaManager;
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MediaStatus {
+    Unknown,
+    Resolving,
+    Streamable,
+    NotStreamable { reason: String },
+    Downloading { percent: f32, speed: Option<f64>, eta: Option<u64> },
+    Downloaded,
+    Failed { reason: String },
+}
+
+impl MediaStatus {
+    pub fn playable(&self) -> bool {
+        matches!(self, MediaStatus::Streamable | MediaStatus::Downloaded)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct VideoMeta {
+    pub id: VideoId,
+    pub title: String,
+    pub duration: f64,
+}
+
+#[async_trait]
+pub trait Resolver: Send + Sync {
+    async fn resolve(&self, id: &VideoId) -> Result<VideoInfo, YtdlpError>;
+    async fn playlist(&self, id: &PlaylistId) -> Result<Vec<PlaylistItem>, YtdlpError>;
+}
+
+/// The real resolver: yt-dlp with the configured maximum height.
+pub struct YtdlpResolver {
+    pub ytdlp: Ytdlp,
+    pub max_height: u32,
+}
+
+pub const PLAYLIST_LIMIT: usize = 200;
+
+#[async_trait]
+impl Resolver for YtdlpResolver {
+    async fn resolve(&self, id: &VideoId) -> Result<VideoInfo, YtdlpError> {
+        self.ytdlp.resolve(id, self.max_height).await
+    }
+    async fn playlist(&self, id: &PlaylistId) -> Result<Vec<PlaylistItem>, YtdlpError> {
+        self.ytdlp.playlist(id, PLAYLIST_LIMIT).await
+    }
+}
+
+#[async_trait]
+pub trait MediaService: Send + Sync {
+    async fn lookup(&self, r: &YtRef) -> Result<Vec<VideoMeta>, String>;
+    async fn prepare(&self, id: &VideoId) -> MediaStatus;
+    fn status(&self, id: &VideoId) -> MediaStatus;
+    fn subscribe(&self) -> broadcast::Receiver<(VideoId, MediaStatus)>;
+    async fn start_download(&self, id: &VideoId) -> Result<(), String>;
+    fn cancel_download(&self, id: &VideoId);
+}

@@ -1,0 +1,1000 @@
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
+
+use super::logic::{Playback, Queue, QueueEntry, SkipOutcome, SkipState, skip_outcome};
+use super::protocol::{ChatLine, ClientMsg, HistoryItem, MediaEntry, MemberInfo, MemberState, RoomInfo, ServerMsg};
+use crate::config::Config;
+use crate::db::{Db, RoomRow, StoredEntry, q};
+use crate::media::{AccessList, MediaService, MediaStatus, VideoMeta};
+use crate::names::{dedupe_name, validate_name};
+use crate::sponsorblock::{ALL_CATEGORIES, Segment, SegmentSource, filter_for_room};
+use crate::tokens::{MediaClaims, MediaTokenKey, random_token};
+use crate::util::{RateLimiter, now_secs, now_unix};
+use crate::youtube::{VideoId, parse_youtube_url};
+
+pub const CLOSED: &str = "Der Raum wird gerade neu gestartet. Bitte lade die Seite neu.";
+pub const BANNED: &str = "Du wurdest aus diesem Raum entfernt.";
+const TOKEN_LIFETIME: u64 = 12 * 3600;
+const CHAT_RING: usize = 100;
+const HISTORY_MAX: usize = 50;
+const QUEUE_MAX: usize = 500;
+const IDLE_SHUTDOWN: Duration = Duration::from_secs(60);
+const PERSIST_EVERY: Duration = Duration::from_secs(5);
+const END_GRACE: f64 = 1.0;
+
+pub struct RoomDeps {
+    pub db: Db,
+    pub media: Arc<dyn MediaService>,
+    pub segments: Arc<dyn SegmentSource>,
+    pub access: Arc<AccessList>,
+    pub tokens: Arc<MediaTokenKey>,
+    pub cfg: Arc<Config>,
+    pub ready_timeout: Duration,
+}
+
+#[derive(Debug, Clone)]
+pub struct JoinInfo {
+    pub name: String,
+    pub client_id: String,
+    pub tab_id: String,
+    /// Discord user id and avatar hash of a logged-in user.
+    pub discord: Option<(u64, Option<String>)>,
+    pub ip: IpAddr,
+}
+
+enum Cmd {
+    Join { info: JoinInfo, out: mpsc::Sender<ServerMsg>, reply: oneshot::Sender<Result<u64, String>> },
+    Leave { member: u64 },
+    Client { member: u64, msg: ClientMsg },
+    Lookup { member: u64, by: String, result: Result<Vec<VideoMeta>, String> },
+    Prepared { video: VideoId, status: MediaStatus },
+    Segments { video: VideoId, segments: Vec<Segment> },
+    InviteChanged { token: String },
+    Delete,
+}
+
+#[derive(Clone)]
+pub struct RoomHandle {
+    tx: mpsc::Sender<Cmd>,
+    online: Arc<AtomicUsize>,
+}
+
+impl RoomHandle {
+    pub async fn join(&self, info: JoinInfo, out: mpsc::Sender<ServerMsg>) -> Result<u64, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(Cmd::Join { info, out, reply }).await.map_err(|_| CLOSED.to_string())?;
+        rx.await.map_err(|_| CLOSED.to_string())?
+    }
+
+    pub async fn send(&self, member: u64, msg: ClientMsg) {
+        let _ = self.tx.send(Cmd::Client { member, msg }).await;
+    }
+
+    pub async fn leave(&self, member: u64) {
+        let _ = self.tx.send(Cmd::Leave { member }).await;
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+
+    pub fn online(&self) -> usize {
+        self.online.load(Ordering::SeqCst)
+    }
+}
+
+pub struct Rooms {
+    deps: Arc<RoomDeps>,
+    handles: AsyncMutex<HashMap<i64, RoomHandle>>,
+}
+
+impl Rooms {
+    pub fn new(deps: RoomDeps) -> Arc<Self> {
+        Arc::new(Rooms { deps: Arc::new(deps), handles: AsyncMutex::new(HashMap::new()) })
+    }
+
+    /// Handle of the room's actor, starting it from the database if it is not running.
+    pub async fn handle(self: &Arc<Self>, room_id: i64) -> anyhow::Result<RoomHandle> {
+        let mut handles = self.handles.lock().await;
+        if let Some(h) = handles.get(&room_id)
+            && !h.is_closed() {
+                return Ok(h.clone());
+            }
+        let db = self.deps.db.clone();
+        let (row, queue, history) = db
+            .call(move |c| Ok((q::room_by_id(c, room_id)?, q::load_queue(c, room_id)?, q::load_history(c, room_id)?)))
+            .await?;
+        let row = row.ok_or_else(|| anyhow::anyhow!("Raum existiert nicht"))?;
+        let (tx, rx) = mpsc::channel(256);
+        let online = Arc::new(AtomicUsize::new(0));
+        let actor = Actor::new(self.deps.clone(), row, queue, history, tx.clone(), online.clone());
+        tokio::spawn(actor.run(rx));
+        let h = RoomHandle { tx, online };
+        handles.insert(room_id, h.clone());
+        Ok(h)
+    }
+
+    /// Tells a running room that it was deleted; access is revoked either way.
+    pub async fn delete(&self, room_id: i64) {
+        if let Some(h) = self.handles.lock().await.remove(&room_id) {
+            let _ = h.tx.send(Cmd::Delete).await;
+        }
+        self.deps.access.remove_room(room_id);
+    }
+
+    pub async fn invite_changed(&self, room_id: i64, token: String) {
+        if let Some(h) = self.handles.lock().await.get(&room_id) {
+            let _ = h.tx.send(Cmd::InviteChanged { token }).await;
+        }
+    }
+
+    pub async fn online_count(&self, room_id: i64) -> usize {
+        self.handles.lock().await.get(&room_id).filter(|h| !h.is_closed()).map(|h| h.online()).unwrap_or(0)
+    }
+}
+
+struct Member {
+    id: u64,
+    name: String,
+    avatar: Option<String>,
+    client_id: String,
+    discord: bool,
+    owner: bool,
+    sid: String,
+    exp: u64,
+    state: MemberState,
+    ready_for: Option<VideoId>,
+    out: mpsc::Sender<ServerMsg>,
+    cmd_limit: RateLimiter,
+    chat_limit: RateLimiter,
+}
+
+impl Member {
+    fn info(&self) -> MemberInfo {
+        MemberInfo {
+            id: self.id,
+            name: self.name.clone(),
+            avatar: self.avatar.clone(),
+            owner: self.owner,
+            discord: self.discord,
+            state: self.state,
+        }
+    }
+}
+
+fn fmt_time(secs: f64) -> String {
+    let s = secs.max(0.0).round() as u64;
+    let (h, m, s) = (s / 3600, (s % 3600) / 60, s % 60);
+    if h > 0 { format!("{h}:{m:02}:{s:02}") } else { format!("{m}:{s:02}") }
+}
+
+fn category_name(c: &str) -> &str {
+    match c {
+        "sponsor" => "Sponsor",
+        "selfpromo" => "Eigenwerbung",
+        "interaction" => "Interaktionserinnerung",
+        "intro" => "Intro",
+        "outro" => "Abspann",
+        "preview" => "Vorschau",
+        "filler" => "Füllmaterial",
+        "music_offtopic" => "Nicht-Musik-Teil",
+        other => other,
+    }
+}
+
+fn to_entry(e: &QueueEntry) -> StoredEntry {
+    StoredEntry { video: e.video.as_str().to_string(), title: e.title.clone(), duration: e.duration, added_by: e.added_by.clone() }
+}
+
+struct Actor {
+    deps: Arc<RoomDeps>,
+    row: RoomRow,
+    self_tx: mpsc::Sender<Cmd>,
+    online: Arc<AtomicUsize>,
+    members: BTreeMap<u64, Member>,
+    next_member: u64,
+    pb: Playback,
+    current: Option<QueueEntry>,
+    queue: Queue,
+    history: VecDeque<HistoryItem>,
+    chat: VecDeque<ChatLine>,
+    segments: Vec<Segment>,
+    skip: SkipState,
+    media_status: HashMap<VideoId, MediaStatus>,
+    start_pending: bool,
+    start_deadline: Option<Instant>,
+    last_persist: Instant,
+    empty_since: Option<Instant>,
+    exit: bool,
+}
+
+impl Actor {
+    fn new(
+        deps: Arc<RoomDeps>,
+        row: RoomRow,
+        queue: Vec<StoredEntry>,
+        history: Vec<StoredEntry>,
+        self_tx: mpsc::Sender<Cmd>,
+        online: Arc<AtomicUsize>,
+    ) -> Self {
+        let now = now_secs();
+        let mut a = Actor {
+            deps,
+            self_tx,
+            online,
+            members: BTreeMap::new(),
+            next_member: 0,
+            pb: Playback::new(now),
+            current: None,
+            queue: Queue::from_stored(queue),
+            history: history
+                .into_iter()
+                .map(|e| HistoryItem { video: e.video, title: e.title, duration: e.duration })
+                .collect(),
+            chat: VecDeque::new(),
+            segments: Vec::new(),
+            skip: SkipState::default(),
+            media_status: HashMap::new(),
+            start_pending: false,
+            start_deadline: None,
+            last_persist: Instant::now(),
+            empty_since: Some(Instant::now()),
+            exit: false,
+            row,
+        };
+        if let Some(cur) = a.row.current.clone()
+            && let Some(video) = VideoId::parse(&cur.video) {
+                let entry = QueueEntry { id: 0, video: video.clone(), title: cur.title, duration: cur.duration, added_by: cur.added_by };
+                a.pb.load(video.clone(), entry.duration, now);
+                a.pb.seek(a.row.position, now);
+                a.current = Some(entry);
+                a.spawn_prepare(video.clone());
+                a.spawn_segments(video);
+            }
+        a.sync_access();
+        a
+    }
+
+    async fn run(mut self, mut rx: mpsc::Receiver<Cmd>) {
+        let mut media_rx = Some(self.deps.media.subscribe());
+        loop {
+            let wake = self.next_wake();
+            tokio::select! {
+                cmd = rx.recv() => match cmd {
+                    Some(c) => self.handle(c).await,
+                    None => break,
+                },
+                ev = recv_media(&mut media_rx) => {
+                    if let Some((v, s)) = ev {
+                        self.on_media(v, s);
+                    }
+                }
+                _ = tokio::time::sleep_until(wake.into()) => {}
+            }
+            self.tick().await;
+            if self.exit {
+                break;
+            }
+        }
+    }
+
+    // ---------- helpers ----------
+
+    fn room_segments(&self) -> Vec<Segment> {
+        filter_for_room(&self.segments, &self.row.categories)
+    }
+
+    fn send_to(&self, id: u64, msg: ServerMsg) {
+        if let Some(m) = self.members.get(&id) {
+            let _ = m.out.try_send(msg);
+        }
+    }
+
+    fn broadcast(&self, msg: ServerMsg) {
+        for m in self.members.values() {
+            let _ = m.out.try_send(msg.clone());
+        }
+    }
+
+    fn error(&self, id: u64, message: &str) {
+        self.send_to(id, ServerMsg::Error { message: message.to_string() });
+    }
+
+    fn push_chat(&mut self, from: Option<String>, text: String) {
+        let line = ChatLine { ts: now_secs(), from, text };
+        self.chat.push_back(line.clone());
+        while self.chat.len() > CHAT_RING {
+            self.chat.pop_front();
+        }
+        self.broadcast(ServerMsg::Chat { line });
+    }
+
+    fn system(&mut self, text: String) {
+        self.push_chat(None, text);
+    }
+
+    fn name_of(&self, id: u64) -> String {
+        self.members.get(&id).map(|m| m.name.clone()).unwrap_or_else(|| "Jemand".into())
+    }
+
+    fn members_info(&self) -> Vec<MemberInfo> {
+        self.members.values().map(Member::info).collect()
+    }
+
+    fn broadcast_members(&self) {
+        self.broadcast(ServerMsg::Members { members: self.members_info() });
+    }
+
+    fn broadcast_playback(&self) {
+        self.broadcast(ServerMsg::Playback { playback: self.pb.clone(), current: self.current.clone() });
+    }
+
+    fn broadcast_queue(&self) {
+        self.broadcast(ServerMsg::Queue { queue: self.queue.entries.clone() });
+    }
+
+    fn room_info(&self) -> RoomInfo {
+        RoomInfo { id: self.row.id, name: self.row.name.clone(), categories: self.row.categories.clone() }
+    }
+
+    fn invite_url(&self) -> String {
+        self.deps.cfg.url(&format!("/r/{}", self.row.invite_token))
+    }
+
+    fn status_of(&self, v: &VideoId) -> MediaStatus {
+        self.media_status.get(v).cloned().unwrap_or_else(|| self.deps.media.status(v))
+    }
+
+    fn media_entries(&self) -> Vec<MediaEntry> {
+        let mut seen = HashSet::new();
+        self.current
+            .iter()
+            .chain(self.queue.entries.iter())
+            .filter(|e| seen.insert(e.video.clone()))
+            .map(|e| MediaEntry { video: e.video.as_str().to_string(), status: self.status_of(&e.video) })
+            .collect()
+    }
+
+    fn in_room(&self, v: &VideoId) -> bool {
+        self.current.as_ref().is_some_and(|c| &c.video == v) || self.queue.entries.iter().any(|e| &e.video == v)
+    }
+
+    fn sync_access(&self) {
+        let mut set: HashSet<VideoId> = self.queue.entries.iter().map(|e| e.video.clone()).collect();
+        set.extend(self.current.iter().map(|c| c.video.clone()));
+        set.extend(self.history.iter().filter_map(|h| VideoId::parse(&h.video)));
+        self.deps.access.set_room(self.row.id, set);
+        self.deps.access.set_current(self.row.id, self.current.as_ref().map(|c| c.video.clone()));
+    }
+
+    fn sign_token(&self, sid: &str) -> (String, u64) {
+        let exp = now_unix() + TOKEN_LIFETIME;
+        (self.deps.tokens.sign(&MediaClaims { room: self.row.id, sid: sid.to_string(), exp }), exp)
+    }
+
+    fn spawn_prepare(&self, video: VideoId) {
+        let media = self.deps.media.clone();
+        let tx = self.self_tx.clone();
+        tokio::spawn(async move {
+            let status = media.prepare(&video).await;
+            let _ = tx.send(Cmd::Prepared { video, status }).await;
+        });
+    }
+
+    fn spawn_segments(&self, video: VideoId) {
+        let src = self.deps.segments.clone();
+        let tx = self.self_tx.clone();
+        tokio::spawn(async move {
+            let segments = src.segments(&video).await;
+            let _ = tx.send(Cmd::Segments { video, segments }).await;
+        });
+    }
+
+    fn prefetch_next(&self) {
+        if let Some(e) = self.queue.entries.first() {
+            let media = self.deps.media.clone();
+            let v = e.video.clone();
+            tokio::spawn(async move {
+                media.prepare(&v).await;
+            });
+        }
+    }
+
+    async fn persist_queue(&self) {
+        let id = self.row.id;
+        let entries = self.queue.to_stored();
+        let _ = self.deps.db.call(move |c| q::replace_queue(c, id, &entries)).await;
+    }
+
+    async fn persist_playback(&mut self) {
+        let id = self.row.id;
+        let cur = self.current.as_ref().map(to_entry);
+        let pos = self.pb.position_at(now_secs());
+        self.last_persist = Instant::now();
+        let _ = self.deps.db.call(move |c| q::save_playback(c, id, cur.as_ref(), pos)).await;
+    }
+
+    async fn push_history(&mut self, e: QueueEntry) {
+        let item = HistoryItem { video: e.video.as_str().to_string(), title: e.title.clone(), duration: e.duration };
+        self.history.push_front(item);
+        self.history.truncate(HISTORY_MAX);
+        let id = self.row.id;
+        let st = to_entry(&e);
+        let at = now_unix() as i64;
+        let _ = self.deps.db.call(move |c| q::push_history(c, id, &st, at)).await;
+        self.broadcast(ServerMsg::History { history: self.history.iter().cloned().collect() });
+    }
+
+    // ---------- playback flow ----------
+
+    /// Replaces the current video with `entry` (paused at 0, waiting for everyone to be ready).
+    async fn load_entry(&mut self, entry: QueueEntry) {
+        let now = now_secs();
+        let prev = self.current.take();
+        self.pb.load(entry.video.clone(), entry.duration, now);
+        let video = entry.video.clone();
+        self.current = Some(entry);
+        self.skip.reset();
+        self.segments.clear();
+        for m in self.members.values_mut() {
+            m.ready_for = None;
+            m.state = MemberState::Loading;
+        }
+        self.start_pending = true;
+        self.start_deadline = None;
+        if self.status_of(&video).playable() {
+            self.start_deadline = Some(Instant::now() + self.deps.ready_timeout);
+        }
+        self.spawn_prepare(video.clone());
+        self.spawn_segments(video);
+        self.broadcast_playback();
+        if let Some(p) = prev {
+            self.push_history(p).await;
+        }
+        self.broadcast_members();
+        self.sync_access();
+        self.persist_playback().await;
+        self.prefetch_next();
+    }
+
+    async fn advance(&mut self) {
+        match self.queue.pop_front() {
+            Some(next) => {
+                self.load_entry(next).await;
+                self.broadcast_queue();
+                self.persist_queue().await;
+            }
+            None => {
+                let now = now_secs();
+                if let Some(prev) = self.current.take() {
+                    self.pb = Playback::new(now);
+                    self.start_pending = false;
+                    self.start_deadline = None;
+                    self.segments.clear();
+                    self.broadcast_playback();
+                    self.push_history(prev).await;
+                    self.sync_access();
+                    self.persist_playback().await;
+                }
+            }
+        }
+    }
+
+    fn maybe_start(&mut self) {
+        if !self.start_pending || self.members.is_empty() {
+            return;
+        }
+        let Some(cur) = self.current.as_ref().map(|c| c.video.clone()) else { return };
+        if !self.status_of(&cur).playable() {
+            return;
+        }
+        let all_ready = self.members.values().all(|m| m.ready_for.as_ref() == Some(&cur));
+        let timed_out = self.start_deadline.is_some_and(|d| Instant::now() >= d);
+        if all_ready || timed_out {
+            self.start_pending = false;
+            self.start_deadline = None;
+            self.pb.play(now_secs());
+            self.broadcast_playback();
+        }
+    }
+
+    async fn do_skip(&mut self, seg: Segment) {
+        let now = now_secs();
+        let from = self.pb.position_at(now);
+        match skip_outcome(&seg, self.pb.duration) {
+            SkipOutcome::SeekTo(to) => {
+                self.pb.seek(to, now);
+                self.broadcast(ServerMsg::Skipped { uuid: seg.uuid.clone(), category: seg.category.clone(), from: seg.start, to });
+                self.broadcast_playback();
+            }
+            SkipOutcome::Advance => {
+                self.broadcast(ServerMsg::Skipped { uuid: seg.uuid.clone(), category: seg.category.clone(), from: seg.start, to: self.pb.duration });
+                self.advance().await;
+            }
+        }
+        let secs = (seg.end - from.max(seg.start)).max(0.0).round();
+        self.system(format!("{} übersprungen ({secs} s)", category_name(&seg.category)));
+    }
+
+    fn next_wake(&self) -> Instant {
+        let now_i = Instant::now();
+        let now = now_secs();
+        let mut wake = now_i + Duration::from_secs(3600);
+        let mut consider = |secs_from_now: f64| {
+            let d = Duration::from_secs_f64(secs_from_now.clamp(0.0, 3600.0));
+            wake = wake.min(now_i + d);
+        };
+        if self.pb.playing && self.pb.video.is_some() {
+            let pos = self.pb.position_at(now);
+            if let Some(seg) = self.skip.next_skip(&self.room_segments(), pos) {
+                consider(seg.start - pos);
+            }
+            if self.pb.duration > 0.0 {
+                let raw = self.pb.position + (now - self.pb.updated_at);
+                consider(self.pb.duration + END_GRACE - raw);
+            }
+            consider((self.last_persist + PERSIST_EVERY).saturating_duration_since(now_i).as_secs_f64());
+        }
+        if let Some(d) = self.start_deadline {
+            consider(d.saturating_duration_since(now_i).as_secs_f64());
+        }
+        if let Some(e) = self.empty_since {
+            consider((e + IDLE_SHUTDOWN).saturating_duration_since(now_i).as_secs_f64());
+        }
+        wake
+    }
+
+    async fn tick(&mut self) {
+        let now = now_secs();
+        if self.pb.playing && self.pb.video.is_some() {
+            let pos = self.pb.position_at(now);
+            let due = self.skip.next_skip(&self.room_segments(), pos).filter(|s| s.start <= pos + 0.05).cloned();
+            if let Some(seg) = due {
+                self.do_skip(seg).await;
+            } else if self.pb.duration > 0.0 && self.pb.position + (now - self.pb.updated_at) >= self.pb.duration + END_GRACE {
+                self.advance().await;
+            } else if self.last_persist.elapsed() >= PERSIST_EVERY {
+                self.persist_playback().await;
+            }
+        }
+        self.maybe_start();
+        if self.members.is_empty() && self.empty_since.is_some_and(|e| e.elapsed() >= IDLE_SHUTDOWN) {
+            self.persist_playback().await;
+            self.exit = true;
+        }
+    }
+
+    fn on_media(&mut self, video: VideoId, status: MediaStatus) {
+        if !self.in_room(&video) {
+            return;
+        }
+        self.media_status.insert(video.clone(), status.clone());
+        let is_current = self.current.as_ref().is_some_and(|c| c.video == video);
+        if is_current && status.playable() && self.start_pending && self.start_deadline.is_none() {
+            self.start_deadline = Some(Instant::now() + self.deps.ready_timeout);
+        }
+        self.broadcast(ServerMsg::Media { video: video.as_str().to_string(), status });
+        self.maybe_start();
+    }
+
+    // ---------- commands ----------
+
+    async fn handle(&mut self, cmd: Cmd) {
+        match cmd {
+            Cmd::Join { info, out, reply } => {
+                let r = self.join(info, out);
+                let _ = reply.send(r);
+            }
+            Cmd::Leave { member } => self.leave(member).await,
+            Cmd::Client { member, msg } => {
+                if self.members.contains_key(&member) {
+                    self.client(member, msg).await;
+                }
+            }
+            Cmd::Lookup { member, by, result } => self.on_lookup(member, by, result).await,
+            Cmd::Prepared { video, status } => self.on_media(video, status),
+            Cmd::Segments { video, segments } => {
+                if self.current.as_ref().is_some_and(|c| c.video == video) {
+                    self.segments = segments;
+                    // a person already watching inside a segment (e.g. after a restart) keeps watching it
+                    if !self.start_pending {
+                        let pos = self.pb.position_at(now_secs());
+                        let segs = self.room_segments();
+                        self.skip.on_manual_seek(&segs, pos);
+                    }
+                    self.broadcast(ServerMsg::Segments { video: video.as_str().to_string(), segments: self.room_segments() });
+                }
+            }
+            Cmd::InviteChanged { token } => {
+                self.row.invite_token = token;
+                self.row.banned.clear();
+                // members who are inside keep their access across reconnects
+                self.broadcast(ServerMsg::Invite { url: self.invite_url() });
+            }
+            Cmd::Delete => {
+                for m in self.members.values() {
+                    let _ = m.out.try_send(ServerMsg::Deleted);
+                    self.deps.access.revoke(&m.sid, m.exp);
+                }
+                self.members.clear();
+                self.deps.access.remove_room(self.row.id);
+                self.online.store(0, Ordering::SeqCst);
+                self.exit = true;
+            }
+        }
+    }
+
+    fn join(&mut self, info: JoinInfo, out: mpsc::Sender<ServerMsg>) -> Result<u64, String> {
+        if self.row.banned.contains(&info.client_id) {
+            return Err(BANNED.into());
+        }
+        let taken: Vec<&str> = self.members.values().map(|m| m.name.as_str()).collect();
+        let name = dedupe_name(&info.name, &taken);
+        self.next_member += 1;
+        let id = self.next_member;
+        let sid = random_token();
+        let (token, exp) = self.sign_token(&sid);
+        let owner = info.discord.as_ref().is_some_and(|(uid, _)| *uid == self.row.owner_id);
+        let avatar = info
+            .discord
+            .as_ref()
+            .and_then(|(uid, hash)| hash.as_ref().map(|h| self.deps.cfg.url(&format!("/avatar/{uid}/{h}"))));
+        let member = Member {
+            id,
+            name: name.clone(),
+            avatar,
+            client_id: info.client_id,
+            discord: info.discord.is_some(),
+            owner,
+            sid,
+            exp,
+            state: MemberState::Loading,
+            ready_for: None,
+            out,
+            cmd_limit: RateLimiter::new(10, Duration::from_secs(1)),
+            chat_limit: RateLimiter::new(5, Duration::from_secs(5)),
+        };
+        self.members.insert(id, member);
+        self.online.store(self.members.len(), Ordering::SeqCst);
+        self.empty_since = None;
+        let welcome = ServerMsg::Welcome {
+            you: id,
+            owner,
+            name: name.clone(),
+            room: self.room_info(),
+            members: self.members_info(),
+            playback: self.pb.clone(),
+            current: self.current.clone(),
+            queue: self.queue.entries.clone(),
+            history: self.history.iter().cloned().collect(),
+            chat: self.chat.iter().cloned().collect(),
+            media_token: token,
+            token_exp: exp,
+            server_time: now_secs(),
+            media: self.media_entries(),
+            segments: self.room_segments(),
+            invite: owner.then(|| self.invite_url()),
+        };
+        self.send_to(id, welcome);
+        for m in self.members.values().filter(|m| m.id != id) {
+            let _ = m.out.try_send(ServerMsg::Members { members: self.members_info() });
+        }
+        self.system(format!("{name} ist beigetreten"));
+        Ok(id)
+    }
+
+    async fn leave(&mut self, member: u64) {
+        let Some(m) = self.members.remove(&member) else { return };
+        self.online.store(self.members.len(), Ordering::SeqCst);
+        self.broadcast_members();
+        self.system(format!("{} hat den Raum verlassen", m.name));
+        if self.members.is_empty() {
+            if self.pb.playing {
+                self.pb.pause(now_secs());
+            }
+            self.empty_since = Some(Instant::now());
+            self.persist_playback().await;
+        } else {
+            self.maybe_start();
+        }
+    }
+
+    async fn on_lookup(&mut self, member: u64, by: String, result: Result<Vec<VideoMeta>, String>) {
+        let metas = match result {
+            Ok(m) if m.is_empty() => {
+                self.error(member, "Keine Videos gefunden");
+                return;
+            }
+            Ok(m) => m,
+            Err(e) => {
+                self.error(member, &format!("Video konnte nicht geladen werden: {e}"));
+                return;
+            }
+        };
+        let room_left = QUEUE_MAX.saturating_sub(self.queue.entries.len());
+        if room_left == 0 {
+            self.error(member, "Die Warteschlange ist voll");
+            return;
+        }
+        let count = metas.len().min(room_left);
+        let first_title = metas[0].title.clone();
+        for m in metas.into_iter().take(count) {
+            self.queue.push(m.id, m.title, m.duration, by.clone());
+        }
+        if self.current.is_none() {
+            if let Some(e) = self.queue.pop_front() {
+                self.load_entry(e).await;
+            }
+        } else {
+            self.prefetch_next();
+        }
+        self.broadcast_queue();
+        self.persist_queue().await;
+        self.sync_access();
+        if count == 1 {
+            self.system(format!("{by} hat „{first_title}“ hinzugefügt"));
+        } else {
+            self.system(format!("{by} hat {count} Videos hinzugefügt"));
+        }
+    }
+
+    async fn client(&mut self, id: u64, msg: ClientMsg) {
+        let now = now_secs();
+        let is_control = !matches!(
+            msg,
+            ClientMsg::Chat { .. } | ClientMsg::Status { .. } | ClientMsg::RefreshToken | ClientMsg::Ping { .. } | ClientMsg::Hello { .. }
+        );
+        if is_control {
+            let ok = self.members.get_mut(&id).is_some_and(|m| m.cmd_limit.check(Instant::now()));
+            if !ok {
+                self.error(id, "Zu viele Befehle");
+                return;
+            }
+        }
+        let name = self.name_of(id);
+        match msg {
+            ClientMsg::Hello { .. } | ClientMsg::Ping { .. } => {}
+            ClientMsg::Play => {
+                if self.pb.video.is_some() && !self.pb.playing {
+                    self.start_pending = false;
+                    self.start_deadline = None;
+                    self.pb.play(now);
+                    self.broadcast_playback();
+                    self.system(format!("{name} hat die Wiedergabe gestartet"));
+                }
+            }
+            ClientMsg::Pause => {
+                if self.pb.playing || self.start_pending {
+                    self.start_pending = false;
+                    self.start_deadline = None;
+                    self.pb.pause(now);
+                    self.broadcast_playback();
+                    self.persist_playback().await;
+                    self.system(format!("{name} hat pausiert"));
+                }
+            }
+            ClientMsg::Seek { pos } => {
+                if self.pb.video.is_some() && pos.is_finite() {
+                    self.pb.seek(pos, now);
+                    let segs = self.room_segments();
+                    self.skip.on_manual_seek(&segs, self.pb.position);
+                    self.broadcast_playback();
+                    self.system(format!("{name} hat auf {} gespult", fmt_time(self.pb.position)));
+                }
+            }
+            ClientMsg::Next => {
+                if self.current.is_some() {
+                    self.system(format!("{name} hat das Video übersprungen"));
+                    self.advance().await;
+                }
+            }
+            ClientMsg::PlayNow { entry } => {
+                if let Some(e) = self.queue.take(entry) {
+                    let title = e.title.clone();
+                    self.load_entry(e).await;
+                    self.broadcast_queue();
+                    self.persist_queue().await;
+                    self.system(format!("{name} spielt „{title}“ jetzt ab"));
+                }
+            }
+            ClientMsg::Add { url } => match parse_youtube_url(&url) {
+                None => self.error(id, "Ungültiger YouTube-Link"),
+                Some(r) => {
+                    let media = self.deps.media.clone();
+                    let tx = self.self_tx.clone();
+                    tokio::spawn(async move {
+                        let result = media.lookup(&r).await;
+                        let _ = tx.send(Cmd::Lookup { member: id, by: name, result }).await;
+                    });
+                }
+            },
+            ClientMsg::Remove { entry } => {
+                if let Some(e) = self.queue.remove(entry) {
+                    self.broadcast_queue();
+                    self.persist_queue().await;
+                    self.sync_access();
+                    self.system(format!("{name} hat „{}“ entfernt", e.title));
+                }
+            }
+            ClientMsg::Move { entry, to } => {
+                self.queue.move_to(entry, to);
+                self.broadcast_queue();
+                self.persist_queue().await;
+                self.prefetch_next();
+            }
+            ClientMsg::Requeue { video } => {
+                let item = self.history.iter().find(|h| h.video == video).cloned();
+                if let (Some(h), Some(v)) = (item, VideoId::parse(&video)) {
+                    self.on_lookup(id, name, Ok(vec![VideoMeta { id: v, title: h.title, duration: h.duration }])).await;
+                }
+            }
+            ClientMsg::Status { state, video } => {
+                let cur = self.current.as_ref().map(|c| c.video.clone());
+                let mut changed = false;
+                if let Some(m) = self.members.get_mut(&id) {
+                    changed = m.state != state;
+                    m.state = state;
+                    let matches = video.as_deref().is_some() && video.as_deref() == cur.as_ref().map(|v| v.as_str());
+                    if matches!(state, MemberState::Ready | MemberState::Playing) && matches {
+                        m.ready_for = cur;
+                    }
+                }
+                if changed {
+                    self.broadcast_members();
+                }
+                self.maybe_start();
+            }
+            ClientMsg::Ended { video } => {
+                let matches = self.current.as_ref().is_some_and(|c| c.video.as_str() == video);
+                if matches && self.pb.duration > 0.0 && self.pb.position_at(now) >= self.pb.duration - 1.0 {
+                    self.advance().await;
+                }
+            }
+            ClientMsg::Chat { text } => {
+                let text = text.trim().to_string();
+                if text.is_empty() {
+                    return;
+                }
+                if text.chars().count() > 500 {
+                    self.error(id, "Nachricht zu lang (höchstens 500 Zeichen)");
+                    return;
+                }
+                let ok = self.members.get_mut(&id).is_some_and(|m| m.chat_limit.check(Instant::now()));
+                if !ok {
+                    self.error(id, "Nicht so schnell!");
+                    return;
+                }
+                self.push_chat(Some(name), text);
+            }
+            ClientMsg::Rename { name: new } => match validate_name(&new) {
+                Err(e) => self.error(id, &e.to_string()),
+                Ok(new) => {
+                    let taken: Vec<&str> = self.members.values().filter(|m| m.id != id).map(|m| m.name.as_str()).collect();
+                    let new = dedupe_name(&new, &taken);
+                    if new != name {
+                        if let Some(m) = self.members.get_mut(&id) {
+                            m.name = new.clone();
+                        }
+                        self.send_to(id, ServerMsg::Renamed { name: new.clone() });
+                        self.broadcast_members();
+                        self.system(format!("{name} heißt jetzt {new}"));
+                    }
+                }
+            },
+            ClientMsg::UndoSkip { uuid } => {
+                if let Some(seg) = self.segments.iter().find(|s| s.uuid == uuid).cloned() {
+                    self.skip.suppress(&uuid);
+                    if self.current.is_some() {
+                        self.pb.seek(seg.start, now);
+                        self.broadcast_playback();
+                        self.system(format!("{name} hat das Überspringen rückgängig gemacht"));
+                    }
+                }
+            }
+            ClientMsg::Download { video } => match VideoId::parse(&video).filter(|v| self.in_room(v)) {
+                None => self.error(id, "Video nicht im Raum"),
+                Some(v) => {
+                    if let Err(e) = self.deps.media.start_download(&v).await {
+                        self.error(id, &e);
+                    } else {
+                        self.system(format!("{name} lädt ein Video herunter"));
+                    }
+                }
+            },
+            ClientMsg::CancelDownload { video } => {
+                if let Some(v) = VideoId::parse(&video).filter(|v| self.in_room(v)) {
+                    self.deps.media.cancel_download(&v);
+                }
+            }
+            ClientMsg::Kick { member, relink } => {
+                if !self.members.get(&id).is_some_and(|m| m.owner) {
+                    self.error(id, "Nur der Raumbesitzer darf das");
+                    return;
+                }
+                if member == id {
+                    return;
+                }
+                let Some(target) = self.members.remove(&member) else { return };
+                let _ = target.out.try_send(ServerMsg::Kicked);
+                self.deps.access.revoke(&target.sid, target.exp);
+                self.online.store(self.members.len(), Ordering::SeqCst);
+                if relink {
+                    let token = random_token();
+                    let rid = self.row.id;
+                    let t = token.clone();
+                    let _ = self.deps.db.call(move |c| q::set_invite_token(c, rid, &t)).await;
+                    self.row.invite_token = token;
+                    self.row.banned = vec![target.client_id.clone()];
+                } else if !self.row.banned.contains(&target.client_id) {
+                    self.row.banned.push(target.client_id.clone());
+                }
+                let rid = self.row.id;
+                let banned = self.row.banned.clone();
+                let _ = self.deps.db.call(move |c| q::set_banned(c, rid, &banned)).await;
+                self.broadcast_members();
+                self.system(format!("{} wurde aus dem Raum entfernt", target.name));
+                if relink {
+                    self.broadcast(ServerMsg::Invite { url: self.invite_url() });
+                }
+                self.maybe_start();
+            }
+            ClientMsg::SetCategories { categories } => {
+                if !self.members.get(&id).is_some_and(|m| m.owner) {
+                    self.error(id, "Nur der Raumbesitzer darf das");
+                    return;
+                }
+                let mut cats: Vec<String> = Vec::new();
+                for c in categories {
+                    if ALL_CATEGORIES.contains(&c.as_str()) && !cats.contains(&c) {
+                        cats.push(c);
+                    }
+                }
+                let rid = self.row.id;
+                let c2 = cats.clone();
+                let _ = self.deps.db.call(move |c| q::set_categories(c, rid, &c2)).await;
+                self.row.categories = cats;
+                self.broadcast(ServerMsg::Room { room: self.room_info() });
+                if let Some(cur) = &self.current {
+                    self.broadcast(ServerMsg::Segments { video: cur.video.as_str().to_string(), segments: self.room_segments() });
+                }
+            }
+            ClientMsg::RefreshToken => {
+                if let Some(sid) = self.members.get(&id).map(|m| m.sid.clone()) {
+                    let (token, exp) = self.sign_token(&sid);
+                    if let Some(m) = self.members.get_mut(&id) {
+                        m.exp = exp;
+                    }
+                    self.send_to(id, ServerMsg::Token { media_token: token, token_exp: exp });
+                }
+            }
+        }
+    }
+}
+
+async fn recv_media(rx: &mut Option<broadcast::Receiver<(VideoId, MediaStatus)>>) -> Option<(VideoId, MediaStatus)> {
+    loop {
+        let Some(r) = rx.as_mut() else { return std::future::pending().await };
+        match r.recv().await {
+            Ok(ev) => return Some(ev),
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => *rx = None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_time;
+
+    #[test]
+    fn time_format() {
+        assert_eq!(fmt_time(30.0), "0:30");
+        assert_eq!(fmt_time(754.0), "12:34");
+        assert_eq!(fmt_time(3661.0), "1:01:01");
+    }
+}

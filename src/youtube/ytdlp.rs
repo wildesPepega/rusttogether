@@ -1,0 +1,508 @@
+use std::time::Duration;
+
+use serde::Deserialize;
+
+use super::ids::{PlaylistId, VideoId};
+use crate::config::YtdlpConfig;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrackKind {
+    Video,
+    Audio,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StreamFormat {
+    pub itag: String,
+    pub kind: TrackKind,
+    pub mime: &'static str,
+    pub codecs: String,
+    pub family: &'static str,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    pub fps: Option<f32>,
+    pub bandwidth: u64,
+    pub filesize: Option<u64>,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    /// Unix time before which YouTube answers 403 for this URL (TV client); yt-dlp sleeps until then too.
+    pub available_at: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct VideoInfo {
+    pub id: VideoId,
+    pub title: String,
+    pub duration: f64,
+    pub is_live: bool,
+    pub formats: Vec<StreamFormat>,
+    pub expires_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlaylistItem {
+    pub id: VideoId,
+    pub title: String,
+    pub duration: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Progress {
+    pub downloaded: u64,
+    pub total: Option<u64>,
+    pub speed: Option<f64>,
+    pub eta: Option<u64>,
+    pub format_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum YtdlpError {
+    #[error("Video nicht verfügbar: {0}")]
+    Unavailable(String),
+    #[error("Anmeldung erforderlich (Altersbeschränkung, Mitglieder-Video oder Bot-Schutz)")]
+    LoginRequired,
+    #[error("Livestreams werden nicht unterstützt")]
+    Live,
+    #[error("Zeitüberschreitung bei yt-dlp")]
+    Timeout,
+    #[error("yt-dlp-Fehler: {0}")]
+    Failed(String),
+}
+
+pub const PROGRESS_TEMPLATE: &str = "download:RTPROG %(progress.downloaded_bytes)s %(progress.total_bytes)s %(progress.total_bytes_estimate)s %(progress.speed)s %(progress.eta)s %(info.format_id)s";
+
+#[derive(Deserialize)]
+struct RawInfo {
+    id: String,
+    title: Option<String>,
+    duration: Option<f64>,
+    is_live: Option<bool>,
+    live_status: Option<String>,
+    #[serde(default)]
+    formats: Vec<RawFormat>,
+}
+
+#[derive(Deserialize)]
+struct RawFormat {
+    format_id: String,
+    protocol: Option<String>,
+    container: Option<String>,
+    vcodec: Option<String>,
+    acodec: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<f32>,
+    tbr: Option<f64>,
+    filesize: Option<u64>,
+    has_drm: Option<bool>,
+    language_preference: Option<i64>,
+    url: Option<String>,
+    #[serde(default)]
+    http_headers: std::collections::BTreeMap<String, String>,
+    available_at: Option<f64>,
+}
+
+fn present(c: &Option<String>) -> Option<&str> {
+    c.as_deref().filter(|c| !c.is_empty() && *c != "none")
+}
+
+pub(crate) fn video_family(codec: &str) -> Option<&'static str> {
+    if codec.starts_with("av01") {
+        Some("av01")
+    } else if codec == "vp9" || codec.starts_with("vp09") {
+        Some("vp09")
+    } else if codec.starts_with("avc1") {
+        Some("avc1")
+    } else {
+        None
+    }
+}
+
+pub(crate) fn audio_family(codec: &str) -> Option<&'static str> {
+    if codec == "opus" {
+        Some("opus")
+    } else if codec.starts_with("mp4a") {
+        Some("mp4a")
+    } else {
+        None
+    }
+}
+
+fn url_expire(url: &str) -> Option<u64> {
+    url::Url::parse(url)
+        .ok()?
+        .query_pairs()
+        .find(|(k, _)| k == "expire")
+        .and_then(|(_, v)| v.parse().ok())
+}
+
+fn convert(f: &RawFormat, max_height: u32) -> Option<StreamFormat> {
+    if f.protocol.as_deref() != Some("https") || f.has_drm == Some(true) || f.format_id.contains("drc") {
+        return None;
+    }
+    let container = f.container.as_deref()?;
+    if !container.ends_with("_dash") {
+        return None;
+    }
+    let url = f.url.clone()?;
+    let webm = container.starts_with("webm");
+    let (kind, codecs, family, mime) = match (present(&f.vcodec), present(&f.acodec)) {
+        (Some(v), None) => {
+            if f.height.unwrap_or(0) > max_height {
+                return None;
+            }
+            (TrackKind::Video, v, video_family(v)?, if webm { "video/webm" } else { "video/mp4" })
+        }
+        (None, Some(a)) => (TrackKind::Audio, a, audio_family(a)?, if webm { "audio/webm" } else { "audio/mp4" }),
+        _ => return None,
+    };
+    let itag = f.format_id.split('-').next().unwrap_or(&f.format_id).to_string();
+    Some(StreamFormat {
+        itag,
+        kind,
+        mime,
+        codecs: codecs.to_string(),
+        family,
+        width: f.width,
+        height: f.height,
+        fps: f.fps,
+        bandwidth: (f.tbr.unwrap_or(0.0) * 1000.0).round() as u64,
+        filesize: f.filesize,
+        url,
+        headers: f.http_headers.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+        available_at: f.available_at.filter(|t| *t > 0.0).map(|t| t.ceil() as u64),
+    })
+}
+
+/// Parses `yt-dlp -J` output and keeps only plain-HTTPS DASH tracks usable by the proxy.
+pub fn parse_info_json(json: &str, max_height: u32) -> Result<VideoInfo, YtdlpError> {
+    let raw: RawInfo = serde_json::from_str(json).map_err(|e| YtdlpError::Failed(format!("ungültige Ausgabe: {e}")))?;
+    if raw.is_live == Some(true) || matches!(raw.live_status.as_deref(), Some("is_live" | "is_upcoming")) {
+        return Err(YtdlpError::Live);
+    }
+    let id = VideoId::parse(&raw.id).ok_or_else(|| YtdlpError::Failed("ungültige Video-ID".into()))?;
+    // itag -> (language preference, format)
+    let mut best: Vec<(i64, StreamFormat)> = Vec::new();
+    for f in &raw.formats {
+        let Some(sf) = convert(f, max_height) else { continue };
+        let pref = f.language_preference.unwrap_or(-1000);
+        match best.iter_mut().find(|(_, b)| b.itag == sf.itag) {
+            Some(slot) if slot.0 < pref => *slot = (pref, sf),
+            Some(_) => {}
+            None => best.push((pref, sf)),
+        }
+    }
+    let formats: Vec<StreamFormat> = best.into_iter().map(|(_, f)| f).collect();
+    let now = crate::util::now_unix();
+    let expires_at = formats.iter().filter_map(|f| url_expire(&f.url)).min().unwrap_or(now + 5 * 3600);
+    Ok(VideoInfo {
+        id,
+        title: raw.title.unwrap_or_else(|| "Unbenanntes Video".into()),
+        duration: raw.duration.unwrap_or(0.0),
+        is_live: false,
+        formats,
+        expires_at,
+    })
+}
+
+/// Parses `yt-dlp -J --flat-playlist` output.
+pub fn parse_flat_playlist(json: &str, limit: usize) -> Vec<PlaylistItem> {
+    #[derive(Deserialize)]
+    struct Flat {
+        #[serde(default)]
+        entries: Vec<FlatEntry>,
+    }
+    #[derive(Deserialize)]
+    struct FlatEntry {
+        id: Option<String>,
+        title: Option<String>,
+        duration: Option<f64>,
+    }
+    let Ok(flat) = serde_json::from_str::<Flat>(json) else { return Vec::new() };
+    flat.entries
+        .into_iter()
+        .filter_map(|e| {
+            let id = VideoId::parse(e.id.as_deref()?)?;
+            let title = e.title.unwrap_or_default();
+            if title == "[Private video]" || title == "[Deleted video]" {
+                return None;
+            }
+            Some(PlaylistItem { id, title, duration: e.duration })
+        })
+        .take(limit)
+        .collect()
+}
+
+fn na_num(s: &str) -> Option<f64> {
+    if s == "NA" || s == "None" { None } else { s.parse::<f64>().ok() }
+}
+
+/// Parses one line produced by [`PROGRESS_TEMPLATE`].
+pub fn parse_progress_line(line: &str) -> Option<Progress> {
+    let mut it = line.split_whitespace();
+    if it.next()? != "RTPROG" {
+        return None;
+    }
+    let downloaded = na_num(it.next()?)?;
+    let total = na_num(it.next()?);
+    let estimate = na_num(it.next()?);
+    let speed = na_num(it.next()?);
+    let eta = na_num(it.next()?);
+    let format_id = it.next()?.to_string();
+    Some(Progress {
+        downloaded: downloaded as u64,
+        total: total.or(estimate).map(|t| t as u64),
+        speed,
+        eta: eta.map(|e| e as u64),
+        format_id,
+    })
+}
+
+/// Maps yt-dlp's stderr to a user-facing error.
+pub fn classify_error(stderr: &str) -> YtdlpError {
+    let last_error = stderr
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("ERROR:").map(|e| e.trim().to_string()));
+    let lower = stderr.to_lowercase();
+    if lower.contains("sign in to confirm") || lower.contains("members-only") || lower.contains("join this channel") {
+        return YtdlpError::LoginRequired;
+    }
+    if lower.contains("live event") || lower.contains("premieres in") {
+        return YtdlpError::Live;
+    }
+    let msg = last_error.unwrap_or_else(|| "unbekannter Fehler".into());
+    let short: String = msg.chars().take(200).collect();
+    if lower.contains("video unavailable") || lower.contains("private video") || lower.contains("removed") {
+        return YtdlpError::Unavailable(short);
+    }
+    YtdlpError::Failed(short)
+}
+
+#[derive(Clone)]
+pub struct Ytdlp {
+    pub cfg: YtdlpConfig,
+}
+
+impl Ytdlp {
+    pub fn new(cfg: YtdlpConfig) -> Self {
+        Ytdlp { cfg }
+    }
+
+    pub fn base_args(&self) -> Vec<String> {
+        let mut a: Vec<String> = vec!["--ignore-config".into(), "--no-warnings".into(), "--js-runtimes".into(), self.cfg.js_runtime.clone()];
+        if let Some(c) = &self.cfg.cookies {
+            a.push("--cookies".into());
+            a.push(c.to_string_lossy().into_owned());
+        }
+        a.extend(self.cfg.extra_args.iter().cloned());
+        a
+    }
+
+    async fn run_json(&self, args: Vec<String>, timeout: Duration) -> Result<String, YtdlpError> {
+        let mut cmd = tokio::process::Command::new(&self.cfg.path);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = cmd.spawn().map_err(|e| YtdlpError::Failed(format!("yt-dlp konnte nicht gestartet werden: {e}")))?;
+        let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+            Err(_) => return Err(YtdlpError::Timeout),
+            Ok(Err(e)) => return Err(YtdlpError::Failed(e.to_string())),
+            Ok(Ok(o)) => o,
+        };
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            tracing::warn!(args = ?args, "yt-dlp failed: {}", stderr.trim());
+            return Err(classify_error(&stderr));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    pub async fn resolve(&self, id: &VideoId, max_height: u32) -> Result<VideoInfo, YtdlpError> {
+        let mut args = self.base_args();
+        args.extend(["-J".into(), "--no-playlist".into(), id.watch_url()]);
+        let json = self.run_json(args, Duration::from_secs(60)).await?;
+        parse_info_json(&json, max_height)
+    }
+
+    pub async fn playlist(&self, id: &PlaylistId, limit: usize) -> Result<Vec<PlaylistItem>, YtdlpError> {
+        let mut args = self.base_args();
+        args.extend(["-J".into(), "--flat-playlist".into(), "--playlist-end".into(), limit.to_string(), id.url()]);
+        let json = self.run_json(args, Duration::from_secs(60)).await?;
+        Ok(parse_flat_playlist(&json, limit))
+    }
+
+    /// Self-update of the standalone binary; failures are only logged.
+    pub async fn update(&self) {
+        let res = tokio::process::Command::new(&self.cfg.path)
+            .arg("-U")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await;
+        match res {
+            Ok(o) => tracing::info!("yt-dlp -U: {}", String::from_utf8_lossy(&o.stdout).trim()),
+            Err(e) => tracing::warn!("yt-dlp -U fehlgeschlagen: {e}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    /// Needs network and a real yt-dlp: `RT_TEST_YTDLP=/path/yt-dlp cargo test -- --ignored live_resolve`
+    #[tokio::test]
+    #[ignore]
+    async fn live_resolve() {
+        let path = std::env::var("RT_TEST_YTDLP").expect("RT_TEST_YTDLP");
+        let y = Ytdlp::new(YtdlpConfig { path: path.into(), js_runtime: "node".into(), cookies: None, extra_args: vec![] });
+        let info = y.resolve(&VideoId::parse("jNQXAC9IVRw").unwrap(), 1080).await.unwrap();
+        assert!(!info.formats.is_empty());
+        assert!(info.formats.iter().any(|f| f.kind == TrackKind::Audio));
+    }
+
+    fn fixture() -> String {
+        std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ytdlp_info.json")).unwrap()
+    }
+
+    #[test]
+    fn parses_fixture() {
+        let info = parse_info_json(&fixture(), 1080).unwrap();
+        assert_eq!(info.id.as_str(), "jNQXAC9IVRw");
+        assert_eq!(info.title, "Me at the zoo");
+        assert_eq!(info.duration, 19.0);
+        let itags: BTreeSet<&str> = info.formats.iter().map(|f| f.itag.as_str()).collect();
+        let want: BTreeSet<&str> = ["395", "242", "278", "133", "134", "160", "249", "250", "251", "139", "140"].into();
+        assert_eq!(itags, want);
+        let f = |i: &str| info.formats.iter().find(|f| f.itag == i).unwrap();
+        assert_eq!(f("395").family, "av01");
+        assert_eq!(f("395").mime, "video/mp4");
+        assert!(f("395").codecs.starts_with("av01."));
+        assert_eq!(f("395").filesize, Some(223779));
+        assert_eq!(f("395").kind, TrackKind::Video);
+        assert_eq!(f("278").family, "vp09");
+        assert_eq!(f("278").mime, "video/webm");
+        assert_eq!(f("133").family, "avc1");
+        assert_eq!(f("251").family, "opus");
+        assert_eq!(f("251").mime, "audio/webm");
+        assert_eq!(f("251").kind, TrackKind::Audio);
+        assert_eq!(f("140").family, "mp4a");
+        assert_eq!(f("140").mime, "audio/mp4");
+        assert_eq!(f("140").codecs, "mp4a.40.2");
+        assert!(f("140").bandwidth > 120_000 && f("140").bandwidth < 140_000);
+        assert_eq!(info.expires_at, 1797743330);
+    }
+
+    #[test]
+    fn available_at_parsed() {
+        let mut v: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
+        for f in v["formats"].as_array_mut().unwrap() {
+            if f["format_id"] == "251" {
+                f["available_at"] = serde_json::json!(1797732849);
+            }
+        }
+        let info = parse_info_json(&v.to_string(), 1080).unwrap();
+        let f = |id: &str| info.formats.iter().find(|f| f.itag == id).unwrap().clone();
+        assert_eq!(f("251").available_at, Some(1797732849));
+        assert_eq!(f("140").available_at, None);
+    }
+
+    #[test]
+    fn max_height_filters() {
+        let info = parse_info_json(&fixture(), 144).unwrap();
+        let v: BTreeSet<&str> = info.formats.iter().filter(|f| f.kind == TrackKind::Video).map(|f| f.itag.as_str()).collect();
+        assert_eq!(v, ["160", "278"].into());
+    }
+
+    #[test]
+    fn live_rejected() {
+        let mut j: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
+        j["is_live"] = true.into();
+        assert_eq!(parse_info_json(&j.to_string(), 1080).unwrap_err(), YtdlpError::Live);
+        let mut j: serde_json::Value = serde_json::from_str(&fixture()).unwrap();
+        j["live_status"] = "is_upcoming".into();
+        assert_eq!(parse_info_json(&j.to_string(), 1080).unwrap_err(), YtdlpError::Live);
+    }
+
+    #[test]
+    fn multilang_audio_keeps_preferred() {
+        let j = serde_json::json!({
+            "id": "jNQXAC9IVRw", "title": "t", "duration": 5.0,
+            "formats": [
+                {"format_id": "251-0", "ext": "webm", "protocol": "https", "container": "webm_dash", "vcodec": "none", "acodec": "opus", "tbr": 100.0, "language_preference": -1, "url": "https://u/a?expire=10"},
+                {"format_id": "251-1", "ext": "webm", "protocol": "https", "container": "webm_dash", "vcodec": "none", "acodec": "opus", "tbr": 100.0, "language_preference": 10, "url": "https://u/b?expire=10"},
+                {"format_id": "251-drc", "ext": "webm", "protocol": "https", "container": "webm_dash", "vcodec": "none", "acodec": "opus", "tbr": 100.0, "url": "https://u/c?expire=10"}
+            ]
+        });
+        let info = parse_info_json(&j.to_string(), 1080).unwrap();
+        assert_eq!(info.formats.len(), 1);
+        assert_eq!(info.formats[0].itag, "251");
+        assert_eq!(info.formats[0].url, "https://u/b?expire=10");
+    }
+
+    #[test]
+    fn progress_lines() {
+        assert_eq!(
+            parse_progress_line("RTPROG 1024 2048 NA 512.5 3 395"),
+            Some(Progress { downloaded: 1024, total: Some(2048), speed: Some(512.5), eta: Some(3), format_id: "395".into() })
+        );
+        assert_eq!(
+            parse_progress_line("RTPROG 10 NA 4000.0 NA NA 251"),
+            Some(Progress { downloaded: 10, total: Some(4000), speed: None, eta: None, format_id: "251".into() })
+        );
+        assert_eq!(parse_progress_line("[download] 5%"), None);
+        assert_eq!(parse_progress_line("RTPROG x"), None);
+    }
+
+    #[test]
+    fn classifies_errors() {
+        assert_eq!(
+            classify_error("WARNING: x\nERROR: [youtube] abc: Sign in to confirm your age. This video may be inappropriate"),
+            YtdlpError::LoginRequired
+        );
+        assert_eq!(classify_error("ERROR: [youtube] abc: Sign in to confirm you’re not a bot"), YtdlpError::LoginRequired);
+        assert!(matches!(
+            classify_error("ERROR: [youtube] abc: Video unavailable. This video has been removed by the uploader"),
+            YtdlpError::Unavailable(_)
+        ));
+        assert!(matches!(classify_error("ERROR: [youtube] abc: Private video"), YtdlpError::Unavailable(_)));
+        assert_eq!(
+            classify_error("WARNING: a\nERROR: something weird happened\n"),
+            YtdlpError::Failed("something weird happened".into())
+        );
+        assert_eq!(classify_error(""), YtdlpError::Failed("unbekannter Fehler".into()));
+    }
+
+    #[test]
+    fn flat_playlist_skips_private() {
+        let j = serde_json::json!({"entries": [
+            {"id": "jNQXAC9IVRw", "title": "A", "duration": 19.0},
+            {"id": "aaaaaaaaaaa", "title": "[Private video]"},
+            {"id": "bad", "title": "B"},
+            {"id": "bbbbbbbbbbb", "title": "C"}
+        ]});
+        let items = parse_flat_playlist(&j.to_string(), 200);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0], PlaylistItem { id: VideoId::parse("jNQXAC9IVRw").unwrap(), title: "A".into(), duration: Some(19.0) });
+        assert_eq!(items[1].duration, None);
+        assert_eq!(parse_flat_playlist(&j.to_string(), 1).len(), 1);
+        assert!(parse_flat_playlist("not json", 5).is_empty());
+    }
+
+    #[test]
+    fn base_args_include_runtime_and_cookies() {
+        let y = Ytdlp::new(YtdlpConfig {
+            path: "bin/yt-dlp".into(),
+            js_runtime: "node".into(),
+            cookies: Some("cookies.txt".into()),
+            extra_args: vec!["--foo".into()],
+        });
+        assert_eq!(
+            y.base_args(),
+            vec!["--ignore-config", "--no-warnings", "--js-runtimes", "node", "--cookies", "cookies.txt", "--foo"]
+        );
+    }
+}

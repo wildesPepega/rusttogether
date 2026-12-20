@@ -1,0 +1,513 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use rusqlite::{Connection, OptionalExtension, params};
+
+#[derive(Clone)]
+pub struct Db(Arc<Mutex<Connection>>);
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionRow {
+    pub id: String,
+    pub discord_id: u64,
+    pub name: String,
+    pub avatar: Option<String>,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub token_expires: i64,
+    pub can_create: bool,
+    pub role_checked_at: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoomRow {
+    pub id: i64,
+    pub owner_id: u64,
+    pub name: String,
+    pub invite_token: String,
+    pub categories: Vec<String>,
+    pub current: Option<StoredEntry>,
+    pub position: f64,
+    pub banned: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEntry {
+    pub video: String,
+    pub title: String,
+    pub duration: f64,
+    pub added_by: String,
+}
+
+const SCHEMA_V1: &str = "
+CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    discord_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    avatar TEXT,
+    access_token TEXT NOT NULL,
+    refresh_token TEXT NOT NULL,
+    token_expires INTEGER NOT NULL,
+    can_create INTEGER NOT NULL,
+    role_checked_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE rooms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    owner_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    invite_token TEXT NOT NULL UNIQUE,
+    categories TEXT NOT NULL,
+    current_video TEXT,
+    current_title TEXT,
+    current_duration REAL,
+    current_added_by TEXT,
+    position REAL NOT NULL DEFAULT 0,
+    banned TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+);
+CREATE INDEX rooms_owner ON rooms(owner_id);
+CREATE TABLE queue (
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    pos INTEGER NOT NULL,
+    video TEXT NOT NULL,
+    title TEXT NOT NULL,
+    duration REAL NOT NULL,
+    added_by TEXT NOT NULL,
+    PRIMARY KEY (room_id, pos)
+);
+CREATE TABLE history (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    video TEXT NOT NULL,
+    title TEXT NOT NULL,
+    duration REAL NOT NULL,
+    added_by TEXT NOT NULL,
+    played_at INTEGER NOT NULL
+);
+CREATE INDEX history_room ON history(room_id, id);
+CREATE TABLE sponsor_cache (
+    video TEXT PRIMARY KEY,
+    json TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL
+);
+";
+
+fn migrate(c: &mut Connection) -> rusqlite::Result<()> {
+    c.execute_batch("PRAGMA foreign_keys=ON;")?;
+    let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if v < 1 {
+        let tx = c.transaction()?;
+        tx.execute_batch(SCHEMA_V1)?;
+        tx.execute_batch("PRAGMA user_version = 1;")?;
+        tx.commit()?;
+    }
+    Ok(())
+}
+
+impl Db {
+    pub fn open(path: &Path) -> anyhow::Result<Db> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let mut c = Connection::open(path)?;
+        c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")?;
+        migrate(&mut c)?;
+        Ok(Db(Arc::new(Mutex::new(c))))
+    }
+
+    pub fn open_memory() -> anyhow::Result<Db> {
+        let mut c = Connection::open_in_memory()?;
+        migrate(&mut c)?;
+        Ok(Db(Arc::new(Mutex::new(c))))
+    }
+
+    pub async fn call<T, F>(&self, f: F) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> rusqlite::Result<T> + Send + 'static,
+    {
+        let inner = self.0.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let conn = inner.lock().unwrap_or_else(|e| e.into_inner());
+            f(&conn)
+        })
+        .await?;
+        Ok(res?)
+    }
+}
+
+pub mod q {
+    use super::*;
+
+    fn json_list(v: &[String]) -> String {
+        serde_json::to_string(v).expect("string list serializes")
+    }
+
+    fn parse_list(s: String) -> Vec<String> {
+        serde_json::from_str(&s).unwrap_or_default()
+    }
+
+    const SESSION_COLS: &str = "id, discord_id, name, avatar, access_token, refresh_token, token_expires, can_create, role_checked_at, expires_at";
+    const ROOM_COLS: &str =
+        "id, owner_id, name, invite_token, categories, current_video, current_title, current_duration, current_added_by, position, banned";
+
+    fn session_row(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
+        Ok(SessionRow {
+            id: r.get(0)?,
+            discord_id: r.get::<_, i64>(1)? as u64,
+            name: r.get(2)?,
+            avatar: r.get(3)?,
+            access_token: r.get(4)?,
+            refresh_token: r.get(5)?,
+            token_expires: r.get(6)?,
+            can_create: r.get(7)?,
+            role_checked_at: r.get(8)?,
+            expires_at: r.get(9)?,
+        })
+    }
+
+    fn room_row(r: &rusqlite::Row) -> rusqlite::Result<RoomRow> {
+        Ok(RoomRow {
+            id: r.get(0)?,
+            owner_id: r.get::<_, i64>(1)? as u64,
+            name: r.get(2)?,
+            invite_token: r.get(3)?,
+            categories: parse_list(r.get(4)?),
+            current: match r.get::<_, Option<String>>(5)? {
+                Some(video) => Some(StoredEntry {
+                    video,
+                    title: r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                    duration: r.get::<_, Option<f64>>(7)?.unwrap_or(0.0),
+                    added_by: r.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                }),
+                None => None,
+            },
+            position: r.get(9)?,
+            banned: parse_list(r.get(10)?),
+        })
+    }
+
+    fn entry_row(r: &rusqlite::Row) -> rusqlite::Result<StoredEntry> {
+        Ok(StoredEntry { video: r.get(0)?, title: r.get(1)?, duration: r.get(2)?, added_by: r.get(3)? })
+    }
+
+    pub fn insert_session(c: &Connection, s: &SessionRow) -> rusqlite::Result<()> {
+        c.execute(
+            &format!("INSERT INTO sessions ({SESSION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+            params![
+                s.id,
+                s.discord_id as i64,
+                s.name,
+                s.avatar,
+                s.access_token,
+                s.refresh_token,
+                s.token_expires,
+                s.can_create,
+                s.role_checked_at,
+                s.expires_at
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the session if it exists and `now < expires_at`.
+    pub fn get_session(c: &Connection, id: &str, now: i64) -> rusqlite::Result<Option<SessionRow>> {
+        c.query_row(
+            &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1 AND expires_at > ?2"),
+            params![id, now],
+            session_row,
+        )
+        .optional()
+    }
+
+    pub fn update_session_tokens(c: &Connection, id: &str, access: &str, refresh: &str, expires: i64) -> rusqlite::Result<()> {
+        c.execute(
+            "UPDATE sessions SET access_token = ?2, refresh_token = ?3, token_expires = ?4 WHERE id = ?1",
+            params![id, access, refresh, expires],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_session_role(c: &Connection, id: &str, can_create: bool, checked_at: i64) -> rusqlite::Result<()> {
+        c.execute(
+            "UPDATE sessions SET can_create = ?2, role_checked_at = ?3 WHERE id = ?1",
+            params![id, can_create, checked_at],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_session(c: &Connection, id: &str) -> rusqlite::Result<()> {
+        c.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn delete_expired_sessions(c: &Connection, now: i64) -> rusqlite::Result<usize> {
+        c.execute("DELETE FROM sessions WHERE expires_at <= ?1", params![now])
+    }
+
+    pub fn create_room(c: &Connection, owner: u64, name: &str, token: &str, cats: &[String]) -> rusqlite::Result<RoomRow> {
+        c.execute(
+            "INSERT INTO rooms (owner_id, name, invite_token, categories) VALUES (?1, ?2, ?3, ?4)",
+            params![owner as i64, name, token, json_list(cats)],
+        )?;
+        let id = c.last_insert_rowid();
+        Ok(room_by_id(c, id)?.expect("just inserted"))
+    }
+
+    pub fn room_by_token(c: &Connection, token: &str) -> rusqlite::Result<Option<RoomRow>> {
+        c.query_row(&format!("SELECT {ROOM_COLS} FROM rooms WHERE invite_token = ?1"), params![token], room_row)
+            .optional()
+    }
+
+    pub fn room_by_id(c: &Connection, id: i64) -> rusqlite::Result<Option<RoomRow>> {
+        c.query_row(&format!("SELECT {ROOM_COLS} FROM rooms WHERE id = ?1"), params![id], room_row)
+            .optional()
+    }
+
+    pub fn rooms_by_owner(c: &Connection, owner: u64) -> rusqlite::Result<Vec<RoomRow>> {
+        let mut st = c.prepare(&format!("SELECT {ROOM_COLS} FROM rooms WHERE owner_id = ?1 ORDER BY id"))?;
+        st.query_map(params![owner as i64], room_row)?.collect()
+    }
+
+    pub fn delete_room(c: &Connection, id: i64) -> rusqlite::Result<()> {
+        c.execute("DELETE FROM rooms WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn set_invite_token(c: &Connection, id: i64, token: &str) -> rusqlite::Result<()> {
+        c.execute("UPDATE rooms SET invite_token = ?2 WHERE id = ?1", params![id, token])?;
+        Ok(())
+    }
+
+    pub fn set_categories(c: &Connection, id: i64, cats: &[String]) -> rusqlite::Result<()> {
+        c.execute("UPDATE rooms SET categories = ?2 WHERE id = ?1", params![id, json_list(cats)])?;
+        Ok(())
+    }
+
+    pub fn save_playback(c: &Connection, id: i64, current: Option<&StoredEntry>, pos: f64) -> rusqlite::Result<()> {
+        c.execute(
+            "UPDATE rooms SET current_video = ?2, current_title = ?3, current_duration = ?4, current_added_by = ?5, position = ?6 WHERE id = ?1",
+            params![
+                id,
+                current.map(|e| e.video.as_str()),
+                current.map(|e| e.title.as_str()),
+                current.map(|e| e.duration),
+                current.map(|e| e.added_by.as_str()),
+                pos
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_banned(c: &Connection, id: i64, banned: &[String]) -> rusqlite::Result<()> {
+        c.execute("UPDATE rooms SET banned = ?2 WHERE id = ?1", params![id, json_list(banned)])?;
+        Ok(())
+    }
+
+    pub fn load_queue(c: &Connection, room: i64) -> rusqlite::Result<Vec<StoredEntry>> {
+        let mut st = c.prepare("SELECT video, title, duration, added_by FROM queue WHERE room_id = ?1 ORDER BY pos")?;
+        st.query_map(params![room], entry_row)?.collect()
+    }
+
+    pub fn replace_queue(c: &Connection, room: i64, entries: &[StoredEntry]) -> rusqlite::Result<()> {
+        c.execute_batch("SAVEPOINT rq")?;
+        let res = (|| {
+            c.execute("DELETE FROM queue WHERE room_id = ?1", params![room])?;
+            let mut st = c.prepare(
+                "INSERT INTO queue (room_id, pos, video, title, duration, added_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for (i, e) in entries.iter().enumerate() {
+                st.execute(params![room, i as i64, e.video, e.title, e.duration, e.added_by])?;
+            }
+            Ok(())
+        })();
+        match res {
+            Ok(()) => c.execute_batch("RELEASE rq"),
+            Err(e) => {
+                let _ = c.execute_batch("ROLLBACK TO rq; RELEASE rq");
+                Err(e)
+            }
+        }
+    }
+
+    /// Appends to the room history and keeps only the newest 50 entries.
+    pub fn push_history(c: &Connection, room: i64, e: &StoredEntry, played_at: i64) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT INTO history (room_id, video, title, duration, added_by, played_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![room, e.video, e.title, e.duration, e.added_by, played_at],
+        )?;
+        c.execute(
+            "DELETE FROM history WHERE room_id = ?1 AND id NOT IN (SELECT id FROM history WHERE room_id = ?1 ORDER BY id DESC LIMIT 50)",
+            params![room],
+        )?;
+        Ok(())
+    }
+
+    /// Newest first.
+    pub fn load_history(c: &Connection, room: i64) -> rusqlite::Result<Vec<StoredEntry>> {
+        let mut st = c.prepare(
+            "SELECT video, title, duration, added_by FROM history WHERE room_id = ?1 ORDER BY id DESC LIMIT 50",
+        )?;
+        st.query_map(params![room], entry_row)?.collect()
+    }
+
+    pub fn sponsor_get(c: &Connection, video: &str, min_fetched_at: i64) -> rusqlite::Result<Option<String>> {
+        c.query_row(
+            "SELECT json FROM sponsor_cache WHERE video = ?1 AND fetched_at >= ?2",
+            params![video, min_fetched_at],
+            |r| r.get(0),
+        )
+        .optional()
+    }
+
+    pub fn sponsor_put(c: &Connection, video: &str, json: &str, fetched_at: i64) -> rusqlite::Result<()> {
+        c.execute(
+            "INSERT INTO sponsor_cache (video, json, fetched_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(video) DO UPDATE SET json = excluded.json, fetched_at = excluded.fetched_at",
+            params![video, json, fetched_at],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::q::*;
+    use super::*;
+
+    fn session(id: &str, exp: i64) -> SessionRow {
+        SessionRow {
+            id: id.into(),
+            discord_id: 42,
+            name: "Paul".into(),
+            avatar: Some("abc".into()),
+            access_token: "a".into(),
+            refresh_token: "r".into(),
+            token_expires: 10,
+            can_create: true,
+            role_checked_at: 5,
+            expires_at: exp,
+        }
+    }
+
+    fn entry(v: &str) -> StoredEntry {
+        StoredEntry { video: v.into(), title: format!("T {v}"), duration: 12.5, added_by: "Anna".into() }
+    }
+
+    #[tokio::test]
+    async fn session_roundtrip_and_expiry() {
+        let db = Db::open_memory().unwrap();
+        db.call(|c| insert_session(c, &session("s1", 100))).await.unwrap();
+        let got = db.call(|c| get_session(c, "s1", 50)).await.unwrap();
+        assert_eq!(got, Some(session("s1", 100)));
+        assert_eq!(db.call(|c| get_session(c, "s1", 100)).await.unwrap(), None);
+        db.call(|c| update_session_role(c, "s1", false, 77)).await.unwrap();
+        db.call(|c| update_session_tokens(c, "s1", "a2", "r2", 99)).await.unwrap();
+        let got = db.call(|c| get_session(c, "s1", 50)).await.unwrap().unwrap();
+        assert!(!got.can_create);
+        assert_eq!(got.role_checked_at, 77);
+        assert_eq!((got.access_token.as_str(), got.refresh_token.as_str(), got.token_expires), ("a2", "r2", 99));
+        db.call(|c| delete_session(c, "s1")).await.unwrap();
+        assert_eq!(db.call(|c| get_session(c, "s1", 50)).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn room_crud() {
+        let db = Db::open_memory().unwrap();
+        let cats = vec!["sponsor".to_string()];
+        let r = db.call(move |c| create_room(c, 42, "Kino", "tok1", &cats)).await.unwrap();
+        assert_eq!(r.name, "Kino");
+        assert_eq!(r.categories, vec!["sponsor"]);
+        assert_eq!(r.current, None);
+        assert!(r.banned.is_empty());
+        let by_tok = db.call(|c| room_by_token(c, "tok1")).await.unwrap().unwrap();
+        assert_eq!(by_tok.id, r.id);
+        let id = r.id;
+        db.call(move |c| set_invite_token(c, id, "tok2")).await.unwrap();
+        assert!(db.call(|c| room_by_token(c, "tok1")).await.unwrap().is_none());
+        assert!(db.call(|c| room_by_token(c, "tok2")).await.unwrap().is_some());
+        db.call(move |c| save_playback(c, id, Some(&entry("jNQXAC9IVRw")), 12.5)).await.unwrap();
+        db.call(move |c| set_banned(c, id, &["cid".to_string()])).await.unwrap();
+        db.call(move |c| set_categories(c, id, &["intro".to_string(), "sponsor".to_string()])).await.unwrap();
+        let r2 = db.call(move |c| room_by_id(c, id)).await.unwrap().unwrap();
+        assert_eq!(r2.current, Some(entry("jNQXAC9IVRw")));
+        assert_eq!(r2.position, 12.5);
+        assert_eq!(r2.banned, vec!["cid"]);
+        assert_eq!(r2.categories, vec!["intro", "sponsor"]);
+        assert_eq!(db.call(|c| rooms_by_owner(c, 42)).await.unwrap().len(), 1);
+        assert_eq!(db.call(|c| rooms_by_owner(c, 7)).await.unwrap().len(), 0);
+        db.call(move |c| delete_room(c, id)).await.unwrap();
+        assert!(db.call(move |c| room_by_id(c, id)).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn queue_replace_keeps_order() {
+        let db = Db::open_memory().unwrap();
+        let r = db.call(|c| create_room(c, 1, "R", "t", &[])).await.unwrap();
+        let id = r.id;
+        db.call(move |c| replace_queue(c, id, &[entry("b"), entry("a"), entry("c")])).await.unwrap();
+        let q = db.call(move |c| load_queue(c, id)).await.unwrap();
+        assert_eq!(q.iter().map(|e| e.video.as_str()).collect::<Vec<_>>(), vec!["b", "a", "c"]);
+        assert_eq!(q[0], entry("b"));
+        db.call(move |c| replace_queue(c, id, &[entry("x")])).await.unwrap();
+        assert_eq!(db.call(move |c| load_queue(c, id)).await.unwrap(), vec![entry("x")]);
+    }
+
+    #[tokio::test]
+    async fn history_trims_to_50() {
+        let db = Db::open_memory().unwrap();
+        let r = db.call(|c| create_room(c, 1, "R", "t", &[])).await.unwrap();
+        let id = r.id;
+        db.call(move |c| {
+            for i in 0..55 {
+                push_history(c, id, &entry(&format!("v{i}")), i)?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let h = db.call(move |c| load_history(c, id)).await.unwrap();
+        assert_eq!(h.len(), 50);
+        assert_eq!(h[0].video, "v54");
+        assert_eq!(h[49].video, "v5");
+    }
+
+    #[tokio::test]
+    async fn delete_room_cascades() {
+        let db = Db::open_memory().unwrap();
+        let r = db.call(|c| create_room(c, 1, "R", "t", &[])).await.unwrap();
+        let id = r.id;
+        db.call(move |c| {
+            replace_queue(c, id, &[entry("a")])?;
+            push_history(c, id, &entry("b"), 1)?;
+            delete_room(c, id)
+        })
+        .await
+        .unwrap();
+        let n: i64 = db
+            .call(|c| c.query_row("SELECT (SELECT COUNT(*) FROM queue) + (SELECT COUNT(*) FROM history)", [], |r| r.get(0)))
+            .await
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[tokio::test]
+    async fn sponsor_cache_age() {
+        let db = Db::open_memory().unwrap();
+        db.call(|c| sponsor_put(c, "v", "[]", 100)).await.unwrap();
+        assert_eq!(db.call(|c| sponsor_get(c, "v", 50)).await.unwrap().as_deref(), Some("[]"));
+        assert_eq!(db.call(|c| sponsor_get(c, "v", 150)).await.unwrap(), None);
+        db.call(|c| sponsor_put(c, "v", "[1]", 200)).await.unwrap();
+        assert_eq!(db.call(|c| sponsor_get(c, "v", 150)).await.unwrap().as_deref(), Some("[1]"));
+    }
+
+    #[test]
+    fn open_file_twice_migrates_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.db");
+        Db::open(&p).unwrap();
+        Db::open(&p).unwrap();
+    }
+}

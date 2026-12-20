@@ -1,0 +1,311 @@
+mod support;
+
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use axum::body::Body;
+use axum::extract::State;
+use axum::http::{Request, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::{get, post};
+use http_body_util::BodyExt;
+use rusttogether::app::{AppState, Overrides, build_router};
+use rusttogether::db::{Db, q};
+use serde_json::{Value, json};
+use support::*;
+use tower::ServiceExt;
+
+#[derive(Default)]
+struct FakeDiscord {
+    user_id: Mutex<String>,
+    roles: Mutex<Option<Vec<String>>>,
+    token_calls: Mutex<Vec<HashMap<String, String>>>,
+}
+
+async fn fake_discord(fd: Arc<FakeDiscord>) -> SocketAddr {
+    let app = axum::Router::new()
+        .route(
+            "/oauth2/token",
+            post(|State(fd): State<Arc<FakeDiscord>>, axum::Form(f): axum::Form<HashMap<String, String>>| async move {
+                fd.token_calls.lock().unwrap().push(f);
+                axum::Json(json!({"access_token": "at", "refresh_token": "rt", "expires_in": 604800, "token_type": "Bearer", "scope": "identify"}))
+            }),
+        )
+        .route(
+            "/users/@me",
+            get(|State(fd): State<Arc<FakeDiscord>>, h: axum::http::HeaderMap| async move {
+                assert_eq!(h["authorization"], "Bearer at");
+                let id = fd.user_id.lock().unwrap().clone();
+                axum::Json(json!({"id": id, "username": "paul", "global_name": "Paul", "avatar": "0123456789abcdef0123456789abcdef"}))
+            }),
+        )
+        .route(
+            "/users/@me/guilds/{gid}/member",
+            get(|State(fd): State<Arc<FakeDiscord>>| async move {
+                match fd.roles.lock().unwrap().clone() {
+                    Some(r) => axum::Json(json!({"roles": r})).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }),
+        )
+        .with_state(fd);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    addr
+}
+
+struct Env {
+    state: AppState,
+    fd: Arc<FakeDiscord>,
+    _dir: tempfile::TempDir,
+}
+
+async fn env(extra: &[(&str, &str)], user: &str) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let fd = Arc::new(FakeDiscord::default());
+    *fd.user_id.lock().unwrap() = user.into();
+    let addr = fake_discord(fd.clone()).await;
+    let api = format!("http://{addr}");
+    let mut vars = vec![("RT_DISCORD_API_BASE", api.as_str()), ("RT_ALLOWED_USER_IDS", "111")];
+    vars.extend_from_slice(extra);
+    let cfg = Arc::new(test_config(dir.path(), &vars));
+    let state = AppState::new(cfg, Db::open_memory().unwrap(), Overrides::default()).await.unwrap();
+    Env { state, fd, _dir: dir }
+}
+
+struct Resp {
+    status: StatusCode,
+    headers: HashMap<String, Vec<String>>,
+    body: Vec<u8>,
+}
+
+impl Resp {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap()
+    }
+    fn header(&self, k: &str) -> &str {
+        &self.headers[k][0]
+    }
+    fn cookie(&self, name: &str) -> Option<String> {
+        self.headers.get("set-cookie")?.iter().find_map(|c| {
+            let first = c.split(';').next()?;
+            let (k, v) = first.split_once('=')?;
+            (k == name).then(|| v.to_string())
+        })
+    }
+}
+
+async fn call(e: &Env, method: &str, uri: &str, cookie: Option<&str>, origin: Option<&str>, body: Option<Value>) -> Resp {
+    let mut req = Request::builder().method(method).uri(uri);
+    if let Some(c) = cookie {
+        req = req.header("cookie", c);
+    }
+    if let Some(o) = origin {
+        req = req.header("origin", o);
+    }
+    let req = match body {
+        Some(b) => req.header("content-type", "application/json").body(Body::from(b.to_string())).unwrap(),
+        None => req.body(Body::empty()).unwrap(),
+    };
+    let resp = build_router(e.state.clone()).oneshot(req).await.unwrap();
+    let status = resp.status();
+    let mut headers: HashMap<String, Vec<String>> = HashMap::new();
+    for (k, v) in resp.headers() {
+        headers.entry(k.to_string()).or_default().push(v.to_str().unwrap().to_string());
+    }
+    let body = resp.into_body().collect().await.unwrap().to_bytes().to_vec();
+    Resp { status, headers, body }
+}
+
+const ORIGIN: &str = "http://localhost:8080";
+
+/// Runs the OAuth dance and returns the session cookie header value.
+async fn login(e: &Env) -> String {
+    let r = call(e, "GET", "/auth/login", None, None, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let state = r.cookie("rt_oauth").unwrap();
+    let r = call(e, "GET", &format!("/auth/callback?code=abc&state={state}"), Some(&format!("rt_oauth={state}")), None, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.header("location"), "http://localhost:8080/");
+    format!("rt_session={}", r.cookie("rt_session").unwrap())
+}
+
+#[tokio::test]
+async fn login_redirects_with_state() {
+    let e = env(&[], "111").await;
+    let r = call(&e, "GET", "/auth/login", None, None, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let loc = r.header("location");
+    assert!(loc.starts_with("https://discord.com/oauth2/authorize?"), "{loc}");
+    assert!(loc.contains("client_id=cid"));
+    assert!(loc.contains("scope=identify"));
+    assert!(!loc.contains("guilds.members.read"));
+    assert!(loc.contains("redirect_uri=http%3A%2F%2Flocalhost%3A8080%2Fauth%2Fcallback"));
+    let state = r.cookie("rt_oauth").unwrap();
+    assert!(loc.contains(&format!("state={state}")));
+    let e = env(&[("RT_GUILD_ID", "5"), ("RT_ROLE_ID", "6")], "111").await;
+    let r = call(&e, "GET", "/auth/login", None, None, None).await;
+    assert!(r.header("location").contains("guilds.members.read"));
+}
+
+#[tokio::test]
+async fn callback_creates_session_for_allowed_user() {
+    let e = env(&[], "111").await;
+    let cookie = login(&e).await;
+    let calls = e.fd.token_calls.lock().unwrap().clone();
+    assert_eq!(calls[0]["grant_type"], "authorization_code");
+    assert_eq!(calls[0]["code"], "abc");
+    assert_eq!(calls[0]["redirect_uri"], "http://localhost:8080/auth/callback");
+    let me = call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json();
+    assert_eq!(me["logged_in"], true);
+    assert_eq!(me["name"], "Paul");
+    assert_eq!(me["can_create"], true);
+    assert_eq!(me["avatar"], "http://localhost:8080/avatar/111/0123456789abcdef0123456789abcdef");
+    let anon = call(&e, "GET", "/api/me", None, None, None).await.json();
+    assert_eq!(anon["logged_in"], false);
+}
+
+#[tokio::test]
+async fn callback_rejects_bad_state() {
+    let e = env(&[], "111").await;
+    let r = call(&e, "GET", "/auth/login", None, None, None).await;
+    let state = r.cookie("rt_oauth").unwrap();
+    let r = call(&e, "GET", &format!("/auth/callback?code=abc&state={state}"), Some("rt_oauth=other"), None, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = call(&e, "GET", "/auth/callback?code=abc&state=forged", Some("rt_oauth=forged"), None, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // state is single-use
+    let r = call(&e, "GET", &format!("/auth/callback?code=abc&state={state}"), Some(&format!("rt_oauth={state}")), None, None).await;
+    assert_eq!(r.status, StatusCode::SEE_OTHER);
+    let r = call(&e, "GET", &format!("/auth/callback?code=abc&state={state}"), Some(&format!("rt_oauth={state}")), None, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn disallowed_user_cannot_create() {
+    let e = env(&[], "222").await;
+    let cookie = login(&e).await;
+    let me = call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json();
+    assert_eq!(me["can_create"], false);
+    let r = call(&e, "POST", "/api/rooms", Some(&cookie), Some(ORIGIN), Some(json!({"name": "X"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert_eq!(r.json()["error"], "Du darfst keine Räume erstellen");
+}
+
+#[tokio::test]
+async fn role_grants_permission() {
+    let e = env(&[("RT_GUILD_ID", "5"), ("RT_ROLE_ID", "6")], "333").await;
+    *e.fd.roles.lock().unwrap() = Some(vec!["9".into(), "6".into()]);
+    let cookie = login(&e).await;
+    let me = call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json();
+    assert_eq!(me["can_create"], true);
+    let e = env(&[("RT_GUILD_ID", "5"), ("RT_ROLE_ID", "6")], "333").await;
+    *e.fd.roles.lock().unwrap() = None; // not a member of the guild
+    let cookie = login(&e).await;
+    let me = call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json();
+    assert_eq!(me["can_create"], false);
+}
+
+#[tokio::test]
+async fn room_crud_api() {
+    let e = env(&[], "111").await;
+    let cookie = login(&e).await;
+    let r = call(&e, "POST", "/api/rooms", Some(&cookie), Some(ORIGIN), Some(json!({"name": "  Filmabend  "}))).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
+    let room = r.json();
+    assert_eq!(room["name"], "Filmabend");
+    let id = room["id"].as_i64().unwrap();
+    let list = call(&e, "GET", "/api/rooms", Some(&cookie), None, None).await.json();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    let url = list[0]["invite_url"].as_str().unwrap().to_string();
+    let token = url.rsplit('/').next().unwrap().to_string();
+    assert!(url.starts_with("http://localhost:8080/r/"));
+    assert_eq!(token.len(), 22);
+    assert_eq!(list[0]["online"], 0);
+    let j = call(&e, "GET", &format!("/api/join/{token}"), None, None, None).await;
+    assert_eq!(j.json()["room_name"], "Filmabend");
+    assert_eq!(call(&e, "GET", "/api/join/nope", None, None, None).await.status, StatusCode::NOT_FOUND);
+    let r = call(&e, "POST", &format!("/api/rooms/{id}/invite"), Some(&cookie), Some(ORIGIN), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_ne!(r.json()["invite_url"].as_str().unwrap(), url);
+    assert_eq!(call(&e, "GET", &format!("/api/join/{token}"), None, None, None).await.status, StatusCode::NOT_FOUND);
+    // invalid names
+    let r = call(&e, "POST", "/api/rooms", Some(&cookie), Some(ORIGIN), Some(json!({"name": "   "}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    let r = call(&e, "POST", "/api/rooms", Some(&cookie), Some(ORIGIN), Some(json!({"name": "x".repeat(61)}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    // someone else cannot delete it
+    let e2_cookie = {
+        *e.fd.user_id.lock().unwrap() = "999".into();
+        login(&e).await
+    };
+    let r = call(&e, "DELETE", &format!("/api/rooms/{id}"), Some(&e2_cookie), Some(ORIGIN), None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(&e, "DELETE", &format!("/api/rooms/{id}"), Some(&cookie), Some(ORIGIN), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let list = call(&e, "GET", "/api/rooms", Some(&cookie), None, None).await.json();
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn csrf_blocked() {
+    let e = env(&[], "111").await;
+    let cookie = login(&e).await;
+    let r = call(&e, "POST", "/api/rooms", Some(&cookie), Some("https://evil.example"), Some(json!({"name": "X"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    let r = call(&e, "POST", "/api/rooms", Some(&cookie), None, Some(json!({"name": "X"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn logout_ends_session() {
+    let e = env(&[], "111").await;
+    let cookie = login(&e).await;
+    let r = call(&e, "POST", "/auth/logout", Some(&cookie), Some(ORIGIN), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let me = call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json();
+    assert_eq!(me["logged_in"], false);
+    assert_eq!(call(&e, "GET", "/api/rooms", Some(&cookie), None, None).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn random_name_endpoint() {
+    let e = env(&[], "111").await;
+    let r = call(&e, "GET", "/api/random-name", None, None, None).await;
+    let n = r.json()["name"].as_str().unwrap().to_string();
+    assert_eq!(n.split(' ').count(), 3);
+}
+
+#[tokio::test]
+async fn avatar_rejects_bad_hash() {
+    let e = env(&[], "111").await;
+    assert_eq!(call(&e, "GET", "/avatar/111/..%2Fetc", None, None, None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(call(&e, "GET", "/avatar/abc/0123456789abcdef0123456789abcdef", None, None, None).await.status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn role_rechecked_after_ten_minutes() {
+    let e = env(&[("RT_GUILD_ID", "5"), ("RT_ROLE_ID", "6")], "333").await;
+    *e.fd.roles.lock().unwrap() = Some(vec!["6".into()]);
+    let cookie = login(&e).await;
+    assert_eq!(call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json()["can_create"], true);
+    *e.fd.roles.lock().unwrap() = Some(vec![]);
+    // within 10 minutes the stored value is used
+    assert_eq!(call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json()["can_create"], true);
+    let sid = cookie.trim_start_matches("rt_session=").to_string();
+    let old = rusttogether::util::now_unix() as i64 - 700;
+    e.state
+        .db
+        .call(move |c| {
+            q::update_session_role(c, &sid, true, old)?;
+            q::update_session_tokens(c, &sid, "at", "rt", old)
+        })
+        .await
+        .unwrap();
+    assert_eq!(call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json()["can_create"], false);
+    let calls = e.fd.token_calls.lock().unwrap().clone();
+    assert_eq!(calls.last().unwrap()["grant_type"], "refresh_token");
+    assert_eq!(calls.last().unwrap()["refresh_token"], "rt");
+}

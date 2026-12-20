@@ -1,0 +1,162 @@
+{
+    "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": null
+    },
+    "exported_at": "2026-12-20T00:00:00+00:00",
+    "name": "rusttogether",
+    "author": "rusttogether@example.com",
+    "description": "Gemeinsam YouTube schauen: werbefrei per yt-dlp, synchron, mit SponsorBlock und Discord-Login. Nach der Installation die Datei 'rusttogether' ins Hauptverzeichnis hochladen.",
+    "features": null,
+    "docker_images": {
+        "Debian": "ghcr.io/parkervcp/yolks:debian"
+    },
+    "file_denylist": [],
+    "startup": "if [ ! -f ./rusttogether ]; then echo \"rusttogether fehlt: Binary per Dateimanager/SFTP ins Hauptverzeichnis hochladen.\"; exit 1; fi; chmod +x ./rusttogether ./bin/* 2>/dev/null; if [ ! -x ./rusttogether ]; then echo \"rusttogether ist nicht ausführbar. Bitte die Datei neu hochladen.\"; exit 1; fi; ./bin/yt-dlp -U || true; exec ./rusttogether serve",
+    "config": {
+        "files": "{}",
+        "startup": "{\"done\": \"rusttogether listening on\"}",
+        "logs": "{}",
+        "stop": "^C"
+    },
+    "scripts": {
+        "installation": {
+            "script": "#!/bin/bash\n# rusttogether – Installation der Hilfsprogramme (läuft im Installer-Container als root).\n# Lädt yt-dlp, deno (JS-Runtime für yt-dlp) und ffmpeg nach /mnt/server/bin.\n# Wiederholbar: überschreibt nur bin/, lässt data/, cache/ und das rusttogether-Binary in Ruhe.\nset -euo pipefail\n\napt-get update -qq\napt-get install -y -qq --no-install-recommends curl unzip xz-utils ca-certificates >/dev/null\n\nmkdir -p /mnt/server/bin /mnt/server/data /mnt/server/cache\ncd /mnt/server\nTMP=$(mktemp -d)\n\necho \"Lade yt-dlp …\"\ncurl -fsSL --retry 3 -o \"$TMP/yt-dlp\" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux\nmv -f \"$TMP/yt-dlp\" bin/yt-dlp\n\necho \"Lade deno …\"\ncurl -fsSL --retry 3 -o \"$TMP/deno.zip\" https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip\nunzip -o -q \"$TMP/deno.zip\" -d \"$TMP\"\nmv -f \"$TMP/deno\" bin/deno\n\necho \"Lade ffmpeg …\"\ncurl -fsSL --retry 3 -o \"$TMP/ffmpeg.tar.xz\" https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz\ntar -xJf \"$TMP/ffmpeg.tar.xz\" -C \"$TMP\"\nmv -f \"$TMP\"/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg bin/ffmpeg\nmv -f \"$TMP\"/ffmpeg-master-latest-linux64-gpl/bin/ffprobe bin/ffprobe\n\nchmod +x bin/*\nrm -rf \"$TMP\"\n\necho \"Installation fertig.\"\necho \"Nächster Schritt: die Datei 'rusttogether' per Dateimanager oder SFTP ins Hauptverzeichnis hochladen und den Server starten.\"\n",
+            "container": "ghcr.io/parkervcp/installers:debian",
+            "entrypoint": "bash"
+        }
+    },
+    "variables": [
+        {
+            "name": "Öffentliche URL",
+            "description": "Adresse, unter der die Seite im Browser erreichbar ist, z. B. https://kino.example.de. Muss exakt der Browser-Adresse entsprechen (für Discord-Login, Einladungslinks und Cookies).",
+            "env_variable": "RT_PUBLIC_URL",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|url",
+            "field_type": "text"
+        },
+        {
+            "name": "Discord Client ID",
+            "description": "Client ID der Discord-Anwendung (Developer Portal → OAuth2).",
+            "env_variable": "RT_DISCORD_CLIENT_ID",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:64",
+            "field_type": "text"
+        },
+        {
+            "name": "Discord Client Secret",
+            "description": "Client Secret der Discord-Anwendung. Für Unternutzer nicht sichtbar.",
+            "env_variable": "RT_DISCORD_CLIENT_SECRET",
+            "default_value": "",
+            "user_viewable": false,
+            "user_editable": false,
+            "rules": "required|string|max:128",
+            "field_type": "text"
+        },
+        {
+            "name": "Erlaubte Discord-IDs",
+            "description": "Discord-User-IDs, die Räume erstellen dürfen, durch Komma getrennt.",
+            "env_variable": "RT_ALLOWED_USER_IDS",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:2000",
+            "field_type": "text"
+        },
+        {
+            "name": "Discord-Server-ID",
+            "description": "Optional: Server (Guild), dessen Rolle zum Erstellen berechtigt.",
+            "env_variable": "RT_GUILD_ID",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|numeric",
+            "field_type": "text"
+        },
+        {
+            "name": "Discord-Rollen-ID",
+            "description": "Optional: Rolle auf diesem Server, die zum Erstellen berechtigt.",
+            "env_variable": "RT_ROLE_ID",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|numeric",
+            "field_type": "text"
+        },
+        {
+            "name": "Cache-Größe (GB)",
+            "description": "Maximale Größe des Video-Caches in GB.",
+            "env_variable": "RT_CACHE_MAX_GB",
+            "default_value": "20",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:1",
+            "field_type": "text"
+        },
+        {
+            "name": "Maximale Auflösung",
+            "description": "Höchste Videoauflösung (Zeilen).",
+            "env_variable": "RT_MAX_HEIGHT",
+            "default_value": "1080",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:480,720,1080,1440,2160",
+            "field_type": "text"
+        },
+        {
+            "name": "SponsorBlock-Kategorien",
+            "description": "Standard-Kategorien für neue Räume, durch Komma getrennt. Möglich: sponsor, selfpromo, interaction, intro, outro, preview, filler, music_offtopic.",
+            "env_variable": "RT_SPONSORBLOCK_CATEGORIES",
+            "default_value": "sponsor,selfpromo,interaction",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:200",
+            "field_type": "text"
+        },
+        {
+            "name": "yt-dlp-Cookie-Datei",
+            "description": "Optional: Pfad zu einer cookies.txt (relativ zum Hauptverzeichnis), falls YouTube den Server als Bot blockiert.",
+            "env_variable": "RT_YTDLP_COOKIES",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:255",
+            "field_type": "text"
+        },
+        {
+            "name": "Zusätzliche yt-dlp-Argumente",
+            "description": "Optional: weitere Argumente für yt-dlp, z. B. --extractor-args \"youtube:player_client=default\".",
+            "env_variable": "RT_YTDLP_EXTRA_ARGS",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:500",
+            "field_type": "text"
+        },
+        {
+            "name": "HMAC-Secret",
+            "description": "Optional: Schlüssel für Medien-Tokens. Leer lassen: wird beim ersten Start erzeugt und in data/ gespeichert.",
+            "env_variable": "RT_SECRET",
+            "default_value": "",
+            "user_viewable": false,
+            "user_editable": false,
+            "rules": "nullable|string|max:256",
+            "field_type": "text"
+        },
+        {
+            "name": "Log-Level",
+            "description": "Ausführlichkeit der Logs: error, warn, info, debug.",
+            "env_variable": "RUST_LOG",
+            "default_value": "info",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:200",
+            "field_type": "text"
+        }
+    ]
+}

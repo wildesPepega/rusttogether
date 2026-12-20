@@ -1,0 +1,520 @@
+mod support;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use futures::{SinkExt, StreamExt};
+use rusttogether::app::{AppState, Overrides};
+use rusttogether::db::{Db, q};
+use rusttogether::media::{MediaService, MediaStatus, VideoMeta};
+use rusttogether::room::actor::JoinInfo;
+use rusttogether::room::protocol::{ClientMsg, ServerMsg};
+use rusttogether::sponsorblock::{SegAction, Segment, SegmentSource};
+use rusttogether::youtube::{VideoId, YtRef};
+use serde_json::{Value, json};
+use support::*;
+use tokio::sync::{broadcast, mpsc};
+use tokio_tungstenite::tungstenite::Message;
+
+struct FakeMedia {
+    tx: broadcast::Sender<(VideoId, MediaStatus)>,
+    prepares: AtomicUsize,
+}
+
+#[async_trait]
+impl MediaService for FakeMedia {
+    async fn lookup(&self, r: &YtRef) -> Result<Vec<VideoMeta>, String> {
+        match r {
+            YtRef::Video(id) => Ok(vec![VideoMeta { id: id.clone(), title: format!("Video {id}"), duration: 100.0 }]),
+            YtRef::Playlist(_) => Ok(vec![
+                VideoMeta { id: VideoId::parse("aaaaaaaaaaa").unwrap(), title: "A".into(), duration: 100.0 },
+                VideoMeta { id: VideoId::parse("bbbbbbbbbbb").unwrap(), title: "B".into(), duration: 100.0 },
+            ]),
+        }
+    }
+    async fn prepare(&self, _id: &VideoId) -> MediaStatus {
+        self.prepares.fetch_add(1, Ordering::SeqCst);
+        MediaStatus::Streamable
+    }
+    fn status(&self, _id: &VideoId) -> MediaStatus {
+        MediaStatus::Streamable
+    }
+    fn subscribe(&self) -> broadcast::Receiver<(VideoId, MediaStatus)> {
+        self.tx.subscribe()
+    }
+    async fn start_download(&self, _id: &VideoId) -> Result<(), String> {
+        Ok(())
+    }
+    fn cancel_download(&self, _id: &VideoId) {}
+}
+
+struct FakeSegments;
+
+#[async_trait]
+impl SegmentSource for FakeSegments {
+    async fn segments(&self, _id: &VideoId) -> Vec<Segment> {
+        vec![
+            Segment { uuid: "sp1".into(), category: "sponsor".into(), action: SegAction::Skip, start: 10.0, end: 12.0 },
+            Segment { uuid: "in1".into(), category: "intro".into(), action: SegAction::Skip, start: 50.0, end: 55.0 },
+        ]
+    }
+}
+
+struct Env {
+    addr: SocketAddr,
+    state: AppState,
+    room_id: i64,
+    token: String,
+    _dir: tempfile::TempDir,
+}
+
+const OWNER: u64 = 4242;
+
+async fn env() -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Arc::new(test_config(dir.path(), &[]));
+    let db = Db::open_memory().unwrap();
+    let (tx, _) = broadcast::channel(16);
+    let state = AppState::new(
+        cfg,
+        db.clone(),
+        Overrides {
+            media: Some(Arc::new(FakeMedia { tx, prepares: AtomicUsize::new(0) })),
+            segments: Some(Arc::new(FakeSegments)),
+            ready_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let cats = vec!["sponsor".to_string(), "selfpromo".to_string(), "interaction".to_string()];
+    let room = db.call(move |c| q::create_room(c, OWNER, "Kino", "invitetoken123", &cats)).await.unwrap();
+    let addr = spawn_app(state.clone()).await;
+    Env { addr, state, room_id: room.id, token: room.invite_token, _dir: dir }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct Client {
+    ws: Ws,
+    seen: Vec<Value>,
+}
+
+impl Client {
+    async fn connect(e: &Env, token: &str, name: &str, client_id: &str) -> Client {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws/{token}", e.addr)).await.unwrap();
+        let mut c = Client { ws, seen: Vec::new() };
+        c.send(json!({"t": "hello", "name": name, "client_id": client_id, "tab_id": "tab"})).await;
+        c
+    }
+    async fn send(&mut self, v: Value) {
+        self.ws.send(Message::Text(v.to_string().into())).await.unwrap();
+    }
+    /// Next message matching `pred` within `ms`; other messages are recorded in `seen`.
+    async fn expect(&mut self, ms: u64, pred: impl Fn(&Value) -> bool) -> Value {
+        self.try_expect(ms, pred).await.unwrap_or_else(|| panic!("no matching message; seen: {:#?}", self.seen.iter().rev().take(8).collect::<Vec<_>>()))
+    }
+    async fn try_expect(&mut self, ms: u64, pred: impl Fn(&Value) -> bool) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let msg = match tokio::time::timeout_at(deadline, self.ws.next()).await {
+                Err(_) => return None,
+                Ok(None) => return None,
+                Ok(Some(Err(_))) => return None,
+                Ok(Some(Ok(m))) => m,
+            };
+            if let Message::Text(t) = msg {
+                let v: Value = serde_json::from_str(&t).unwrap();
+                if pred(&v) {
+                    return Some(v);
+                }
+                self.seen.push(v);
+            }
+        }
+    }
+    /// Like `expect`, but also accepts a matching message that already arrived earlier.
+    async fn seen_or_expect(&mut self, ms: u64, pred: impl Fn(&Value) -> bool) -> Value {
+        if let Some(i) = self.seen.iter().position(&pred) {
+            return self.seen.remove(i);
+        }
+        self.expect(ms, pred).await
+    }
+    async fn welcome(&mut self) -> Value {
+        self.expect(2000, |v| v["t"] == "welcome").await
+    }
+    async fn closed(&mut self, ms: u64) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            match tokio::time::timeout_at(deadline, self.ws.next()).await {
+                Err(_) => return false,
+                Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Message::Close(_)))) => return true,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+}
+
+fn is(t: &'static str) -> impl Fn(&Value) -> bool {
+    move |v| v["t"] == t
+}
+
+fn playing(v: &Value) -> bool {
+    v["t"] == "playback" && v["playback"]["playing"] == true
+}
+
+fn pos(v: &Value) -> f64 {
+    v["playback"]["position"].as_f64().unwrap()
+}
+
+async fn add_and_start(a: &mut Client) {
+    a.send(json!({"t": "add", "url": "https://youtu.be/jNQXAC9IVRw"})).await;
+    a.expect(2000, |v| v["t"] == "playback" && v["playback"]["video"] == FIXTURE_ID).await;
+    a.send(json!({"t": "status", "state": "ready", "video": FIXTURE_ID})).await;
+    a.expect(2000, playing).await;
+}
+
+#[tokio::test]
+async fn join_and_welcome() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    let w = a.welcome().await;
+    assert_eq!(w["members"].as_array().unwrap().len(), 1);
+    assert_eq!(w["name"], "Anna");
+    assert_eq!(w["owner"], false);
+    assert_eq!(w["room"]["name"], "Kino");
+    let claims = e.state.tokens.verify(w["media_token"].as_str().unwrap(), rusttogether::util::now_unix()).unwrap();
+    assert_eq!(claims.room, e.room_id);
+    let mut b = Client::connect(&e, &e.token, "anna", "cb").await;
+    let wb = b.welcome().await;
+    let names: Vec<&str> = wb["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["Anna", "anna (2)"]);
+    a.expect(2000, |v| v["t"] == "members" && v["members"].as_array().unwrap().len() == 2).await;
+    a.expect(2000, |v| v["t"] == "chat" && v["line"]["text"].as_str().unwrap().contains("ist beigetreten")).await;
+}
+
+#[tokio::test]
+async fn unknown_room_404() {
+    let e = env().await;
+    let err = tokio_tungstenite::connect_async(format!("ws://{}/ws/doesnotexist", e.addr)).await.unwrap_err();
+    match err {
+        tokio_tungstenite::tungstenite::Error::Http(r) => assert_eq!(r.status(), 404),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn invalid_name_rejected() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "   ", "ca").await;
+    let err = a.expect(2000, is("error")).await;
+    assert_eq!(err["message"], "Bitte gib einen Namen ein.");
+    assert!(a.closed(2000).await);
+}
+
+#[tokio::test]
+async fn add_and_autostart() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    b.welcome().await;
+    a.send(json!({"t": "add", "url": "https://youtu.be/jNQXAC9IVRw"})).await;
+    let pb = a.expect(2000, |v| v["t"] == "playback" && v["playback"]["video"] == FIXTURE_ID).await;
+    assert_eq!(pb["playback"]["playing"], false);
+    assert_eq!(pb["current"]["title"], format!("Video {FIXTURE_ID}"));
+    a.send(json!({"t": "status", "state": "ready", "video": FIXTURE_ID})).await;
+    assert!(a.try_expect(100, playing).await.is_none(), "must wait for Bob");
+    b.send(json!({"t": "status", "state": "ready", "video": FIXTURE_ID})).await;
+    a.expect(150, playing).await;
+    b.expect(500, playing).await;
+}
+
+#[tokio::test]
+async fn ready_timeout_starts_anyway() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    b.welcome().await;
+    a.send(json!({"t": "add", "url": "jNQXAC9IVRw"})).await;
+    a.send(json!({"t": "status", "state": "ready", "video": FIXTURE_ID})).await;
+    a.expect(1500, playing).await;
+}
+
+#[tokio::test]
+async fn anyone_controls() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    let wb = b.welcome().await;
+    assert_eq!(wb["playback"]["playing"], true);
+    b.send(json!({"t": "pause"})).await;
+    let p = a.expect(1000, |v| v["t"] == "playback" && v["playback"]["playing"] == false).await;
+    assert!(pos(&p) < 2.0);
+    b.send(json!({"t": "seek", "pos": 30.0})).await;
+    let p = a.expect(1000, |v| v["t"] == "playback" && (pos(v) - 30.0).abs() < 0.01).await;
+    assert_eq!(p["playback"]["playing"], false);
+    a.expect(1000, |v| v["t"] == "chat" && v["line"]["text"] == "Bob hat auf 0:30 gespult").await;
+}
+
+#[tokio::test]
+async fn sponsor_skip_fires() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    let segs = a.seen_or_expect(1000, is("segments")).await;
+    assert_eq!(segs["segments"].as_array().unwrap().len(), 1, "intro is not a default category");
+    a.send(json!({"t": "seek", "pos": 9.5})).await;
+    let s = a.expect(1500, is("skipped")).await;
+    assert_eq!((s["from"].as_f64().unwrap(), s["to"].as_f64().unwrap()), (10.0, 12.0));
+    assert_eq!(s["uuid"], "sp1");
+    let p = a.expect(500, |v| v["t"] == "playback").await;
+    assert!((pos(&p) - 12.0).abs() < 0.2, "{p}");
+    // intro (50-55) is never skipped
+    a.send(json!({"t": "seek", "pos": 49.8})).await;
+    assert!(a.try_expect(800, is("skipped")).await.is_none());
+}
+
+#[tokio::test]
+async fn manual_seek_into_segment_not_skipped() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    a.seen_or_expect(1000, is("segments")).await;
+    a.send(json!({"t": "seek", "pos": 10.5})).await;
+    assert!(a.try_expect(1500, is("skipped")).await.is_none());
+}
+
+#[tokio::test]
+async fn undo_skip() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    a.seen_or_expect(1000, is("segments")).await;
+    a.send(json!({"t": "seek", "pos": 9.8})).await;
+    a.expect(1500, is("skipped")).await;
+    a.send(json!({"t": "undo_skip", "uuid": "sp1"})).await;
+    let p = a.expect(1000, |v| v["t"] == "playback" && (pos(v) - 10.0).abs() < 0.05).await;
+    assert_eq!(p["playback"]["playing"], true);
+    assert!(a.try_expect(1000, is("skipped")).await.is_none());
+}
+
+#[tokio::test]
+async fn empty_room_pauses() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    a.send(json!({"t": "seek", "pos": 5.0})).await;
+    a.expect(1000, |v| v["t"] == "playback" && (pos(v) - 5.0).abs() < 0.01).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    a.ws.close(None).await.unwrap();
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let mut c = Client::connect(&e, &e.token, "Carl", "cc").await;
+    let w = c.welcome().await;
+    assert_eq!(w["playback"]["playing"], false);
+    let p = w["playback"]["position"].as_f64().unwrap();
+    assert!((5.2..5.8).contains(&p), "{p}");
+}
+
+#[tokio::test]
+async fn kick_revokes() {
+    let e = env().await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    let wb = b.welcome().await;
+    let b_id = wb["you"].as_u64().unwrap();
+    let b_sid = e.state.tokens.verify(wb["media_token"].as_str().unwrap(), rusttogether::util::now_unix()).unwrap().sid;
+    let handle = e.state.rooms.handle(e.room_id).await.unwrap();
+    let (tx, mut rx) = mpsc::channel::<ServerMsg>(64);
+    let owner = handle
+        .join(
+            JoinInfo {
+                name: "Paul".into(),
+                client_id: "co".into(),
+                tab_id: "t".into(),
+                discord: Some((OWNER, None)),
+                ip: "127.0.0.1".parse().unwrap(),
+            },
+            tx,
+        )
+        .await
+        .unwrap();
+    match rx.recv().await.unwrap() {
+        ServerMsg::Welcome { owner: is_owner, invite, .. } => {
+            assert!(is_owner);
+            assert!(invite.unwrap().ends_with("/r/invitetoken123"));
+        }
+        other => panic!("{other:?}"),
+    }
+    handle.send(owner, ClientMsg::Kick { member: b_id, relink: true }).await;
+    b.expect(1000, is("kicked")).await;
+    assert!(b.closed(1000).await);
+    let new_url = loop {
+        match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap() {
+            ServerMsg::Invite { url } => break url,
+            _ => continue,
+        }
+    };
+    let new_token = new_url.rsplit('/').next().unwrap().to_string();
+    assert_ne!(new_token, "invitetoken123");
+    assert!(e.state.access.is_revoked(&b_sid));
+    let mut b2 = Client::connect(&e, &new_token, "Bob", "cb").await;
+    let err = b2.expect(1000, is("error")).await;
+    assert_eq!(err["message"], "Du wurdest aus diesem Raum entfernt.");
+    let mut c = Client::connect(&e, &new_token, "Carl", "cc").await;
+    c.welcome().await;
+    // old link is dead
+    let old = tokio_tungstenite::connect_async(format!("ws://{}/ws/invitetoken123", e.addr)).await;
+    assert!(old.is_err());
+}
+
+#[tokio::test]
+async fn non_owner_cannot_kick() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    let wa = a.welcome().await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    b.welcome().await;
+    b.send(json!({"t": "kick", "member": wa["you"], "relink": false})).await;
+    let err = b.expect(1000, is("error")).await;
+    assert_eq!(err["message"], "Nur der Raumbesitzer darf das");
+}
+
+#[tokio::test]
+async fn chat_rate_limited() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    for i in 0..6 {
+        a.send(json!({"t": "chat", "text": format!("hallo {i}")})).await;
+    }
+    for i in 0..5 {
+        let m = a.expect(1000, |v| v["t"] == "chat" && v["line"]["from"] == "Anna").await;
+        assert_eq!(m["line"]["text"], format!("hallo {i}"));
+    }
+    let err = a.expect(1000, is("error")).await;
+    assert_eq!(err["message"], "Nicht so schnell!");
+}
+
+#[tokio::test]
+async fn invalid_url_error() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    a.send(json!({"t": "add", "url": "https://evil.com"})).await;
+    let err = a.expect(1000, is("error")).await;
+    assert_eq!(err["message"], "Ungültiger YouTube-Link");
+}
+
+#[tokio::test]
+async fn end_advances_queue() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    a.send(json!({"t": "add", "url": "https://youtu.be/aaaaaaaaaaa"})).await;
+    a.expect(2000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().len() == 1).await;
+    a.send(json!({"t": "seek", "pos": 99.5})).await;
+    a.send(json!({"t": "ended", "video": FIXTURE_ID})).await;
+    let p = a.expect(2000, |v| v["t"] == "playback" && v["playback"]["video"] == "aaaaaaaaaaa").await;
+    assert_eq!(p["playback"]["playing"], false);
+    let h = a.expect(2000, is("history")).await;
+    assert_eq!(h["history"][0]["video"], FIXTURE_ID);
+    a.expect(2000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().is_empty()).await;
+}
+
+#[tokio::test]
+async fn playlist_add_queues_all() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    a.send(json!({"t": "add", "url": "https://www.youtube.com/playlist?list=PLabcdefghij"})).await;
+    a.expect(2000, |v| v["t"] == "playback" && v["playback"]["video"] == "aaaaaaaaaaa").await;
+    let qm = a.expect(2000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().len() == 1).await;
+    assert_eq!(qm["queue"][0]["video"], "bbbbbbbbbbb");
+    a.expect(2000, |v| v["t"] == "chat" && v["line"]["text"] == "Anna hat 2 Videos hinzugefügt").await;
+}
+
+#[tokio::test]
+async fn ping_pong() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    a.send(json!({"t": "ping", "c": 123.0})).await;
+    let p = a.expect(1000, is("pong")).await;
+    assert_eq!(p["c"], 123.0);
+    assert!(p["s"].as_f64().unwrap() > 1.7e9);
+}
+
+#[tokio::test]
+async fn media_token_allows_room_videos() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    a.send(json!({"t": "add", "url": "jNQXAC9IVRw"})).await;
+    a.expect(2000, |v| v["t"] == "playback" && v["playback"]["video"] == FIXTURE_ID).await;
+    assert!(e.state.access.allows(e.room_id, &VideoId::parse(FIXTURE_ID).unwrap()));
+    assert!(!e.state.access.allows(e.room_id, &VideoId::parse("zzzzzzzzzzz").unwrap()));
+}
+
+async fn connect_with(e: &Env, cookie: &str, origin: &str) -> Client {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut req = format!("ws://{}/ws/{}", e.addr, e.token).into_client_request().unwrap();
+    req.headers_mut().insert("cookie", cookie.parse().unwrap());
+    req.headers_mut().insert("origin", origin.parse().unwrap());
+    let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+    let mut c = Client { ws, seen: Vec::new() };
+    c.send(json!({"t": "hello", "name": "Gast", "client_id": "co", "tab_id": "t"})).await;
+    c
+}
+
+#[tokio::test]
+async fn discord_session_identifies_owner() {
+    let e = env().await;
+    let now = rusttogether::util::now_unix() as i64;
+    let s = rusttogether::db::SessionRow {
+        id: "sess123".into(),
+        discord_id: OWNER,
+        name: "Paul".into(),
+        avatar: Some("0123456789abcdef0123456789abcdef".into()),
+        access_token: "a".into(),
+        refresh_token: "r".into(),
+        token_expires: now + 3600,
+        can_create: true,
+        role_checked_at: now,
+        expires_at: now + 3600,
+    };
+    e.state.db.call(move |c| q::insert_session(c, &s)).await.unwrap();
+    let mut a = connect_with(&e, "rt_session=sess123", "http://localhost:8080").await;
+    let w = a.welcome().await;
+    assert_eq!(w["owner"], true);
+    assert_eq!(w["name"], "Paul");
+    assert!(w["invite"].as_str().unwrap().ends_with("/r/invitetoken123"));
+    assert_eq!(w["members"][0]["avatar"], "http://localhost:8080/avatar/4242/0123456789abcdef0123456789abcdef");
+    // a foreign page must not borrow the owner's cookie
+    let mut b = connect_with(&e, "rt_session=sess123", "https://evil.example").await;
+    let w = b.welcome().await;
+    assert_eq!(w["owner"], false);
+    assert_eq!(w["name"], "Gast");
+}
+
+#[tokio::test]
+async fn invite_change_reaches_members() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    let w = a.welcome().await;
+    assert_eq!(w["room"]["id"], e.room_id);
+    assert!(w["invite"].is_null(), "guests get the link only when it changes");
+    e.state.rooms.invite_changed(e.room_id, "neuertoken".into()).await;
+    let inv = a.expect(1000, is("invite")).await;
+    assert_eq!(inv["url"], "http://localhost:8080/r/neuertoken");
+}

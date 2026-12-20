@@ -1,0 +1,102 @@
+use std::collections::HashMap;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use axum::{Router, routing::get};
+
+use crate::config::Config;
+use crate::db::Db;
+use crate::media::cache::ChunkCache;
+use crate::media::download::Downloads;
+use crate::media::{AccessList, MediaManager, MediaService, Resolver, YtdlpResolver};
+use crate::room::actor::{RoomDeps, Rooms};
+use crate::sponsorblock::{SegmentSource, SponsorBlock};
+use crate::util::RateLimiter;
+use crate::tokens::{MediaTokenKey, load_or_create_key};
+use crate::youtube::ytdlp::Ytdlp;
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<Config>,
+    pub db: Db,
+    pub http: reqwest::Client,
+    pub tokens: Arc<MediaTokenKey>,
+    pub access: Arc<AccessList>,
+    pub cache: Arc<ChunkCache>,
+    pub media: Arc<MediaManager>,
+    pub rooms: Arc<Rooms>,
+    pub join_limits: Arc<Mutex<HashMap<IpAddr, RateLimiter>>>,
+    pub oauth_states: Arc<crate::auth::discord::OAuthStates>,
+}
+
+/// Test seams; production passes `Overrides::default()`.
+#[derive(Default)]
+pub struct Overrides {
+    pub resolver: Option<Arc<dyn Resolver>>,
+    pub media: Option<Arc<dyn MediaService>>,
+    pub segments: Option<Arc<dyn SegmentSource>>,
+    pub ready_timeout: Option<Duration>,
+}
+
+impl AppState {
+    pub async fn new(cfg: Arc<Config>, db: Db, ov: Overrides) -> anyhow::Result<AppState> {
+        let http = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .user_agent(concat!("rusttogether/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let tokens = Arc::new(load_or_create_key(cfg.secret.as_deref(), &cfg.data_dir)?);
+        let cache = ChunkCache::open(cfg.cache_dir.clone(), cfg.cache_max_bytes).await?;
+        let access = Arc::new(AccessList::new(Some(cache.clone())));
+        let resolver: Arc<dyn Resolver> = match ov.resolver {
+            Some(r) => r,
+            None => Arc::new(YtdlpResolver { ytdlp: Ytdlp::new(cfg.ytdlp.clone()), max_height: cfg.max_height }),
+        };
+        let downloads = Downloads::new(
+            Ytdlp::new(cfg.ytdlp.clone()),
+            cfg.ffmpeg_path.clone(),
+            cfg.cache_dir.join("downloads"),
+            cfg.max_height,
+            Some(cache.clone()),
+        );
+        downloads.scan_existing().await;
+        let media = MediaManager::new(resolver, http.clone(), cache.clone(), downloads);
+        let segments: Arc<dyn SegmentSource> = match ov.segments {
+            Some(s) => s,
+            None => Arc::new(SponsorBlock { http: http.clone(), base: cfg.sponsorblock_api.clone(), db: db.clone() }),
+        };
+        let rooms = Rooms::new(RoomDeps {
+            db: db.clone(),
+            media: ov.media.unwrap_or_else(|| media.clone()),
+            segments,
+            access: access.clone(),
+            tokens: tokens.clone(),
+            cfg: cfg.clone(),
+            ready_timeout: ov.ready_timeout.unwrap_or(Duration::from_secs(5)),
+        });
+        Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms,
+            join_limits: Arc::new(Mutex::new(HashMap::new())),
+            oauth_states: Arc::default(),
+        })
+    }
+
+    /// At most 20 room joins per minute and IP.
+    pub fn join_allowed(&self, ip: IpAddr) -> bool {
+        let mut map = self.join_limits.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 10_000 {
+            map.clear();
+        }
+        map.entry(ip).or_insert_with(|| RateLimiter::new(20, Duration::from_secs(60))).check(std::time::Instant::now())
+    }
+}
+
+pub fn build_router(state: AppState) -> Router {
+    let router = Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .merge(crate::media::http::routes())
+        .merge(crate::room::ws::routes())
+        .merge(crate::auth::http::routes())
+        .merge(crate::web::api_routes())
+        .merge(crate::web::page_routes());
+    crate::web::with_csrf(router, &state).with_state(state)
+}
