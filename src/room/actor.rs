@@ -180,7 +180,7 @@ struct Member {
 }
 
 impl Member {
-    fn info(&self) -> MemberInfo {
+    fn info(&self, has_video: bool) -> MemberInfo {
         MemberInfo {
             id: self.id,
             name: self.name.clone(),
@@ -188,7 +188,7 @@ impl Member {
             owner: self.owner,
             discord: self.discord,
             admin: self.admin,
-            state: self.state,
+            state: has_video.then_some(self.state),
         }
     }
 }
@@ -333,11 +333,11 @@ impl Actor {
         self.send_to(id, ServerMsg::Error { message: message.to_string() });
     }
 
-    fn push_chat(&mut self, from: String, text: String) {
+    fn push_chat(&mut self, from: String, avatar: Option<String>, text: String) {
         if self.deps.cfg.log_chat {
             tracing::info!(target: "rusttogether::chat", "[{}] <{from}> {text}", self.row.name);
         }
-        let line = ChatLine { ts: now_secs(), from: Some(from), text };
+        let line = ChatLine { ts: now_secs(), from: Some(from), avatar, text };
         self.chat.push_back(line.clone());
         while self.chat.len() > CHAT_RING {
             self.chat.pop_front();
@@ -348,7 +348,7 @@ impl Actor {
     /// A room event: goes to the room's log tab and the server console.
     fn system(&mut self, text: String) {
         tracing::info!("[{}] {text}", self.row.name);
-        let line = ChatLine { ts: now_secs(), from: None, text };
+        let line = ChatLine { ts: now_secs(), from: None, avatar: None, text };
         self.log.push_back(line.clone());
         while self.log.len() > LOG_RING {
             self.log.pop_front();
@@ -361,7 +361,7 @@ impl Actor {
     }
 
     fn members_info(&self) -> Vec<MemberInfo> {
-        self.members.values().map(Member::info).collect()
+        self.members.values().map(|m| m.info(self.current.is_some())).collect()
     }
 
     fn broadcast_members(&self) {
@@ -523,6 +523,7 @@ impl Actor {
                     self.start_deadline = None;
                     self.segments.clear();
                     self.broadcast_playback();
+                    self.broadcast_members();
                     self.push_history(prev).await;
                     self.sync_access();
                     self.persist_playback().await;
@@ -935,12 +936,13 @@ impl Actor {
                     self.error(id, "Nachricht zu lang (höchstens 500 Zeichen)");
                     return;
                 }
-                let ok = self.members.get_mut(&id).is_some_and(|m| m.chat_limit.check(Instant::now()));
-                if !ok {
+                let Some(member) = self.members.get_mut(&id) else { return };
+                if !member.chat_limit.check(Instant::now()) {
                     self.error(id, "Nicht so schnell!");
                     return;
                 }
-                self.push_chat(name, text);
+                let avatar = member.avatar.clone();
+                self.push_chat(name, avatar, text);
             }
             ClientMsg::Rename { name: new } => match validate_name(&new) {
                 Err(e) => self.error(id, &e.to_string()),

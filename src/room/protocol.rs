@@ -58,13 +58,16 @@ pub struct MemberInfo {
     pub owner: bool,
     pub discord: bool,
     pub admin: bool,
-    pub state: MemberState,
+    /// There is no playback status while the room has no video.
+    pub state: Option<MemberState>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChatLine {
     pub ts: f64,
     pub from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub avatar: Option<String>,
     pub text: String,
 }
 

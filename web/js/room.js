@@ -543,9 +543,12 @@ export function mount(app, { signal, refresh, changeScene }) {
   function chatRow(line) {
     const time = new Date(line.ts * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
     return el('div', { class: 'msg' },
-      el('span', { class: 'ts' }, time),
-      el('span', { class: `who c${nameColor(line.from || '')}` }, line.from),
-      el('span', {}, richText(line.text)));
+      avatar({ name: line.from, avatar: line.avatar }),
+      el('div', {},
+        el('div', { class: 'msg-header' },
+          el('span', { class: `who c${nameColor(line.from || '')}` }, line.from),
+          el('span', { class: 'ts' }, time)),
+        richText(line.text)));
   }
 
   function renderChat() {
@@ -931,9 +934,9 @@ export function mount(app, { signal, refresh, changeScene }) {
           el('span', { class: `member-name c${nameColor(m.name)}`, title: m.name }, m.name, m.id === st.you ? ' (du)' : ''),
           m.admin ? el('span', { class: 'badge admin-badge' }, icon('shield'), 'Admin') : null),
         m.owner ? el('span', { class: 'crown', title: 'Raumbesitzer' }, icon('crown')) : null,
-        el('span', { class: `state state-${m.state}` },
+        st.current && m.state ? el('span', { class: `state state-${m.state}` },
           STATE_ICONS[m.state] ? icon(STATE_ICONS[m.state], m.state === 'loading' || m.state === 'buffering' ? 'spin' : '') : null,
-          STATE_LABELS[m.state] || m.state),
+          STATE_LABELS[m.state] || m.state) : null,
         st.owner && m.id !== st.you
           ? el('button', { class: 'mini danger', title: 'Rauswerfen', 'aria-label': `${m.name} rauswerfen`, onclick: () => openKick(m) }, icon('kick')) : null));
     }

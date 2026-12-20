@@ -236,6 +236,19 @@ async fn invalid_name_rejected() {
 }
 
 #[tokio::test]
+async fn member_status_only_appears_with_a_current_video() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    assert!(a.welcome().await["members"][0]["state"].is_null());
+    a.send(json!({"t": "add", "url": FIXTURE_ID})).await;
+    assert_eq!(a.expect(2000, is("members")).await["members"][0]["state"], "loading");
+    a.send(json!({"t": "status", "state": "ready", "video": FIXTURE_ID})).await;
+    assert_eq!(a.expect(2000, is("members")).await["members"][0]["state"], "ready");
+    a.send(json!({"t": "next"})).await;
+    assert!(a.expect(2000, is("members")).await["members"][0]["state"].is_null());
+}
+
+#[tokio::test]
 async fn add_and_autostart() {
     let e = env().await;
     let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
@@ -498,9 +511,7 @@ async fn connect_with(e: &Env, cookie: &str, origin: &str) -> Client {
     c
 }
 
-#[tokio::test]
-async fn discord_session_identifies_owner() {
-    let e = env().await;
+async fn connect_owner(e: &Env) -> Client {
     let now = rusttogether::util::now_unix() as i64;
     let s = rusttogether::db::SessionRow {
         id: "sess123".into(),
@@ -515,7 +526,31 @@ async fn discord_session_identifies_owner() {
         expires_at: now + 3600,
     };
     e.state.db.call(move |c| q::insert_session(c, &s)).await.unwrap();
-    let mut a = connect_with(&e, "rt_session=sess123", "http://localhost:8080").await;
+    connect_with(e, "rt_session=sess123", "http://localhost:8080").await
+}
+
+#[tokio::test]
+async fn chat_keeps_the_senders_avatar_when_the_name_is_reused() {
+    let e = env().await;
+    let mut owner = connect_owner(&e).await;
+    let w = owner.welcome().await;
+    owner.send(json!({"t": "chat", "text": "Hi!"})).await;
+    let original = owner.expect(1000, is("chat")).await;
+    assert_eq!(original["line"]["avatar"], w["members"][0]["avatar"]);
+    owner.send(json!({"t": "rename", "name": "Anderer Name"})).await;
+    owner.expect(1000, is("renamed")).await;
+    let mut guest = Client::connect(&e, &e.token, "Paul", "guest").await;
+    let welcome = guest.welcome().await;
+    assert_eq!(welcome["chat"][0], original["line"]);
+    assert_eq!(welcome["chat"][0]["from"], welcome["name"]);
+    guest.send(json!({"t": "chat", "text": "Hallo", "avatar": "fremdes Bild"})).await;
+    assert!(owner.expect(1000, is("chat")).await["line"]["avatar"].is_null());
+}
+
+#[tokio::test]
+async fn discord_session_identifies_owner() {
+    let e = env().await;
+    let mut a = connect_owner(&e).await;
     let w = a.welcome().await;
     assert_eq!(w["owner"], true);
     assert_eq!(w["name"], "Paul");

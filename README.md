@@ -4,7 +4,7 @@ Gemeinsam YouTube schauen – synchron, werbefrei und mit SponsorBlock.
 
 - Der Server holt die Videos per **yt-dlp** und reicht sie als DASH-Stream an alle im Raum weiter. Jeder Browser wählt Codec und Qualität selbst; Daten, die einmal geladen wurden, liegen im gemeinsamen Cache und werden nicht noch einmal bei YouTube abgerufen.
 - **Alle im Raum steuern**: Abspielen, Pause, Spulen, Warteschlange (auch Playlists), Verlauf. **YouTube-Suche** oben in der Leiste – Begriff eingeben oder Link einfügen.
-- **Chat mit 7TV-Emotes** (globale Emotes plus beliebige Emote-Sets, z. B. das deines Twitch-Kanals). Ereignisse wie „X ist beigetreten“ stehen getrennt davon im Tab **Log**.
+- **Chat mit Profilbildern und 7TV-Emotes** (globale Emotes plus beliebige Emote-Sets, z. B. das deines Twitch-Kanals). Wie in der Gästeliste siehst du das Discord-Profilbild oder ein automatisch erzeugtes Gästebild. Ereignisse wie „X ist beigetreten“ stehen getrennt davon im Tab **Log**.
 - **Player** mit Zahnrad-Menü für die Auflösung; die Bedienelemente blenden sich beim Abspielen nach kurzer Zeit aus. Die Zeitleiste zeigt **Kapitel** und beim Überfahren ein **Vorschaubild**.
 - **Emote-Reaktionen**: Ein Klick auf den Smiley im Player lässt ein Emote bei allen kurz übers Bild fliegen – auch im Vollbild.
 - **Wer lädt noch?** Der Player zeigt „Warte auf Anna…“ bzw. „Anna puffert gerade“, im Tab „Gäste“ steht der Zustand jeder Person.
