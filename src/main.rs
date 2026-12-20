@@ -35,16 +35,17 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
-        )
-        .init();
     let cli = Cli::parse();
     let cfg = Arc::new(Config::load(cli.config.as_deref())?);
     match cli.cmd.unwrap_or(Cmd::Serve) {
-        Cmd::Serve => serve(cfg).await,
-        Cmd::CreateRoom { owner, name } => create_room(cfg, owner, name).await,
+        Cmd::Serve => {
+            rusttogether::logging::init(Some(&cfg.log_dir), cfg.log_keep_days);
+            serve(cfg).await
+        }
+        Cmd::CreateRoom { owner, name } => {
+            rusttogether::logging::init(None, 0);
+            create_room(cfg, owner, name).await
+        }
     }
 }
 
@@ -83,17 +84,29 @@ fn spawn_daily(cfg: Arc<Config>, db: Db) {
 }
 
 async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
+    tracing::info!("Starte rusttogether {}", env!("CARGO_PKG_VERSION"));
     std::fs::create_dir_all(&cfg.data_dir)?;
     let db = Db::open(&cfg.data_dir.join("rusttogether.db"))?;
     let now = rusttogether::util::now_unix() as i64;
     db.call(move |c| q::delete_expired_sessions(c, now)).await?;
     spawn_daily(cfg.clone(), db.clone());
     let state = AppState::new(cfg.clone(), db, Overrides::default()).await?;
+    if cfg.cache_ttl_secs > 0 {
+        tracing::info!("Ungenutzte Videos werden nach {} min gelöscht", cfg.cache_ttl_secs / 60);
+        let s = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                s.sweep_cache();
+            }
+        });
+    }
     let app = build_router(state);
     let listener = tokio::net::TcpListener::bind(cfg.bind).await?;
     let addr = listener.local_addr()?;
-    println!("rusttogether listening on {addr}");
     tracing::info!("rusttogether listening on {addr}");
+    tracing::info!("Öffentliche Adresse: {}", cfg.public_url);
     axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown_signal())
         .await?;

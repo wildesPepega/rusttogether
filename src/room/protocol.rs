@@ -92,6 +92,8 @@ pub enum ServerMsg {
         queue: Vec<QueueEntry>,
         history: Vec<HistoryItem>,
         chat: Vec<ChatLine>,
+        /// Room events (joins, playback actions) – kept apart from the chat.
+        log: Vec<ChatLine>,
         media_token: String,
         token_exp: u64,
         server_time: f64,
@@ -105,6 +107,7 @@ pub enum ServerMsg {
     History { history: Vec<HistoryItem> },
     Members { members: Vec<MemberInfo> },
     Chat { line: ChatLine },
+    Log { line: ChatLine },
     Segments { video: String, segments: Vec<Segment> },
     Media { video: String, status: MediaStatus },
     Skipped { uuid: String, category: String, from: f64, to: f64 },

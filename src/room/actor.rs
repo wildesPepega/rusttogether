@@ -21,6 +21,7 @@ pub const CLOSED: &str = "Der Raum wird gerade neu gestartet. Bitte lade die Sei
 pub const BANNED: &str = "Du wurdest aus diesem Raum entfernt.";
 const TOKEN_LIFETIME: u64 = 12 * 3600;
 const CHAT_RING: usize = 100;
+const LOG_RING: usize = 200;
 const HISTORY_MAX: usize = 50;
 const QUEUE_MAX: usize = 500;
 const IDLE_SHUTDOWN: Duration = Duration::from_secs(60);
@@ -203,6 +204,7 @@ struct Actor {
     queue: Queue,
     history: VecDeque<HistoryItem>,
     chat: VecDeque<ChatLine>,
+    log: VecDeque<ChatLine>,
     segments: Vec<Segment>,
     skip: SkipState,
     media_status: HashMap<VideoId, MediaStatus>,
@@ -237,6 +239,7 @@ impl Actor {
                 .map(|e| HistoryItem { video: e.video, title: e.title, duration: e.duration })
                 .collect(),
             chat: VecDeque::new(),
+            log: VecDeque::new(),
             segments: Vec::new(),
             skip: SkipState::default(),
             media_status: HashMap::new(),
@@ -305,8 +308,11 @@ impl Actor {
         self.send_to(id, ServerMsg::Error { message: message.to_string() });
     }
 
-    fn push_chat(&mut self, from: Option<String>, text: String) {
-        let line = ChatLine { ts: now_secs(), from, text };
+    fn push_chat(&mut self, from: String, text: String) {
+        if self.deps.cfg.log_chat {
+            tracing::info!(target: "rusttogether::chat", "[{}] <{from}> {text}", self.row.name);
+        }
+        let line = ChatLine { ts: now_secs(), from: Some(from), text };
         self.chat.push_back(line.clone());
         while self.chat.len() > CHAT_RING {
             self.chat.pop_front();
@@ -314,8 +320,15 @@ impl Actor {
         self.broadcast(ServerMsg::Chat { line });
     }
 
+    /// A room event: goes to the room's log tab and the server console.
     fn system(&mut self, text: String) {
-        self.push_chat(None, text);
+        tracing::info!("[{}] {text}", self.row.name);
+        let line = ChatLine { ts: now_secs(), from: None, text };
+        self.log.push_back(line.clone());
+        while self.log.len() > LOG_RING {
+            self.log.pop_front();
+        }
+        self.broadcast(ServerMsg::Log { line });
     }
 
     fn name_of(&self, id: u64) -> String {
@@ -565,6 +578,9 @@ impl Actor {
         self.maybe_start();
         if self.members.is_empty() && self.empty_since.is_some_and(|e| e.elapsed() >= IDLE_SHUTDOWN) {
             self.persist_playback().await;
+            // an empty room no longer holds its video in the cache
+            self.deps.access.set_current(self.row.id, None);
+            tracing::info!("[{}] Raum ist leer und schläft", self.row.name);
             self.exit = true;
         }
     }
@@ -673,6 +689,7 @@ impl Actor {
             queue: self.queue.entries.clone(),
             history: self.history.iter().cloned().collect(),
             chat: self.chat.iter().cloned().collect(),
+            log: self.log.iter().cloned().collect(),
             media_token: token,
             token_exp: exp,
             server_time: now_secs(),
@@ -869,7 +886,7 @@ impl Actor {
                     self.error(id, "Nicht so schnell!");
                     return;
                 }
-                self.push_chat(Some(name), text);
+                self.push_chat(name, text);
             }
             ClientMsg::Rename { name: new } => match validate_name(&new) {
                 Err(e) => self.error(id, &e.to_string()),

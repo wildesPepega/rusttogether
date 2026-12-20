@@ -49,6 +49,10 @@ VARIABLES = [
         "Maximale Größe des Video-Caches in GB.", "20", "required|integer|min:1"),
     var("Maximale Auflösung", "RT_MAX_HEIGHT",
         "Höchste Videoauflösung (Zeilen).", "1080", "required|in:480,720,1080,1440,2160"),
+    var("Videos löschen nach (Minuten)", "RT_CACHE_TTL_MINUTES",
+        "Zwischengespeicherte und heruntergeladene Videos samt Vorschaubildern, die so lange niemand angesehen hat, "
+        "werden gelöscht. Was gerade in einem Raum läuft, bleibt. 0 = nie (dann begrenzt nur die Cache-Größe).",
+        "60", "required|integer|min:0|max:525600"),
     var("SponsorBlock-Kategorien", "RT_SPONSORBLOCK_CATEGORIES",
         "Standard-Kategorien für neue Räume, durch Komma getrennt. Möglich: sponsor, selfpromo, interaction, "
         "intro, outro, preview, filler, music_offtopic.",
@@ -59,11 +63,24 @@ VARIABLES = [
     var("Zusätzliche yt-dlp-Argumente", "RT_YTDLP_EXTRA_ARGS",
         "Optional: weitere Argumente für yt-dlp, z. B. --extractor-args \"youtube:player_client=default\".",
         "", "nullable|string|max:500"),
+    var("7TV-Emotes", "RT_EMOTES",
+        "7TV-Emotes im Chat anzeigen (true/false). Die globalen 7TV-Emotes sind immer dabei.",
+        "true", "required|in:true,false"),
+    var("7TV-Emote-Sets", "RT_7TV_EMOTE_SETS",
+        "Optional: IDs weiterer 7TV-Emote-Sets, z. B. das Set eines Twitch-Kanals, durch Komma getrennt. "
+        "Die ID steht in der Adresse des Sets auf 7tv.app: https://7tv.app/emote-sets/<ID>.",
+        "", "nullable|string|max:500"),
     var("HMAC-Secret", "RT_SECRET",
         "Optional: Schlüssel für Medien-Tokens. Leer lassen: wird beim ersten Start erzeugt und in data/ gespeichert.",
         "", "nullable|string|max:256", viewable=False, editable=False),
     var("Log-Level", "RUST_LOG",
         "Ausführlichkeit der Logs: error, warn, info, debug.", "info", "required|string|max:200"),
+    var("Chat ins Log schreiben", "RT_LOG_CHAT",
+        "Chatnachrichten in der Konsole und in logs/latest.log mitschreiben (true/false).",
+        "true", "required|in:true,false"),
+    var("Log-Archive behalten (Tage)", "RT_LOG_KEEP_DAYS",
+        "Alte Logs werden beim Start als logs/JJJJ-MM-TT-N.log.gz gepackt und nach so vielen Tagen gelöscht. 0 = nie löschen.",
+        "14", "required|integer|min:0|max:3650"),
 ]
 
 egg = {

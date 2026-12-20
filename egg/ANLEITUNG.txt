@@ -19,7 +19,10 @@ Inhalt dieser ZIP:
    - Variablen ausfüllen, mindestens:
        Öffentliche URL       genau die Adresse aus der Browser-Zeile
        Discord Client-ID / Client-Secret
-       Erlaubte Discord-IDs  (oder Discord-Server-ID + Rollen-ID)
+       Erlaubte Discord-IDs  (oder Discord-Server-ID + Rollen-ID) – die "WatchMaster",
+                             die Räume erstellen dürfen. Gäste brauchen keinen Login.
+   - Optional: 7TV-Emote-Sets (ID aus der Adresse https://7tv.app/emote-sets/<ID>),
+     "Videos löschen nach (Minuten)" (Standard 60), Log-Einstellungen.
    - Die Installation lädt yt-dlp, deno und ffmpeg nach bin/ (dauert etwas).
 
 4. Programm hochladen
@@ -29,8 +32,11 @@ Inhalt dieser ZIP:
      Die ZIP selbst kann gelöscht werden.
 
 5. Server starten
-   Im Log erscheint "rusttogether listening on 0.0.0.0:<Port>".
+   In der Konsole erscheint
+     [12:00:00] [Server/INFO]: rusttogether listening on 0.0.0.0:<Port>
    Dann die Öffentliche URL im Browser öffnen und mit Discord anmelden.
+   Die Konsole wird zusätzlich in logs/latest.log geschrieben; ältere Logs
+   liegen gepackt daneben (logs/<Datum>-<n>.log.gz).
 
 Update: Server stoppen, neue ZIP hochladen und entpacken (überschreiben), starten.
 Räume und Links bleiben erhalten (liegen in data/).

@@ -27,7 +27,9 @@ pub struct AppState {
     pub media: Arc<MediaManager>,
     pub rooms: Arc<Rooms>,
     pub join_limits: Arc<Mutex<HashMap<IpAddr, RateLimiter>>>,
+    pub search_limits: Arc<Mutex<HashMap<String, RateLimiter>>>,
     pub oauth_states: Arc<crate::auth::discord::OAuthStates>,
+    pub emotes: Arc<crate::emotes::Emotes>,
 }
 
 /// Test seams; production passes `Overrides::default()`.
@@ -74,10 +76,33 @@ impl AppState {
             cfg: cfg.clone(),
             ready_timeout: ov.ready_timeout.unwrap_or(Duration::from_secs(5)),
         });
-        Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms,
+        let emotes = Arc::new(crate::emotes::Emotes::new(http.clone(), cfg.emotes.clone(), cfg.cache_dir.join("emotes")));
+        Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms, emotes,
             join_limits: Arc::new(Mutex::new(HashMap::new())),
+            search_limits: Arc::new(Mutex::new(HashMap::new())),
             oauth_states: Arc::default(),
         })
+    }
+
+    /// Deletes cached videos and thumbnails unused for `RT_CACHE_TTL_MINUTES` (0 = keep).
+    pub fn sweep_cache(&self) {
+        let ttl = self.cfg.cache_ttl_secs;
+        if ttl == 0 {
+            return;
+        }
+        self.media.sweep(ttl);
+        crate::media::cache::prune_old_files(&self.cfg.cache_dir.join("thumbs"), Duration::from_secs(ttl));
+    }
+
+    /// At most 10 searches per minute and media session.
+    pub fn search_allowed(&self, sid: &str) -> bool {
+        let mut map = self.search_limits.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 10_000 {
+            map.clear();
+        }
+        map.entry(sid.to_string())
+            .or_insert_with(|| RateLimiter::new(10, Duration::from_secs(60)))
+            .check(std::time::Instant::now())
     }
 
     /// At most 20 room joins per minute and IP.

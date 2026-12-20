@@ -3,10 +3,14 @@
 Gemeinsam YouTube schauen – synchron, werbefrei und mit SponsorBlock.
 
 - Der Server holt die Videos per **yt-dlp** und reicht sie als DASH-Stream an alle im Raum weiter. Jeder Browser wählt Codec und Qualität selbst; Daten, die einmal geladen wurden, liegen im gemeinsamen Cache und werden nicht noch einmal bei YouTube abgerufen.
-- **Alle im Raum steuern**: Abspielen, Pause, Spulen, Warteschlange (auch Playlists), Verlauf, Chat.
+- **Alle im Raum steuern**: Abspielen, Pause, Spulen, Warteschlange (auch Playlists), Verlauf. **YouTube-Suche** oben in der Leiste – Begriff eingeben oder Link einfügen.
+- **Chat mit 7TV-Emotes** (globale Emotes plus beliebige Emote-Sets, z. B. das deines Twitch-Kanals). Ereignisse wie „X ist beigetreten“ stehen getrennt davon im Tab **Log**.
+- **Player** mit Zahnrad-Menü für die Auflösung; die Bedienelemente blenden sich beim Abspielen nach kurzer Zeit aus.
 - **SponsorBlock** überspringt Sponsor-Abschnitte für alle gleichzeitig, mit „Rückgängig“. Kategorien stellt der Raumbesitzer ein.
-- **Räume erstellen** dürfen nur freigeschaltete Personen (Login mit Discord). **Gäste** kommen über den Einladungslink, geben einen Namen ein oder würfeln einen.
+- **Räume erstellen** dürfen nur freigeschaltete Personen, die **WatchMaster** (Login mit Discord). **Gäste** kommen über den Einladungslink, geben einen Namen ein oder würfeln einen – ohne Login.
 - Lässt sich ein Video nicht streamen, gibt es einen Knopf **„Herunterladen“** mit Fortschrittsbalken; danach läuft es aus der lokalen Datei.
+- **Aufräumen**: Videos, die eine Stunde lang (einstellbar) niemand angesehen hat, werden aus dem Cache gelöscht.
+- **Konsole im Log4J-Stil** (`[12:00:00] [Room/INFO]: …`), zusätzlich in `logs/latest.log`; ältere Logs werden gepackt.
 
 Ein einzelnes, statisch gelinktes Linux-Binary (Weboberfläche eingebaut, SQLite eingebaut). Dazu braucht es nur `yt-dlp`, eine JavaScript-Laufzeit für yt-dlp (`deno`) und `ffmpeg` – das Pterodactyl-Egg installiert alle drei.
 
@@ -40,7 +44,8 @@ Ordner im Server:
 | `rusttogether` | das hochgeladene Binary |
 | `bin/` | yt-dlp, deno, ffmpeg (werden bei „Reinstall“ neu geladen) |
 | `data/` | Datenbank (Räume, Warteschlangen, Sitzungen) und `secret.key` – **sichern** |
-| `cache/` | Video-Cache und Downloads, begrenzt durch `RT_CACHE_MAX_GB` – darf gelöscht werden |
+| `cache/` | Video-Cache, Downloads, Vorschaubilder und Emotes, begrenzt durch `RT_CACHE_MAX_GB` und `RT_CACHE_TTL_MINUTES` – darf gelöscht werden |
+| `logs/` | `latest.log` und gepackte ältere Logs (`2026-12-20-1.log.gz`) |
 
 Ein Update von rusttogether: Server stoppen, neues Binary hochladen, starten. Räume und Links bleiben erhalten.
 
@@ -95,7 +100,24 @@ YouTube sperrt Rechenzentrums-IPs gelegentlich („Sign in to confirm you're not
 
 Videos, die YouTube nur noch über sein eigenes Protokoll ausliefert, zeigen „Dieses Video kann gerade nicht gestreamt werden“ und den Knopf **Herunterladen**.
 
-## 5. Alle Einstellungen
+## 5. Emotes, Aufräumen, Logs
+
+**7TV-Emotes**: Die globalen 7TV-Emotes sind immer dabei. Weitere Sets trägst du in `RT_7TV_EMOTE_SETS` ein, durch Komma getrennt. Die ID eines Sets findest du auf <https://7tv.app>: Kanal oder Set öffnen, die Adresse lautet dann `https://7tv.app/emote-sets/<ID>`. Gibt es einen Namen in mehreren Sets, gewinnt das zuerst genannte Set, danach die globalen. Der Server lädt die Listen alle 6 Stunden neu und speichert die Bilder in `cache/emotes/`; die Browser laden Emotes nur über den Server, nicht direkt bei 7TV. Im Chat ergänzt die Tab-Taste Emote-Namen, der Smiley-Knopf öffnet die Auswahl. Twitch-eigene Emotes sind nicht dabei – dafür bräuchte es Twitch-API-Schlüssel.
+
+**Aufräumen**: Jede Minute löscht der Server Videos (gestreamte Abschnitte und Downloads) und Vorschaubilder, die länger als `RT_CACHE_TTL_MINUTES` (Standard 60) niemand angesehen hat. Das Video, das in einem Raum mit Leuten gerade läuft, bleibt. Wird ein gelöschtes Video wieder abgespielt, lädt der Server es neu von YouTube. `0` schaltet das Aufräumen ab; dann begrenzt nur `RT_CACHE_MAX_GB`.
+
+**Logs**: Die Konsole zeigt Zeilen wie
+
+```
+[20:15:03] [Server/INFO]: rusttogether listening on 0.0.0.0:25565
+[20:15:41] [Room/INFO]: [Filmabend] Anna ist beigetreten
+[20:16:02] [Chat/INFO]: [Filmabend] <Anna> moin
+[20:17:10] [yt-dlp/WARN]: …
+```
+
+In Pterodactyl und in einem Terminal sind Warnungen gelb und Fehler rot (aus mit `NO_COLOR=1`). Dieselben Zeilen landen ohne Farben in `logs/latest.log`. Beim Start wird die alte `latest.log` zu `logs/<Datum>-<n>.log.gz` gepackt; Archive älter als `RT_LOG_KEEP_DAYS` werden gelöscht. Chatnachrichten schreibt der Server nur mit, solange `RT_LOG_CHAT` an ist.
+
+## 6. Alle Einstellungen
 
 Alle Werte kommen aus Umgebungsvariablen (im Egg: Variablen). Optional zusätzlich eine TOML-Datei über `RT_CONFIG=pfad` oder `--config pfad`; Schlüssel ohne `RT_`-Präfix in Kleinbuchstaben (`public_url = "…"`), Umgebungsvariablen haben Vorrang. Leere Werte zählen als nicht gesetzt.
 
@@ -108,6 +130,7 @@ Alle Werte kommen aus Umgebungsvariablen (im Egg: Variablen). Optional zusätzli
 | `RT_GUILD_ID`, `RT_ROLE_ID` | leer | Alternativ: Rolle auf einem Discord-Server |
 | `RT_BIND` | `0.0.0.0:$SERVER_PORT` (sonst `:8080`) | Adresse, auf der der Server lauscht |
 | `RT_CACHE_MAX_GB` | `20` | Maximale Cache-Größe in GB |
+| `RT_CACHE_TTL_MINUTES` | `60` | Videos und Vorschaubilder löschen, die so lange niemand angesehen hat (`0` = nie) |
 | `RT_MAX_HEIGHT` | `1080` | Höchste angebotene Auflösung |
 | `RT_SPONSORBLOCK_CATEGORIES` | `sponsor,selfpromo,interaction` | Standard-Kategorien neuer Räume |
 | `RT_YTDLP_COOKIES` | leer | Pfad zu einer `cookies.txt` |
@@ -119,20 +142,26 @@ Alle Werte kommen aus Umgebungsvariablen (im Egg: Variablen). Optional zusätzli
 | `RT_DATA_DIR` | `data` | Datenbank und Schlüssel |
 | `RT_CACHE_DIR` | `cache` | Video-Cache und Downloads |
 | `RT_SPONSORBLOCK_API` | `https://sponsor.ajay.app` | SponsorBlock-Server |
-| `RUST_LOG` | `info` | Log-Level |
+| `RT_EMOTES` | `true` | 7TV-Emotes im Chat |
+| `RT_7TV_EMOTE_SETS` | leer | Weitere 7TV-Emote-Set-IDs, durch Komma getrennt |
+| `RT_7TV_API`, `RT_7TV_CDN` | `https://7tv.io/v3`, `https://cdn.7tv.app` | 7TV-Server |
+| `RUST_LOG` | `info` | Log-Level, z. B. `info,rusttogether::room=debug` |
+| `RT_LOG_DIR` | `logs` | Ordner für `latest.log` und Archive |
+| `RT_LOG_KEEP_DAYS` | `14` | Gepackte Logs so viele Tage behalten (`0` = immer) |
+| `RT_LOG_CHAT` | `true` | Chatnachrichten ins Log schreiben |
 
-## 6. Bedienung
+## 7. Bedienung
 
-- **Startseite** (`/`): „Mit Discord anmelden“. Wer freigeschaltet ist, sieht die eigenen Räume: erstellen, Link kopieren, Link erneuern (der alte wird ungültig), löschen.
-- **Raum** (`/r/<link>`): YouTube-Link oder Playlist einfügen. Tastatur: Leertaste (Pause), ←/→ (±5 s), `f` (Vollbild), `m` (stumm). Lautstärke und Qualität gelten nur für dich.
-- **Raumbesitzer** (per Discord angemeldet): ⚙ Einstellungen (SponsorBlock-Kategorien, Einladungslink), Personen rauswerfen – wahlweise mit neuem Link. Wer im Raum bleibt, bekommt den neuen Link automatisch.
+- **Startseite** (`/`): der **WatchMaster-Login** mit Discord – nur für Leute, die Räume erstellen dürfen. Wer freigeschaltet ist, sieht die eigenen Räume: erstellen, Link kopieren, Link erneuern (der alte wird ungültig), löschen. Zuschauer brauchen die Startseite nicht, nur den Einladungslink.
+- **Raum** (`/r/<link>`): oben suchen oder einen YouTube-Link bzw. eine Playlist einfügen, Treffer mit **Einreihen** in die Liste legen. Rechts die Tabs Liste, Chat, Log, Leute, Verlauf. Tastatur: Leertaste (Pause), ←/→ (±5 s), `f` (Vollbild), `m` (stumm), `/` (Suche). Lautstärke und Auflösung (Zahnrad im Player) gelten nur für dich.
+- **Raumbesitzer** (per Discord angemeldet): Einstellungen (Regler-Symbol: SponsorBlock-Kategorien, Einladungslink), Personen rauswerfen – wahlweise mit neuem Link. Wer im Raum bleibt, bekommt den neuen Link automatisch.
 - Für Admins ohne Weboberfläche: `./rusttogether create-room --owner <discord-id> --name "Filmabend"` gibt den Einladungslink aus.
 
-## 7. Entwicklung
+## 8. Entwicklung
 
 ```sh
 cargo test                    # Rust-Tests
-node --test web/tests/        # Tests der Sync-Logik im Browser-Code
+node --test web/tests/        # Tests des Browser-Codes (Sync, Chat, Oberfläche)
 cargo clippy --all-targets -- -D warnings
 
 # lokal starten (yt-dlp und ffmpeg aus dem System, node als JS-Laufzeit)
@@ -142,6 +171,7 @@ cargo run -- create-room --owner 1 --name Test   # gleiche Variablen; gibt den E
 
 scripts/build-release.sh      # statisches Binary + Egg nach dist/ (braucht cargo-zigbuild und zig)
 python3 -I egg/build-egg.py   # Egg aus egg/install.sh neu erzeugen
+python3 -I scripts/build-icons.py <@phosphor-icons/core>/assets   # web/js/icons.js neu erzeugen
 ```
 
-Aufbau: `src/media/` (yt-dlp-Auflösung, Index-Probing, DASH-Manifest, Chunk-Cache, Download-Weg), `src/room/` (Raum-Actor, WebSocket-Protokoll, Sync- und Skip-Logik), `src/auth/` (Discord-OAuth, Sitzungen), `src/web.rs` (REST-API, Seiten), `web/` (Oberfläche, shaka-player in `web/vendor/`, Apache-2.0).
+Aufbau: `src/media/` (yt-dlp-Auflösung, Index-Probing, DASH-Manifest, Chunk-Cache, Download-Weg), `src/room/` (Raum-Actor, WebSocket-Protokoll, Sync- und Skip-Logik), `src/auth/` (Discord-OAuth, Sitzungen), `src/web.rs` (REST-API, Seiten), `src/emotes.rs` (7TV), `src/logging.rs` (Konsole und Logdateien), `web/` (Oberfläche). Fremdes in `web/vendor/`: shaka-player (Apache-2.0), Schrift Fredoka (OFL-1.1), Phosphor Icons (MIT, als `web/js/icons.js`).

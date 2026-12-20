@@ -9,7 +9,9 @@ async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 base64 = "0.23.1"
 bytes = "1.12.2"
+chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.10", features = ["derive"] }
+flate2 = "1.1.11"
 futures = "0.3.34"
 hex = "0.4.3"
 hmac = "0.13.0"

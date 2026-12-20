@@ -192,7 +192,28 @@ async fn join_and_welcome() {
     let names: Vec<&str> = wb["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["Anna", "anna (2)"]);
     a.expect(2000, |v| v["t"] == "members" && v["members"].as_array().unwrap().len() == 2).await;
-    a.expect(2000, |v| v["t"] == "chat" && v["line"]["text"].as_str().unwrap().contains("ist beigetreten")).await;
+    a.expect(2000, |v| v["t"] == "log" && v["line"]["text"].as_str().unwrap().contains("ist beigetreten")).await;
+}
+
+#[tokio::test]
+async fn chat_and_log_are_separate() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    a.send(json!({"t": "chat", "text": "hallo"})).await;
+    let m = a.expect(1000, is("chat")).await;
+    assert_eq!(m["line"]["from"], "Anna");
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    let w = b.welcome().await;
+    let chat = w["chat"].as_array().unwrap();
+    assert_eq!(chat.len(), 1, "{chat:?}");
+    assert_eq!(chat[0]["text"], "hallo");
+    let log: Vec<&str> = w["log"].as_array().unwrap().iter().map(|l| l["text"].as_str().unwrap()).collect();
+    assert!(log.contains(&"Anna ist beigetreten"), "{log:?}");
+    assert!(w["log"].as_array().unwrap().iter().all(|l| l["from"].is_null()));
+    let line = a.expect(1000, is("log")).await;
+    assert_eq!(line["line"]["text"], "Bob ist beigetreten");
+    assert!(a.try_expect(300, |v| v["t"] == "chat").await.is_none(), "system lines must not arrive as chat");
 }
 
 #[tokio::test]
@@ -259,7 +280,7 @@ async fn anyone_controls() {
     b.send(json!({"t": "seek", "pos": 30.0})).await;
     let p = a.expect(1000, |v| v["t"] == "playback" && (pos(v) - 30.0).abs() < 0.01).await;
     assert_eq!(p["playback"]["playing"], false);
-    a.expect(1000, |v| v["t"] == "chat" && v["line"]["text"] == "Bob hat auf 0:30 gespult").await;
+    a.expect(1000, |v| v["t"] == "log" && v["line"]["text"] == "Bob hat auf 0:30 gespult").await;
 }
 
 #[tokio::test]
@@ -441,7 +462,7 @@ async fn playlist_add_queues_all() {
     a.expect(2000, |v| v["t"] == "playback" && v["playback"]["video"] == "aaaaaaaaaaa").await;
     let qm = a.expect(2000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().len() == 1).await;
     assert_eq!(qm["queue"][0]["video"], "bbbbbbbbbbb");
-    a.expect(2000, |v| v["t"] == "chat" && v["line"]["text"] == "Anna hat 2 Videos hinzugefügt").await;
+    a.expect(2000, |v| v["t"] == "log" && v["line"]["text"] == "Anna hat 2 Videos hinzugefügt").await;
 }
 
 #[tokio::test]

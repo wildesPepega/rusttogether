@@ -236,3 +236,41 @@ async fn manager_serves_downloaded_video() {
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body.to_vec(), fake_file("251", SIZE)[100..200].to_vec());
 }
+
+#[tokio::test]
+async fn unused_download_expires() {
+    let dir = tempfile::tempdir().unwrap();
+    let files = fixture_files();
+    let (addr, _stats) = fake_upstream(files.clone()).await;
+    let mut r = FakeResolver::new(addr, &files);
+    r.hls_only = true;
+    let script = fake_ytdlp(dir.path(), None);
+    let cfg = Arc::new(test_config(dir.path(), &[("RT_YTDLP", script.to_str().unwrap())]));
+    let state = AppState::new(cfg, Db::open_memory().unwrap(), Overrides { resolver: Some(Arc::new(r)), ..Default::default() })
+        .await
+        .unwrap();
+    state.access.set_room(1, HashSet::from([vid()]));
+    let mut sub = state.media.subscribe();
+    assert!(matches!(state.media.prepare(&vid()).await, MediaStatus::NotStreamable { .. }));
+    state.media.start_download(&vid()).await.unwrap();
+    loop {
+        let (_, s) = tokio::time::timeout(Duration::from_secs(10), sub.recv()).await.unwrap().unwrap();
+        if s == MediaStatus::Downloaded {
+            break;
+        }
+    }
+    let vdir = dir.path().join("cache").join("downloads").join(FIXTURE_ID);
+    assert!(vdir.exists(), "{}", vdir.display());
+    let now = rusttogether::util::now_unix();
+    // reading the download counts as use
+    state.media.range(&vid(), "251", 0, Some(9)).await.unwrap();
+    state.media.sweep_at(3600, now + 3500);
+    assert!(vdir.exists());
+    assert_eq!(state.media.status(&vid()), MediaStatus::Downloaded);
+    state.media.sweep_at(3600, now + 7300);
+    assert!(!vdir.exists());
+    assert!(matches!(state.media.status(&vid()), MediaStatus::NotStreamable { .. }));
+    let (v, s) = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await.unwrap().unwrap();
+    assert_eq!(v, vid());
+    assert!(matches!(s, MediaStatus::NotStreamable { .. }), "{s:?}");
+}

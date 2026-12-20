@@ -74,6 +74,13 @@ export function toast(message, { actionLabel, onAction, timeout = 5000, kind = '
   return t;
 }
 
+/** The wordmark in the header. */
+export function brand() {
+  return el('a', { class: 'brand', href: './' },
+    el('span', {}, el('span', { class: 'a' }, 'rust'), el('span', { class: 'b' }, 'together')),
+    el('span', { class: 'sticker' }, 'Kino'));
+}
+
 export function initials(name) {
   const parts = name.trim().split(/\s+/).filter(Boolean);
   const s = parts.length > 1 ? parts[0][0] + parts[1][0] : (parts[0] || '?').slice(0, 2);

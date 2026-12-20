@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rusttogether::config::Config;
 use rusttogether::media::Resolver;
-use rusttogether::youtube::ytdlp::{PlaylistItem, VideoInfo, YtdlpError, parse_info_json};
+use rusttogether::youtube::ytdlp::{PlaylistItem, SearchItem, VideoInfo, YtdlpError, parse_info_json};
 use rusttogether::youtube::{PlaylistId, VideoId};
 
 pub const FIXTURE_ID: &str = "jNQXAC9IVRw";
@@ -128,6 +128,7 @@ pub struct FakeResolver {
     pub hls_only: bool,
     pub duration: Option<f64>,
     pub available_at: Option<u64>,
+    pub search_calls: AtomicUsize,
 }
 
 impl FakeResolver {
@@ -139,6 +140,7 @@ impl FakeResolver {
             hls_only: false,
             duration: None,
             available_at: None,
+            search_calls: AtomicUsize::new(0),
         }
     }
     pub fn calls(&self) -> usize {
@@ -170,6 +172,17 @@ impl Resolver for FakeResolver {
         }
         info.expires_at = rusttogether::util::now_unix() + 6 * 3600;
         Ok(info)
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<SearchItem>, YtdlpError> {
+        self.search_calls.fetch_add(1, Ordering::SeqCst);
+        if query == "kaputt" {
+            return Err(YtdlpError::Failed("Suche kaputt".into()));
+        }
+        Ok(vec![
+            SearchItem { id: VideoId::parse(FIXTURE_ID).unwrap(), title: format!("Treffer für {query}"), duration: Some(19.0), channel: Some("jawed".into()), views: Some(1) },
+            SearchItem { id: VideoId::parse("ccccccccccc").unwrap(), title: "Zweiter".into(), duration: None, channel: None, views: None },
+        ])
     }
 
     async fn playlist(&self, _id: &PlaylistId) -> Result<Vec<PlaylistItem>, YtdlpError> {

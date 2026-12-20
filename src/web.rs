@@ -110,7 +110,57 @@ pub fn api_routes() -> Router<AppState> {
         .route("/api/rooms/{id}/invite", post(new_invite))
         .route("/api/random-name", get(random_name_handler))
         .route("/api/join/{token}", get(join_info))
+        .route("/api/search", get(search))
+        .route("/api/emotes", get(emote_list))
+        .route("/emote/{id}", get(emote_image))
         .route("/avatar/{user}/{hash}", get(avatar))
+}
+
+async fn emote_list(State(st): State<AppState>) -> Response {
+    let list = st.emotes.list().await;
+    ([(header::CACHE_CONTROL, "private, max-age=600")], Json(json!({ "emotes": &*list }))).into_response()
+}
+
+async fn emote_image(State(st): State<AppState>, Path(id): Path<String>) -> Response {
+    match st.emotes.image(&id).await {
+        Some(b) => (
+            [(header::CONTENT_TYPE, "image/webp"), (header::CACHE_CONTROL, "public, max-age=604800, immutable")],
+            b,
+        )
+            .into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    q: Option<String>,
+    t: Option<String>,
+}
+
+/// YouTube search for room members (authorized by their media token).
+async fn search(State(st): State<AppState>, axum::extract::Query(sq): axum::extract::Query<SearchQuery>) -> Response {
+    let claims = match st.tokens.verify(sq.t.as_deref().unwrap_or(""), crate::util::now_unix()) {
+        Some(c) if !st.access.is_revoked(&c.sid) => c,
+        _ => return json_error(StatusCode::FORBIDDEN, "Kein Zugriff"),
+    };
+    let q = sq.q.unwrap_or_default().split_whitespace().collect::<Vec<_>>().join(" ");
+    if q.is_empty() || q.chars().any(char::is_control) {
+        return json_error(StatusCode::BAD_REQUEST, "Gib einen Suchbegriff ein");
+    }
+    if q.chars().count() > 100 {
+        return json_error(StatusCode::BAD_REQUEST, "Der Suchbegriff ist zu lang (höchstens 100 Zeichen)");
+    }
+    if !st.search_allowed(&claims.sid) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "Zu viele Suchen – warte kurz");
+    }
+    match st.media.search(&q).await {
+        Ok(hits) => Json(json!({ "results": &*hits })).into_response(),
+        Err(e) => {
+            tracing::warn!("Suche „{q}“ fehlgeschlagen: {e}");
+            json_error(StatusCode::BAD_GATEWAY, "Die YouTube-Suche ist fehlgeschlagen")
+        }
+    }
 }
 
 /// Rejects state-changing requests whose Origin/Referer is not the public URL (CSRF).

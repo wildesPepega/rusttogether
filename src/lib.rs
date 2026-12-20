@@ -2,6 +2,8 @@ pub mod app;
 pub mod auth;
 pub mod config;
 pub mod db;
+pub mod emotes;
+pub mod logging;
 pub mod media;
 pub mod names;
 pub mod room;

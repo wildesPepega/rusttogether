@@ -150,7 +150,8 @@ async fn token_required() {
     assert_eq!(get(&e, &uri(&token(&e, 1, "bad")), Some("bytes=0-1")).await.0, StatusCode::FORBIDDEN);
     let t = token(&e, 1, "ok");
     assert_eq!(get(&e, &format!("/media/aaaaaaaaaaa/395?t={t}"), Some("bytes=0-1")).await.0, StatusCode::FORBIDDEN);
-    assert_eq!(get(&e, &format!("/thumb/aaaaaaaaaaa?t={t}"), None).await.0, StatusCode::FORBIDDEN);
+    // thumbnails only need a valid token (search hits are not in the room yet)
+    assert_eq!(get(&e, "/thumb/aaaaaaaaaaa", None).await.0, StatusCode::FORBIDDEN);
     assert_eq!(get(&e, &uri(&t), Some("bytes=0-1")).await.0, StatusCode::PARTIAL_CONTENT);
 }
 

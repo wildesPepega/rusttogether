@@ -123,7 +123,8 @@ async fn run_socket(st: AppState, room_id: i64, mut socket: WebSocket, ip: IpAdd
         while let Some(msg) = out_rx.recv().await {
             let last = matches!(msg, ServerMsg::Kicked | ServerMsg::Deleted);
             let Ok(json) = serde_json::to_string(&msg) else { continue };
-            if sink.send(Message::Text(json.into())).await.is_err() {
+            if let Err(e) = sink.send(Message::Text(json.into())).await {
+                tracing::debug!("WebSocket: Senden fehlgeschlagen: {e}");
                 break;
             }
             if last {
@@ -145,7 +146,15 @@ async fn run_socket(st: AppState, room_id: i64, mut socket: WebSocket, ip: IpAdd
                         let _ = out_tx.try_send(ServerMsg::Error { message: "Ungültige Nachricht".into() });
                     }
                 },
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                Some(Ok(Message::Close(f))) => {
+                    tracing::debug!("WebSocket vom Browser geschlossen: {f:?}");
+                    break;
+                }
+                None => break,
+                Some(Err(e)) => {
+                    tracing::debug!("WebSocket-Fehler: {e}");
+                    break;
+                }
                 Some(Ok(_)) => {}
             },
         }

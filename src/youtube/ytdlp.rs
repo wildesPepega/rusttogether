@@ -46,6 +46,17 @@ pub struct PlaylistItem {
     pub duration: Option<f64>,
 }
 
+/// One YouTube search hit.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct SearchItem {
+    #[serde(rename = "video")]
+    pub id: VideoId,
+    pub title: String,
+    pub duration: Option<f64>,
+    pub channel: Option<String>,
+    pub views: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Progress {
     pub downloaded: u64,
@@ -233,6 +244,42 @@ pub fn parse_flat_playlist(json: &str, limit: usize) -> Vec<PlaylistItem> {
         .collect()
 }
 
+/// Parses `yt-dlp -J --flat-playlist ytsearchN:…` output: videos only, no live streams.
+pub fn parse_search(json: &str, limit: usize) -> Vec<SearchItem> {
+    #[derive(Deserialize)]
+    struct Flat {
+        #[serde(default)]
+        entries: Vec<Hit>,
+    }
+    #[derive(Deserialize)]
+    struct Hit {
+        id: Option<String>,
+        ie_key: Option<String>,
+        title: Option<String>,
+        duration: Option<f64>,
+        channel: Option<String>,
+        uploader: Option<String>,
+        view_count: Option<u64>,
+        live_status: Option<String>,
+    }
+    let Ok(flat) = serde_json::from_str::<Flat>(json) else { return Vec::new() };
+    flat.entries
+        .into_iter()
+        .filter(|h| h.ie_key.as_deref().is_none_or(|k| k == "Youtube"))
+        .filter(|h| !matches!(h.live_status.as_deref(), Some("is_live" | "is_upcoming")))
+        .filter_map(|h| {
+            Some(SearchItem {
+                id: VideoId::parse(h.id.as_deref()?)?,
+                title: h.title.unwrap_or_default(),
+                duration: h.duration,
+                channel: h.channel.or(h.uploader),
+                views: h.view_count,
+            })
+        })
+        .take(limit)
+        .collect()
+}
+
 fn na_num(s: &str) -> Option<f64> {
     if s == "NA" || s == "None" { None } else { s.parse::<f64>().ok() }
 }
@@ -334,6 +381,14 @@ impl Ytdlp {
         Ok(parse_flat_playlist(&json, limit))
     }
 
+    pub async fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchItem>, YtdlpError> {
+        let mut args = self.base_args();
+        // `--` keeps the query from ever being read as an option
+        args.extend(["-J".into(), "--flat-playlist".into(), "--".into(), format!("ytsearch{}:{query}", limit + 4)]);
+        let json = self.run_json(args, Duration::from_secs(30)).await?;
+        Ok(parse_search(&json, limit))
+    }
+
     /// Self-update of the standalone binary; failures are only logged.
     pub async fn update(&self) {
         let res = tokio::process::Command::new(&self.cfg.path)
@@ -394,6 +449,29 @@ mod tests {
         assert_eq!(f("140").codecs, "mp4a.40.2");
         assert!(f("140").bandwidth > 120_000 && f("140").bandwidth < 140_000);
         assert_eq!(info.expires_at, 1797743330);
+    }
+
+    #[test]
+    fn search_results_parsed() {
+        let json = r#"{"_type": "playlist", "entries": [
+            {"id": "z-Xl9tGqH14", "ie_key": "Youtube", "title": "Blender Tutorial", "duration": 15550, "channel": "Blender Guru", "view_count": 3262095, "live_status": null},
+            {"id": "UC123", "ie_key": "YoutubeTab", "title": "Ein Kanal"},
+            {"id": "jNQXAC9IVRw", "ie_key": "Youtube", "title": "Live!", "live_status": "is_live"},
+            {"id": "aaaaaaaaaaa", "title": "Ohne Angaben", "duration": null},
+            {"id": "bbbbbbbbbbb", "title": "Zu viel"}
+        ]}"#;
+        let r = parse_search(json, 2);
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[0].id.as_str(), "z-Xl9tGqH14");
+        assert_eq!(r[0].title, "Blender Tutorial");
+        assert_eq!(r[0].duration, Some(15550.0));
+        assert_eq!(r[0].channel.as_deref(), Some("Blender Guru"));
+        assert_eq!(r[0].views, Some(3262095));
+        assert_eq!(r[1].id.as_str(), "aaaaaaaaaaa");
+        assert_eq!(r[1].channel, None);
+        assert!(parse_search("kaputt", 5).is_empty());
+        let v = serde_json::to_value(&r[0]).unwrap();
+        assert_eq!(v["video"], "z-Xl9tGqH14");
     }
 
     #[test]

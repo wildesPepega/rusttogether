@@ -109,6 +109,16 @@
             "field_type": "text"
         },
         {
+            "name": "Videos löschen nach (Minuten)",
+            "description": "Zwischengespeicherte und heruntergeladene Videos samt Vorschaubildern, die so lange niemand angesehen hat, werden gelöscht. Was gerade in einem Raum läuft, bleibt. 0 = nie (dann begrenzt nur die Cache-Größe).",
+            "env_variable": "RT_CACHE_TTL_MINUTES",
+            "default_value": "60",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:0|max:525600",
+            "field_type": "text"
+        },
+        {
             "name": "SponsorBlock-Kategorien",
             "description": "Standard-Kategorien für neue Räume, durch Komma getrennt. Möglich: sponsor, selfpromo, interaction, intro, outro, preview, filler, music_offtopic.",
             "env_variable": "RT_SPONSORBLOCK_CATEGORIES",
@@ -139,6 +149,26 @@
             "field_type": "text"
         },
         {
+            "name": "7TV-Emotes",
+            "description": "7TV-Emotes im Chat anzeigen (true/false). Die globalen 7TV-Emotes sind immer dabei.",
+            "env_variable": "RT_EMOTES",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "7TV-Emote-Sets",
+            "description": "Optional: IDs weiterer 7TV-Emote-Sets, z. B. das Set eines Twitch-Kanals, durch Komma getrennt. Die ID steht in der Adresse des Sets auf 7tv.app: https://7tv.app/emote-sets/<ID>.",
+            "env_variable": "RT_7TV_EMOTE_SETS",
+            "default_value": "",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "nullable|string|max:500",
+            "field_type": "text"
+        },
+        {
             "name": "HMAC-Secret",
             "description": "Optional: Schlüssel für Medien-Tokens. Leer lassen: wird beim ersten Start erzeugt und in data/ gespeichert.",
             "env_variable": "RT_SECRET",
@@ -156,6 +186,26 @@
             "user_viewable": true,
             "user_editable": true,
             "rules": "required|string|max:200",
+            "field_type": "text"
+        },
+        {
+            "name": "Chat ins Log schreiben",
+            "description": "Chatnachrichten in der Konsole und in logs/latest.log mitschreiben (true/false).",
+            "env_variable": "RT_LOG_CHAT",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:true,false",
+            "field_type": "text"
+        },
+        {
+            "name": "Log-Archive behalten (Tage)",
+            "description": "Alte Logs werden beim Start als logs/JJJJ-MM-TT-N.log.gz gepackt und nach so vielen Tagen gelöscht. 0 = nie löschen.",
+            "env_variable": "RT_LOG_KEEP_DAYS",
+            "default_value": "14",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|integer|min:0|max:3650",
             "field_type": "text"
         }
     ]

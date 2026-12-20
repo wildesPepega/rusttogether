@@ -22,6 +22,15 @@ pub struct YtdlpConfig {
 }
 
 #[derive(Debug, Clone)]
+pub struct EmoteConfig {
+    pub enabled: bool,
+    /// 7TV emote-set ids on top of the global set; later sets win on equal names.
+    pub sets: Vec<String>,
+    pub api_base: String,
+    pub cdn_base: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct Config {
     pub bind: SocketAddr,
     pub public_url: url::Url,
@@ -35,6 +44,12 @@ pub struct Config {
     pub sponsorblock_api: String,
     pub default_categories: Vec<String>,
     pub secret: Option<String>,
+    /// Cached and downloaded videos are deleted this long after their last use (0 = never).
+    pub cache_ttl_secs: u64,
+    pub log_dir: PathBuf,
+    pub log_keep_days: u64,
+    pub log_chat: bool,
+    pub emotes: EmoteConfig,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -94,6 +109,14 @@ impl Vars {
         match self.get(k) {
             None => Ok(None),
             Some(v) => v.parse().map(Some).map_err(|e: T::Err| ConfigError::Invalid(k, e.to_string())),
+        }
+    }
+    fn flag(&self, k: &'static str, default: bool) -> Result<bool, ConfigError> {
+        match self.get(k).map(str::to_ascii_lowercase).as_deref() {
+            None => Ok(default),
+            Some("1" | "true" | "yes" | "ja" | "on") => Ok(true),
+            Some("0" | "false" | "no" | "nein" | "off") => Ok(false),
+            Some(other) => Err(ConfigError::Invalid(k, format!("„{other}“ ist weder true noch false"))),
         }
     }
     fn list(&self, k: &str, default: &str) -> Vec<String> {
@@ -160,6 +183,12 @@ impl Config {
             return Err(ConfigError::Invalid("RT_MAX_HEIGHT", "muss mindestens 144 sein".into()));
         }
 
+        let emote_sets = v.list("RT_7TV_EMOTE_SETS", "");
+        if let Some(bad) = emote_sets.iter().find(|s| s.len() > 40 || !s.bytes().all(|b| b.is_ascii_alphanumeric())) {
+            return Err(ConfigError::Invalid("RT_7TV_EMOTE_SETS", format!("„{bad}“ ist keine 7TV-Emote-Set-ID")));
+        }
+        let ttl_minutes: u64 = v.parse("RT_CACHE_TTL_MINUTES", 60)?;
+
         Ok(Config {
             bind,
             public_url,
@@ -186,6 +215,16 @@ impl Config {
             sponsorblock_api: v.string("RT_SPONSORBLOCK_API", "https://sponsor.ajay.app").trim_end_matches('/').to_string(),
             default_categories: v.list("RT_SPONSORBLOCK_CATEGORIES", "sponsor,selfpromo,interaction"),
             secret: v.get("RT_SECRET").map(str::to_string),
+            cache_ttl_secs: ttl_minutes.saturating_mul(60),
+            log_dir: PathBuf::from(v.string("RT_LOG_DIR", "logs")),
+            log_keep_days: v.parse("RT_LOG_KEEP_DAYS", 14)?,
+            log_chat: v.flag("RT_LOG_CHAT", true)?,
+            emotes: EmoteConfig {
+                enabled: v.flag("RT_EMOTES", true)?,
+                sets: emote_sets,
+                api_base: v.string("RT_7TV_API", "https://7tv.io/v3").trim_end_matches('/').to_string(),
+                cdn_base: v.string("RT_7TV_CDN", "https://cdn.7tv.app").trim_end_matches('/').to_string(),
+            },
         })
     }
 
@@ -289,6 +328,35 @@ mod tests {
         let c = Config::from_vars(&vars(&[]), Some(t)).unwrap();
         assert_eq!(c.max_height, 720);
         assert_eq!(c.public_url.as_str(), "https://t.example/");
+    }
+
+    #[test]
+    fn retention_logging_and_emote_options() {
+        let c = Config::from_vars(&vars(&[("RT_PUBLIC_URL", "https://w.example")]), None).unwrap();
+        assert_eq!(c.cache_ttl_secs, 3600);
+        assert_eq!(c.log_dir, PathBuf::from("logs"));
+        assert_eq!(c.log_keep_days, 14);
+        assert!(c.log_chat);
+        assert!(c.emotes.enabled);
+        assert!(c.emotes.sets.is_empty());
+        assert_eq!(c.emotes.api_base, "https://7tv.io/v3");
+        assert_eq!(c.emotes.cdn_base, "https://cdn.7tv.app");
+        let c = Config::from_vars(
+            &vars(&[
+                ("RT_PUBLIC_URL", "https://w.example"),
+                ("RT_CACHE_TTL_MINUTES", "0"),
+                ("RT_LOG_CHAT", "false"),
+                ("RT_EMOTES", "false"),
+                ("RT_7TV_EMOTE_SETS", "01ABC, 01DEF"),
+            ]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.cache_ttl_secs, 0);
+        assert!(!c.log_chat);
+        assert!(!c.emotes.enabled);
+        assert_eq!(c.emotes.sets, vec!["01ABC", "01DEF"]);
+        assert!(Config::from_vars(&vars(&[("RT_PUBLIC_URL", "https://w.example"), ("RT_7TV_EMOTE_SETS", "../x")]), None).is_err());
     }
 
     #[test]

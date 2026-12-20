@@ -1,15 +1,17 @@
-import { api, el, clear, copyText, toast } from './api.js';
+import { api, el, clear, copyText, toast, brand } from './api.js';
+import { icon } from './icons.js';
 
 const app = document.getElementById('app');
+const NOTE_COLORS = ['mint', 'peach', 'rose', 'green'];
 
 function header(me) {
   return el('header', { class: 'topbar' },
-    el('div', { class: 'brand' }, el('span', { class: 'logo' }, '▶'), 'rusttogether'),
+    brand(),
     me && me.logged_in
       ? el('div', { class: 'user' },
         me.avatar ? el('img', { class: 'avatar', src: me.avatar, alt: '' }) : null,
         el('span', { text: me.name }),
-        el('button', { class: 'ghost', onclick: logout }, 'Abmelden'))
+        el('button', { class: 'small', onclick: logout, title: 'Abmelden' }, icon('logout'), 'Abmelden'))
       : null);
 }
 
@@ -22,38 +24,62 @@ async function logout() {
   location.reload();
 }
 
+function note(color, tilt, ...children) {
+  return el('section', { class: `note ${color} ${tilt}` }, el('span', { class: 'pin' }), ...children);
+}
+
+function intro(title, text) {
+  return el('div', { class: 'intro' }, el('h1', {}, title), el('p', {}, text));
+}
+
 function loginView() {
-  return el('section', { class: 'card hero' },
-    el('h1', {}, 'Zusammen YouTube schauen'),
-    el('p', { class: 'muted' },
-      'Werbefrei, synchron und mit SponsorBlock. Räume erstellen dürfen nur freigeschaltete Personen. '
-      + 'Gäste kommen einfach über den Einladungslink in den Raum.'),
-    el('a', { class: 'button primary', href: 'auth/login' }, 'Mit Discord anmelden'));
+  return [
+    intro('Was schauen wir heute?',
+      'YouTube zusammen schauen – synchron, ohne Werbung und mit SponsorBlock. Zum Mitschauen brauchst du nur einen Einladungslink.'),
+    el('div', { class: 'stack' },
+      note('green', 'tilt-l',
+        el('span', { class: 'doodle' }, icon('popcorn')),
+        el('h2', {}, 'WatchMaster-Login'),
+        el('p', {},
+          'Dieser Login ist nur für WatchMaster – also für Leute, die Räume erstellen dürfen. '
+          + 'Zum Zuschauen brauchst du ihn nicht: Öffne einfach den Einladungslink, den du bekommen hast.'),
+        el('p', { class: 'small muted' }, 'Wir speichern nur deine Discord-ID, deinen Anzeigenamen und deinen Avatar.'),
+        el('a', { class: 'button primary big wide', href: 'auth/login' }, icon('discord'), 'Mit Discord anmelden'))),
+  ];
 }
 
-function noPermissionView() {
-  return el('section', { class: 'card' },
-    el('h2', {}, 'Du darfst keine Räume erstellen'),
-    el('p', { class: 'muted' },
-      'Dein Discord-Konto ist nicht freigeschaltet. Frag die Person, die diesen Server betreibt. '
-      + 'Über einen Einladungslink kannst du trotzdem jedem Raum beitreten.'));
+function noPermissionView(me) {
+  return [
+    intro(`Hey ${me.name}!`, 'Schön, dass du da bist.'),
+    el('div', { class: 'stack' },
+      note('rose', 'tilt-r',
+        el('span', { class: 'doodle' }, icon('lock')),
+        el('h2', {}, 'Du bist kein WatchMaster'),
+        el('p', {},
+          'Dein Discord-Konto darf keine Räume erstellen. Frag die Person, die diesen Server betreibt. '
+          + 'Über einen Einladungslink kannst du trotzdem jedem Raum beitreten.'))),
+  ];
 }
 
-function roomRow(room, reload) {
+function roomNote(room, i, reload) {
   const link = el('input', { class: 'link-field', readonly: true, value: room.invite_url, 'aria-label': 'Einladungslink' });
   link.addEventListener('focus', () => link.select());
-  return el('li', { class: 'room' },
+  return el('li', { class: `note room ${NOTE_COLORS[i % NOTE_COLORS.length]} ${i % 2 ? 'tilt-r' : 'tilt-l'}` },
+    el('span', { class: 'pin' }),
     el('div', { class: 'room-head' },
       el('a', { class: 'room-name', href: room.invite_url, text: room.name }),
-      el('span', { class: room.online > 0 ? 'badge live' : 'badge' }, `${room.online} online`)),
+      el('span', { class: 'spacer' }),
+      el('span', { class: room.online > 0 ? 'badge live' : 'badge' }, icon('users'), `${room.online} online`)),
     el('div', { class: 'room-link' },
       link,
       el('button', {
+        class: 'round', title: 'Link kopieren', 'aria-label': 'Link kopieren',
         onclick: async () => toast(await copyText(room.invite_url) ? 'Link kopiert' : 'Kopieren fehlgeschlagen'),
-      }, 'Kopieren')),
+      }, icon('copy'))),
     el('div', { class: 'room-actions' },
-      el('a', { class: 'button', href: room.invite_url }, 'Öffnen'),
+      el('a', { class: 'button primary small', href: room.invite_url }, icon('door'), 'Öffnen'),
       el('button', {
+        class: 'small',
         onclick: async () => {
           if (!confirm(`Neuen Link für „${room.name}“ erzeugen? Der alte Link funktioniert dann nicht mehr.`)) return;
           try {
@@ -62,9 +88,9 @@ function roomRow(room, reload) {
             reload();
           } catch (e) { toast(e.message, { kind: 'error' }); }
         },
-      }, 'Link erneuern'),
+      }, icon('link'), 'Link erneuern'),
       el('button', {
-        class: 'danger',
+        class: 'small danger',
         onclick: async () => {
           if (!confirm(`Raum „${room.name}“ wirklich löschen?`)) return;
           try {
@@ -72,24 +98,23 @@ function roomRow(room, reload) {
             reload();
           } catch (e) { toast(e.message, { kind: 'error' }); }
         },
-      }, 'Löschen')));
+      }, icon('trash'), 'Löschen')));
 }
 
-async function roomsView() {
+async function roomsView(me) {
   const list = el('ul', { class: 'rooms' });
-  const section = el('section', { class: 'card' }, el('h2', {}, 'Deine Räume'), list);
   const reload = async () => {
     try {
       const rooms = await api('api/rooms');
       clear(list);
-      if (!rooms.length) list.append(el('li', { class: 'muted' }, 'Noch keine Räume.'));
-      for (const r of rooms) list.append(roomRow(r, reload));
+      if (!rooms.length) list.append(el('li', { class: 'muted center' }, 'Noch keine Räume – leg oben einen an.'));
+      rooms.forEach((r, i) => list.append(roomNote(r, i, reload)));
     } catch (e) {
       toast(e.message, { kind: 'error' });
     }
   };
-  const name = el('input', { name: 'name', maxlength: 60, placeholder: 'Name des Raums, z. B. Filmabend', required: true });
-  const form = el('form', { class: 'create' }, name, el('button', { class: 'primary', type: 'submit' }, 'Raum erstellen'));
+  const name = el('input', { name: 'name', maxlength: 60, placeholder: 'z. B. Filmabend', required: true, 'aria-label': 'Name des Raums' });
+  const form = el('form', { class: 'create' }, name, el('button', { class: 'primary', type: 'submit' }, icon('plus'), 'Erstellen'));
   form.addEventListener('submit', async (ev) => {
     ev.preventDefault();
     try {
@@ -100,7 +125,20 @@ async function roomsView() {
   });
   await reload();
   setInterval(reload, 30000);
-  return [el('section', { class: 'card' }, el('h2', {}, 'Neuer Raum'), form), section];
+  return [
+    intro(`Hey ${me.name}!`, 'Du bist WatchMaster. Leg einen Raum an und schick den Link an deine Leute.'),
+    el('div', { class: 'stack' },
+      note('peach', 'tilt-r',
+        el('span', { class: 'doodle' }, icon('film')),
+        el('h2', {}, 'Neuer Raum'), form),
+      el('div', {}, el('h2', {}, 'Deine Räume'), list)),
+  ];
+}
+
+function footer() {
+  return el('footer', { class: 'footer' },
+    el('p', {}, 'rusttogether · YouTube zusammen schauen'),
+    el('span', { class: 'sticker' }, 'BETA'));
 }
 
 async function main() {
@@ -108,13 +146,14 @@ async function main() {
   try {
     me = await api('api/me');
   } catch (e) {
-    clear(app).append(el('p', { class: 'error' }, `Server nicht erreichbar: ${e.message}`));
+    clear(app).append(el('p', { class: 'error center' }, `Server nicht erreichbar: ${e.message}`));
     return;
   }
   const parts = [header(me)];
-  if (!me.logged_in) parts.push(loginView());
-  else if (!me.can_create) parts.push(noPermissionView());
-  else parts.push(...await roomsView());
+  if (!me.logged_in) parts.push(...loginView());
+  else if (!me.can_create) parts.push(...noPermissionView(me));
+  else parts.push(...await roomsView(me));
+  parts.push(footer());
   clear(app).append(...parts);
 }
 

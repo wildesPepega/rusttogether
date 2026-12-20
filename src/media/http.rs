@@ -125,11 +125,13 @@ async fn media(
     }
 }
 
+/// Thumbnails for any video (search hits too) – a valid room token is enough.
 async fn thumb(State(st): State<AppState>, Path(video): Path<String>, Query(q): Query<MediaQuery>) -> Response {
-    let (vid, _) = match authorize(&st, &video, q.t.as_deref()) {
-        Ok(x) => x,
-        Err(s) => return s.into_response(),
-    };
+    let Some(vid) = VideoId::parse(&video) else { return StatusCode::NOT_FOUND.into_response() };
+    match st.tokens.verify(q.t.as_deref().unwrap_or(""), crate::util::now_unix()) {
+        Some(c) if !st.access.is_revoked(&c.sid) => {}
+        _ => return StatusCode::FORBIDDEN.into_response(),
+    }
     let path = st.cfg.cache_dir.join("thumbs").join(format!("{vid}.jpg"));
     let bytes = match tokio::fs::read(&path).await {
         Ok(b) => b,

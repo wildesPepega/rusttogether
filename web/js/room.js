@@ -1,11 +1,16 @@
-import { api, el, clear, copyText, toast, initials } from './api.js';
+import { api, el, clear, copyText, toast, initials, brand } from './api.js';
 import { estimateOffset, expectedPosition, formatTime, decideSync } from './sync.js';
 import { Player, pickCodecs, CATEGORY_NAMES } from './player.js';
+import { icon } from './icons.js';
+import { tokenize, stackZeroWidth, completeEmote, nameColor } from './chat.js';
+import { isLink, formatViews } from './ui.js';
 
 const BAN_MESSAGE = 'Du wurdest aus diesem Raum entfernt.';
 const RECONNECT_DELAYS = [1, 2, 5, 10];
 const ALL_CATEGORIES = Object.keys(CATEGORY_NAMES);
-const STATE_LABELS = { loading: 'lädt', ready: 'bereit', playing: 'spielt', buffering: 'puffert' };
+const STATE_LABELS = { loading: 'lädt', ready: 'bereit', playing: 'schaut', buffering: 'puffert' };
+const CHAT_KEEP = 150;
+const LOG_KEEP = 200;
 
 const app = document.getElementById('app');
 const st = {
@@ -45,6 +50,10 @@ const st = {
   activeTab: 'queue',
   pingTimer: null,
   tokenTimer: null,
+  chatLines: [],
+  emotes: new Map(),
+  emoteNames: [],
+  completion: null,
 };
 
 function randomId() {
@@ -80,7 +89,17 @@ function send(msg) {
   if (st.ws && st.ws.readyState === WebSocket.OPEN) st.ws.send(JSON.stringify(msg));
 }
 
+function watchUrl(video) {
+  return `https://www.youtube.com/watch?v=${video}`;
+}
+
 // ---------- full-page states ----------
+
+function pageShell(...children) {
+  return el('div', { class: 'gate-wrap' },
+    el('header', { class: 'topbar' }, brand()),
+    el('div', { class: 'intro' }), ...children);
+}
 
 function fatal(title, text) {
   st.fatal = true;
@@ -88,36 +107,42 @@ function fatal(title, text) {
   if (st.player) st.player.unload();
   clearInterval(st.pingTimer);
   clearTimeout(st.tokenTimer);
-  clear(app).append(el('main', { class: 'narrow' },
-    el('section', { class: 'card center' },
-      el('h1', {}, title),
-      text ? el('p', { class: 'muted' }, text) : null,
-      el('a', { class: 'button', href: './' }, 'Zur Startseite'))));
+  clear(app).append(pageShell(
+    el('section', { class: 'note rose tilt-l center' },
+      el('span', { class: 'pin' }),
+      el('h2', {}, title),
+      text ? el('p', {}, text) : null,
+      el('a', { class: 'button primary', href: './' }, 'Zur Startseite'))));
 }
 
 function nameGate(error) {
   const input = el('input', { name: 'name', maxlength: 32, autocomplete: 'nickname', placeholder: 'Dein Name', required: true });
   input.value = localStorage.getItem('rt_name') || '';
   const dice = el('button', {
-    type: 'button', class: 'dice', title: 'Zufälligen Namen erzeugen',
+    type: 'button', class: 'round accent', title: 'Zufälligen Namen erzeugen', 'aria-label': 'Zufälligen Namen erzeugen',
     onclick: async () => {
       try { input.value = (await api('api/random-name')).name; } catch (e) { toast(e.message, { kind: 'error' }); }
     },
-  }, '🎲');
+  }, icon('dice'));
   const form = el('form', { class: 'gate' },
+    el('p', { class: 'muted' }, 'Du wurdest eingeladen in'),
     el('h1', {}, st.roomName ? `„${st.roomName}“` : 'Raum beitreten'),
-    el('label', { for: 'gate-name' }, 'Wie heißt du?'),
+    el('label', { for: 'gate-name' }, 'Wie sollen dich die anderen nennen?'),
     el('div', { class: 'row' }, input, dice),
     error ? el('p', { class: 'error' }, error) : null,
-    el('button', { class: 'primary', type: 'submit' }, 'Beitreten'),
-    el('p', { class: 'muted small' }, 'Der Name wird nur in diesem Browser gespeichert.'));
+    el('button', { class: 'primary big wide', type: 'submit' }, icon('door'), 'Beitreten'),
+    el('p', { class: 'muted small' }, 'Kein Konto nötig. Der Name wird nur in diesem Browser gespeichert.'));
   input.id = 'gate-name';
   form.addEventListener('submit', (ev) => {
     ev.preventDefault();
     localStorage.setItem('rt_name', input.value.trim());
     connect();
   });
-  clear(app).append(el('main', { class: 'narrow' }, el('section', { class: 'card' }, form)));
+  clear(app).append(pageShell(
+    el('section', { class: 'note mint tilt-l' },
+      el('span', { class: 'pin' }),
+      el('span', { class: 'doodle' }, icon('popcorn')),
+      form)));
   input.focus();
 }
 
@@ -207,6 +232,7 @@ function handle(m) {
     case 'history': st.history = m.history; renderHistory(); return;
     case 'members': st.members = m.members; renderMembers(); renderNow(); return;
     case 'chat': addChat(m.line); return;
+    case 'log': addLog(m.line); return;
     case 'segments':
       st.segments = m.segments;
       st.segVideo = m.video;
@@ -289,8 +315,10 @@ function onWelcome(m) {
   if (!st.ui) buildUi();
   st.ui.conn.classList.add('hidden');
   if (st.player) st.player.token = st.mediaToken;
-  clear(st.ui.chatList);
-  for (const line of m.chat) addChat(line, true);
+  st.chatLines = m.chat.slice(-CHAT_KEEP);
+  renderChat();
+  clear(st.ui.logList);
+  for (const line of (m.log || []).slice(-LOG_KEEP)) addLog(line);
   st.unread = 0;
   renderTitle();
   renderAll();
@@ -302,14 +330,26 @@ function onWelcome(m) {
 
 // ---------- UI ----------
 
-function tabButton(id, label) {
-  const b = el('button', { class: 'tab', role: 'tab', dataset: { tab: id }, onclick: () => showTab(id) }, label);
-  return b;
+const TABS = [
+  ['queue', 'queue', 'Liste'],
+  ['chat', 'chat', 'Chat'],
+  ['log', 'log', 'Log'],
+  ['members', 'users', 'Leute'],
+  ['history', 'history', 'Verlauf'],
+];
+
+function tabButton([id, ic, label]) {
+  return el('button', { class: 'tab', role: 'tab', dataset: { tab: id }, onclick: () => showTab(id) },
+    icon(ic), el('span', {}, label), el('span', { class: 'count hidden' }));
 }
 
 function showTab(id) {
   st.activeTab = id;
-  for (const b of st.ui.tabs.querySelectorAll('.tab')) b.classList.toggle('active', b.dataset.tab === id);
+  for (const b of st.ui.tabs.querySelectorAll('.tab')) {
+    const on = b.dataset.tab === id;
+    b.classList.toggle('active', on);
+    b.setAttribute('aria-selected', on ? 'true' : 'false');
+  }
   for (const p of st.ui.panels.children) p.classList.toggle('hidden', p.dataset.panel !== id);
   if (id === 'chat') {
     st.unread = 0;
@@ -317,58 +357,258 @@ function showTab(id) {
     st.ui.chatList.scrollTop = st.ui.chatList.scrollHeight;
     st.ui.chatInput.focus({ preventScroll: true });
   }
+  if (id === 'log') st.ui.logList.parentElement.scrollTop = st.ui.logList.parentElement.scrollHeight;
 }
+
+function thumb(video) {
+  return el('img', {
+    class: 'thumb', loading: 'lazy', alt: '',
+    src: `thumb/${video}?t=${encodeURIComponent(st.mediaToken)}`,
+  });
+}
+
+// ---------- search (top bar) ----------
+
+function buildSearch() {
+  const input = el('input', {
+    name: 'q', placeholder: 'Video suchen oder Link einfügen', autocomplete: 'off', enterkeyhint: 'search',
+    'aria-label': 'YouTube durchsuchen oder Link einfügen',
+  });
+  const clearBtn = el('button', { type: 'button', class: 'ghost round small clear-btn hidden', title: 'Leeren', 'aria-label': 'Leeren' }, icon('close'));
+  const panel = el('div', { class: 'results sheet hidden', role: 'region', 'aria-label': 'Suchergebnisse' });
+  const form = el('form', { role: 'search' }, icon('search'), input, clearBtn);
+  const wrap = el('div', { class: 'search' }, form, panel);
+  let seq = 0;
+
+  const close = () => panel.classList.add('hidden');
+  const syncClear = () => clearBtn.classList.toggle('hidden', !input.value);
+  input.addEventListener('input', syncClear);
+  clearBtn.addEventListener('click', () => { input.value = ''; syncClear(); close(); input.focus(); });
+  input.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { close(); input.blur(); } });
+  input.addEventListener('focus', () => { if (panel.childElementCount && input.value) panel.classList.remove('hidden'); });
+  document.addEventListener('pointerdown', (ev) => { if (!wrap.contains(ev.target)) close(); });
+
+  const show = (...children) => { clear(panel).append(...children); panel.classList.remove('hidden'); };
+  const head = (text) => el('div', { class: 'results-head' }, el('span', {}, text), el('span', { class: 'spacer' }),
+    el('button', { type: 'button', class: 'ghost round small', title: 'Schließen', 'aria-label': 'Schließen', onclick: close }, icon('close')));
+
+  const hitRow = (h) => {
+    const add = el('button', { type: 'button', class: 'small accent' }, icon('plus'), 'Einreihen');
+    add.addEventListener('click', () => {
+      send({ t: 'add', url: watchUrl(h.video) });
+      add.disabled = true;
+      clear(add).append(icon('check'), 'Eingereiht');
+    });
+    const meta = [h.channel, h.duration ? formatTime(h.duration) : null, formatViews(h.views)].filter(Boolean).join(' · ');
+    return el('li', { class: 'hit' },
+      thumb(h.video),
+      el('div', {}, el('div', { class: 'hit-title', title: h.title }, h.title), el('div', { class: 'muted small' }, meta)),
+      el('div', { class: 'row' }, add));
+  };
+
+  form.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const q = input.value.trim();
+    if (!q) return;
+    if (isLink(q)) {
+      send({ t: 'add', url: q });
+      input.value = '';
+      syncClear();
+      close();
+      toast('Wird hinzugefügt…', { timeout: 2000 });
+      return;
+    }
+    const mine = ++seq;
+    show(head(`Suche nach „${q}“`), el('div', { class: 'state' }, el('span', { class: 'spinner' }), 'Suche läuft…'));
+    try {
+      const res = await api(`api/search?q=${encodeURIComponent(q)}&t=${encodeURIComponent(st.mediaToken)}`);
+      if (mine !== seq) return;
+      const hits = res.results || [];
+      show(head(`Ergebnisse für „${q}“`),
+        hits.length ? el('ul', {}, hits.map(hitRow)) : el('div', { class: 'state muted' }, 'Nichts gefunden.'));
+    } catch (e) {
+      if (mine !== seq) return;
+      show(head(`Suche nach „${q}“`), el('div', { class: 'state error' }, icon('warning'), e.message));
+    }
+  });
+  return { wrap, input };
+}
+
+// ---------- chat ----------
+
+function emoteImg(e, zw) {
+  return el('img', { class: zw ? 'emote zw' : 'emote', src: `emote/${e.id}`, alt: e.name, title: e.name, loading: 'lazy' });
+}
+
+/** Message text with 7TV emotes as pictures; zero-width emotes sit on top of the one before. */
+function richText(text) {
+  const out = [];
+  for (const part of stackZeroWidth(tokenize(text, st.emotes))) {
+    if (part.t === 'text') {
+      out.push(document.createTextNode(part.v));
+    } else if (part.t === 'stack') {
+      out.push(el('span', { class: 'emote-stack' }, emoteImg(part.base, false), ...part.over.map((p) => emoteImg(p, true))));
+    } else {
+      out.push(emoteImg(part, false));
+    }
+  }
+  return out;
+}
+
+function chatRow(line) {
+  const time = new Date(line.ts * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
+  return el('div', { class: 'msg' },
+    el('span', { class: 'ts' }, time),
+    el('span', { class: `who c${nameColor(line.from || '')}` }, line.from),
+    el('span', {}, richText(line.text)));
+}
+
+function renderChat() {
+  const list = clear(st.ui.chatList);
+  if (!st.chatLines.length) list.append(el('p', { class: 'empty muted' }, 'Noch keine Nachrichten. Sag hallo!'));
+  for (const line of st.chatLines) list.append(chatRow(line));
+  list.scrollTop = list.scrollHeight;
+}
+
+function addChat(line) {
+  const ui = st.ui;
+  if (!st.chatLines.length) clear(ui.chatList);
+  st.chatLines.push(line);
+  if (st.chatLines.length > CHAT_KEEP) st.chatLines.shift();
+  const atBottom = ui.chatList.scrollHeight - ui.chatList.scrollTop - ui.chatList.clientHeight < 60;
+  ui.chatList.append(chatRow(line));
+  while (ui.chatList.children.length > CHAT_KEEP) ui.chatList.firstChild.remove();
+  if (atBottom) ui.chatList.scrollTop = ui.chatList.scrollHeight;
+  if (st.activeTab !== 'chat') {
+    st.unread++;
+    renderTabLabels();
+  }
+}
+
+function addLog(line) {
+  const list = st.ui.logList;
+  const box = list.parentElement;
+  const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 60;
+  const time = new Date(line.ts * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  list.append(el('li', { class: 'log-line' }, el('span', { class: 'ts' }, time), el('span', {}, line.text)));
+  while (list.children.length > LOG_KEEP) list.firstChild.remove();
+  if (atBottom) box.scrollTop = box.scrollHeight;
+}
+
+function buildPicker(input) {
+  const filter = el('input', { placeholder: 'Emote suchen…', 'aria-label': 'Emote suchen', autocomplete: 'off' });
+  const grid = el('div', { class: 'picker-grid' });
+  const picker = el('div', { class: 'picker sheet hidden' }, filter, grid);
+  const fill = () => {
+    const q = filter.value.trim().toLowerCase();
+    const names = st.emoteNames.filter((n) => !q || n.toLowerCase().includes(q)).slice(0, 300);
+    clear(grid).append(...names.map((n) => {
+      const e = st.emotes.get(n);
+      return el('button', {
+        type: 'button', title: n, 'aria-label': n,
+        onclick: () => {
+          const v = input.value;
+          input.value = `${v}${v && !v.endsWith(' ') ? ' ' : ''}${n} `;
+          input.focus();
+        },
+      }, el('img', { src: `emote/${e.id}`, alt: n, loading: 'lazy' }));
+    }));
+    if (!names.length) grid.append(el('p', { class: 'muted small' }, st.emoteNames.length ? 'Kein Emote gefunden.' : 'Keine Emotes verfügbar.'));
+  };
+  filter.addEventListener('input', fill);
+  filter.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { picker.classList.add('hidden'); input.focus(); } });
+  const toggle = () => {
+    const open = picker.classList.toggle('hidden') === false;
+    if (open) { filter.value = ''; fill(); filter.focus(); }
+  };
+  return { picker, toggle };
+}
+
+/** Tab in the chat input completes the emote name before the cursor; Tab again cycles. */
+function onChatKey(ev) {
+  const input = ev.target;
+  if (ev.key !== 'Tab' || ev.shiftKey || !st.emoteNames.length) {
+    if (ev.key !== 'Tab') st.completion = null;
+    return;
+  }
+  const c = st.completion;
+  let state;
+  if (c && c.value === input.value && c.pos === input.selectionStart) {
+    state = { ...c, index: c.index + 1 };
+  } else {
+    const before = input.value.slice(0, input.selectionStart);
+    const m = before.match(/(\S+)$/);
+    if (!m) return;
+    state = { start: before.length - m[1].length, prefix: m[1], index: 0, after: input.value.slice(input.selectionStart) };
+  }
+  const name = completeEmote(state.prefix, st.emoteNames, state.index);
+  if (!name) return;
+  ev.preventDefault();
+  const head = `${input.value.slice(0, state.start)}${name} `;
+  input.value = head + state.after.replace(/^ /, '');
+  input.setSelectionRange(head.length, head.length);
+  st.completion = { ...state, value: input.value, pos: head.length };
+}
+
+async function loadEmotes() {
+  try {
+    const res = await api('api/emotes');
+    st.emotes = new Map((res.emotes || []).map((e) => [e.name, e]));
+    st.emoteNames = [...st.emotes.keys()];
+    if (st.ui) renderChat();
+  } catch { /* chat works without emotes */ }
+}
+
+// ---------- layout ----------
 
 function buildUi() {
   const playerRoot = el('div', { class: 'player' });
   const ui = {};
   st.ui = ui;
   ui.title = el('h1', { class: 'room-title' });
-  ui.online = el('span', { class: 'badge' });
-  ui.settingsBtn = el('button', { class: 'ghost hidden', onclick: openSettings }, '⚙ Einstellungen');
-  ui.conn = el('div', { class: 'conn hidden' }, 'Verbindung verloren – verbinde neu…');
+  ui.online = el('span', { class: 'badge online', title: 'Leute im Raum' });
+  ui.settingsBtn = el('button', { class: 'round hidden', title: 'Raumeinstellungen', 'aria-label': 'Raumeinstellungen', onclick: openSettings }, icon('settings'));
+  ui.conn = el('div', { class: 'conn hidden', role: 'status' }, icon('offline'), 'Verbindung verloren – verbinde neu…');
   ui.nowTitle = el('div', { class: 'now-title' });
   ui.nowMeta = el('div', { class: 'now-meta muted' });
-  ui.waiting = el('div', { class: 'waiting muted' });
-
-  const addInput = el('input', { name: 'url', placeholder: 'YouTube-Link oder Playlist einfügen', autocomplete: 'off' });
-  const addForm = el('form', { class: 'add' }, addInput, el('button', { class: 'primary', type: 'submit' }, 'Hinzufügen'));
-  addForm.addEventListener('submit', (ev) => {
-    ev.preventDefault();
-    const url = addInput.value.trim();
-    if (!url) return;
-    send({ t: 'add', url });
-    addInput.value = '';
-    toast('Wird hinzugefügt…', { timeout: 2000 });
-  });
+  ui.waiting = el('div', { class: 'waiting' });
+  const search = buildSearch();
+  ui.searchInput = search.input;
 
   ui.queueList = el('ol', { class: 'queue' });
-  ui.chatList = el('div', { class: 'chat-list', role: 'log' });
-  ui.chatInput = el('input', { name: 'chat', maxlength: 500, placeholder: 'Nachricht…', autocomplete: 'off' });
-  const chatForm = el('form', { class: 'chat-form' }, ui.chatInput, el('button', { type: 'submit' }, 'Senden'));
+  ui.chatList = el('div', { class: 'chat-list', role: 'log', 'aria-live': 'polite' });
+  ui.chatInput = el('input', { name: 'chat', maxlength: 500, placeholder: 'Nachricht…', title: 'Tab ergänzt Emote-Namen', autocomplete: 'off', 'aria-label': 'Nachricht' });
+  ui.chatInput.addEventListener('keydown', onChatKey);
+  const picker = buildPicker(ui.chatInput);
+  const chatForm = el('form', { class: 'chat-form' },
+    el('button', { type: 'button', class: 'round', title: 'Emotes', 'aria-label': 'Emotes', onclick: picker.toggle }, icon('smiley')),
+    ui.chatInput,
+    el('button', { type: 'submit', class: 'round primary', title: 'Senden', 'aria-label': 'Senden' }, icon('send')));
   chatForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
     const text = ui.chatInput.value.trim();
     if (!text) return;
     send({ t: 'chat', text });
     ui.chatInput.value = '';
+    picker.picker.classList.add('hidden');
   });
+  ui.logList = el('ol', { class: 'log-list' });
   ui.memberList = el('ul', { class: 'members' });
-  ui.renameInput = el('input', { name: 'rename', maxlength: 32, autocomplete: 'nickname' });
+  ui.renameInput = el('input', { name: 'rename', maxlength: 32, autocomplete: 'nickname', 'aria-label': 'Dein Name' });
   const renameForm = el('form', { class: 'rename' },
-    el('label', {}, 'Dein Name'), ui.renameInput, el('button', { type: 'submit' }, 'Ändern'));
+    el('label', {}, 'Dein Name'), ui.renameInput,
+    el('button', { type: 'submit', class: 'round', title: 'Namen ändern', 'aria-label': 'Namen ändern' }, icon('pencil')));
   renameForm.addEventListener('submit', (ev) => {
     ev.preventDefault();
     send({ t: 'rename', name: ui.renameInput.value });
   });
   ui.historyList = el('ul', { class: 'history' });
 
-  ui.tabs = el('nav', { class: 'tabs', role: 'tablist' },
-    tabButton('queue', 'Warteschlange'), tabButton('chat', 'Chat'),
-    tabButton('members', 'Mitglieder'), tabButton('history', 'Verlauf'));
+  ui.tabs = el('nav', { class: 'tabs', role: 'tablist' }, TABS.map(tabButton));
   ui.panels = el('div', { class: 'panels' },
     el('div', { dataset: { panel: 'queue' } }, ui.queueList),
-    el('div', { class: 'chat-panel', dataset: { panel: 'chat' } }, ui.chatList, chatForm),
+    el('div', { class: 'chat-panel', dataset: { panel: 'chat' } }, ui.chatList, picker.picker, chatForm),
+    el('div', { dataset: { panel: 'log' } }, ui.logList),
     el('div', { dataset: { panel: 'members' } }, renameForm, ui.memberList),
     el('div', { dataset: { panel: 'history' } }, ui.historyList));
 
@@ -377,15 +617,13 @@ function buildUi() {
 
   clear(app).append(el('div', { class: 'room-layout' },
     el('header', { class: 'topbar' },
-      el('a', { class: 'brand', href: './' }, el('span', { class: 'logo' }, '▶'), 'rusttogether'),
-      ui.title, ui.online, el('span', { class: 'spacer' }), ui.settingsBtn),
+      brand(), ui.title, search.wrap, ui.online, ui.settingsBtn),
     ui.conn,
     el('div', { class: 'main' },
       el('section', { class: 'stage' },
         playerRoot,
-        el('div', { class: 'now' }, ui.nowTitle, ui.nowMeta, ui.waiting),
-        addForm),
-      el('aside', { class: 'side' }, ui.tabs, ui.panels))),
+        el('div', { class: 'note mint now' }, el('span', { class: 'pin' }), ui.nowTitle, ui.nowMeta, ui.waiting)),
+      el('aside', { class: 'side sheet' }, ui.tabs, ui.panels))),
   ui.dialog, ui.kickDialog);
   showTab('queue');
 
@@ -424,7 +662,7 @@ function buildUi() {
     console.warn('Player-Fehler', err);
     if (err && err.severity === 2) {
       p.showOverlay(el('p', {}, `Wiedergabefehler (${err.code}).`),
-        el('button', { onclick: () => { p.loaded = null; syncPlayer(true); } }, 'Erneut laden'));
+        el('button', { class: 'accent', onclick: () => { p.loaded = null; syncPlayer(true); } }, icon('sync'), 'Erneut laden'));
     }
   });
   setInterval(() => syncPlayer(false), 500);
@@ -443,18 +681,20 @@ function renderAll() {
 function renderTitle() {
   const name = (st.room && st.room.name) || st.roomName;
   st.ui.title.textContent = name;
+  st.ui.title.title = name;
   document.title = `${name} – rusttogether`;
   st.ui.settingsBtn.classList.toggle('hidden', !st.owner);
 }
 
 function renderTabLabels() {
-  const labels = {
-    queue: `Warteschlange (${st.queue.length})`,
-    chat: st.unread ? `Chat (${st.unread})` : 'Chat',
-    members: `Mitglieder (${st.members.length})`,
-    history: 'Verlauf',
-  };
-  for (const b of st.ui.tabs.querySelectorAll('.tab')) b.textContent = labels[b.dataset.tab];
+  const counts = { queue: st.queue.length, chat: st.unread, members: st.members.length };
+  for (const b of st.ui.tabs.querySelectorAll('.tab')) {
+    const n = counts[b.dataset.tab];
+    const badge = b.querySelector('.count');
+    badge.textContent = n ? String(n) : '';
+    badge.classList.toggle('hidden', !n);
+    badge.classList.toggle('alert', b.dataset.tab === 'chat' && n > 0);
+  }
 }
 
 function statusOf(video) {
@@ -480,8 +720,10 @@ function mediaWidget(video, status) {
     case 'not_streamable':
     case 'failed':
       return el('div', { class: 'media-status error' },
+        icon('warning'),
         el('span', { text: status.reason }),
-        el('button', { class: 'small', onclick: () => send({ t: 'download', video }) },
+        el('button', { class: 'small accent', onclick: () => send({ t: 'download', video }) },
+          icon(status.state === 'failed' ? 'sync' : 'download'),
           status.state === 'failed' ? 'Erneut versuchen' : 'Herunterladen'));
     case 'downloading': {
       const pct = Math.max(0, Math.min(100, status.percent || 0));
@@ -492,7 +734,7 @@ function mediaWidget(video, status) {
       return el('div', { class: 'media-status' },
         el('div', { class: 'progress' }, bar),
         el('span', { class: 'small' }, `Wird heruntergeladen: ${info}`),
-        el('button', { class: 'small', onclick: () => send({ t: 'cancel_download', video }) }, 'Abbrechen'));
+        el('button', { class: 'small', onclick: () => send({ t: 'cancel_download', video }) }, icon('close'), 'Abbrechen'));
     }
     default:
       return null;
@@ -504,7 +746,7 @@ function renderNow() {
   const ui = st.ui;
   if (!st.current) {
     ui.nowTitle.textContent = 'Nichts läuft gerade';
-    ui.nowMeta.textContent = 'Füge unten einen YouTube-Link ein, um loszulegen.';
+    ui.nowMeta.textContent = 'Such oben nach einem Video oder füge einen YouTube-Link ein.';
   } else {
     ui.nowTitle.textContent = st.current.title;
     ui.nowMeta.textContent = `${formatTime(st.current.duration)} · hinzugefügt von ${st.current.added_by}`;
@@ -512,10 +754,10 @@ function renderNow() {
   const loading = st.members.filter((m) => m.state === 'loading').length;
   ui.waiting.textContent = st.current && !st.playback.playing && loading > 0
     ? `${loading} ${loading === 1 ? 'lädt' : 'laden'} noch…` : '';
-  ui.online.textContent = `${st.members.length} online`;
+  clear(ui.online).append(icon('users'), `${st.members.length} online`);
   if (st.player) {
     if (!st.current) {
-      st.player.showOverlay(el('p', { class: 'muted' }, 'Füge ein Video hinzu, um loszulegen.'));
+      st.player.showOverlay(el('p', {}, 'Such oben nach einem Video, um loszulegen.'));
     } else {
       const status = statusOf(st.current.video);
       if (playable(status)) {
@@ -528,17 +770,10 @@ function renderNow() {
   }
 }
 
-function thumb(video) {
-  return el('img', {
-    class: 'thumb', loading: 'lazy', alt: '',
-    src: `thumb/${video}?t=${encodeURIComponent(st.mediaToken)}`,
-  });
-}
-
 function renderQueue() {
   if (!st.ui) return;
   const list = clear(st.ui.queueList);
-  if (!st.queue.length) list.append(el('li', { class: 'empty muted' }, 'Die Warteschlange ist leer.'));
+  if (!st.queue.length) list.append(el('li', { class: 'empty muted' }, 'Die Warteschlange ist leer. Such oben nach Videos!'));
   st.queue.forEach((e, i) => {
     const li = el('li', { class: 'entry', draggable: 'true', dataset: { id: e.id, index: i } },
       thumb(e.video),
@@ -547,10 +782,10 @@ function renderQueue() {
         el('div', { class: 'muted small' }, `${formatTime(e.duration)} · ${e.added_by}`),
         mediaWidget(e.video, statusOf(e.video))),
       el('div', { class: 'entry-actions' },
-        el('button', { class: 'icon', title: 'Jetzt abspielen', onclick: () => send({ t: 'play_now', entry: e.id }) }, '▶'),
-        el('button', { class: 'icon', title: 'Nach oben', disabled: i === 0, onclick: () => send({ t: 'move', entry: e.id, to: i - 1 }) }, '↑'),
-        el('button', { class: 'icon', title: 'Nach unten', disabled: i === st.queue.length - 1, onclick: () => send({ t: 'move', entry: e.id, to: i + 1 }) }, '↓'),
-        el('button', { class: 'icon', title: 'Entfernen', onclick: () => send({ t: 'remove', entry: e.id }) }, '✕')));
+        el('button', { class: 'mini accent', title: 'Jetzt abspielen', 'aria-label': 'Jetzt abspielen', onclick: () => send({ t: 'play_now', entry: e.id }) }, icon('play')),
+        el('button', { class: 'mini', title: 'Entfernen', 'aria-label': 'Entfernen', onclick: () => send({ t: 'remove', entry: e.id }) }, icon('close')),
+        el('button', { class: 'mini', title: 'Nach oben', 'aria-label': 'Nach oben', disabled: i === 0, onclick: () => send({ t: 'move', entry: e.id, to: i - 1 }) }, icon('up')),
+        el('button', { class: 'mini', title: 'Nach unten', 'aria-label': 'Nach unten', disabled: i === st.queue.length - 1, onclick: () => send({ t: 'move', entry: e.id, to: i + 1 }) }, icon('down'))));
     li.addEventListener('dragstart', (ev) => {
       ev.dataTransfer.setData('text/plain', String(e.id));
       ev.dataTransfer.effectAllowed = 'move';
@@ -581,22 +816,6 @@ function renderQueue() {
   renderTabLabels();
 }
 
-function addChat(line, silent) {
-  const ui = st.ui;
-  const time = new Date(line.ts * 1000).toLocaleTimeString('de-DE', { hour: '2-digit', minute: '2-digit' });
-  const row = line.from
-    ? el('div', { class: 'msg' }, el('span', { class: 'ts' }, time), el('b', {}, line.from), el('span', {}, line.text))
-    : el('div', { class: 'msg system' }, el('span', { class: 'ts' }, time), el('span', {}, line.text));
-  const atBottom = ui.chatList.scrollHeight - ui.chatList.scrollTop - ui.chatList.clientHeight < 40;
-  ui.chatList.append(row);
-  while (ui.chatList.children.length > 100) ui.chatList.firstChild.remove();
-  if (atBottom || silent) ui.chatList.scrollTop = ui.chatList.scrollHeight;
-  if (!silent && st.activeTab !== 'chat' && line.from) {
-    st.unread++;
-    renderTabLabels();
-  }
-}
-
 function renderMembers() {
   if (!st.ui) return;
   const list = clear(st.ui.memberList);
@@ -607,11 +826,11 @@ function renderMembers() {
       : el('span', { class: 'avatar initials' }, initials(m.name));
     list.append(el('li', { class: 'member' },
       av,
-      el('span', { class: 'member-name' }, m.name, m.id === st.you ? ' (du)' : ''),
-      m.owner ? el('span', { class: 'badge owner', title: 'Raumbesitzer' }, '👑') : null,
+      el('span', { class: `member-name c${nameColor(m.name)}` }, m.name, m.id === st.you ? ' (du)' : ''),
+      m.owner ? el('span', { class: 'crown', title: 'Raumbesitzer' }, icon('crown')) : null,
       el('span', { class: `state state-${m.state}` }, STATE_LABELS[m.state] || m.state),
       st.owner && m.id !== st.you
-        ? el('button', { class: 'small danger', onclick: () => openKick(m) }, 'Rauswerfen') : null));
+        ? el('button', { class: 'mini danger', title: 'Rauswerfen', 'aria-label': `${m.name} rauswerfen`, onclick: () => openKick(m) }, icon('kick')) : null));
   }
   renderTabLabels();
 }
@@ -626,7 +845,7 @@ function renderHistory() {
       el('div', { class: 'entry-body' },
         el('div', { class: 'entry-title', title: h.title }, h.title),
         el('div', { class: 'muted small' }, formatTime(h.duration))),
-      el('button', { class: 'small', onclick: () => send({ t: 'requeue', video: h.video }) }, 'Nochmal einreihen')));
+      el('button', { class: 'small', onclick: () => send({ t: 'requeue', video: h.video }) }, icon('undo'), 'Nochmal einreihen')));
   }
 }
 
@@ -635,10 +854,10 @@ function openKick(m) {
   clear(d).append(
     el('h2', {}, `${m.name} rauswerfen?`),
     el('p', { class: 'muted' }, 'Mit „Link erneuern“ wird der Einladungslink ausgetauscht. Alle, die gerade im Raum sind, bekommen den neuen Link automatisch.'),
-    el('div', { class: 'row' },
-      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: false }); d.close(); } }, 'Rauswerfen'),
-      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: true }); d.close(); } }, 'Rauswerfen und Link erneuern'),
-      el('button', { class: 'ghost', onclick: () => d.close() }, 'Abbrechen')));
+    el('div', { class: 'row end' },
+      el('button', { class: 'ghost', onclick: () => d.close() }, 'Abbrechen'),
+      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: false }); d.close(); } }, icon('kick'), 'Rauswerfen'),
+      el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: true }); d.close(); } }, icon('link'), 'Rauswerfen und Link erneuern')));
   d.showModal();
 }
 
@@ -654,24 +873,25 @@ function renderSettings() {
     });
     return el('label', { class: 'check' }, cb, el('span', { class: 'swatch', dataset: { cat: c } }), CATEGORY_NAMES[c]);
   });
-  const link = el('input', { class: 'link-field', readonly: true, value: st.invite || '' });
+  const link = el('input', { class: 'link-field', readonly: true, value: st.invite || '', 'aria-label': 'Einladungslink' });
   const wasOpen = d.open;
   clear(d).append(
     el('h2', {}, 'Raumeinstellungen'),
     el('h3', {}, 'Einladungslink'),
     el('div', { class: 'row' }, link,
-      el('button', { onclick: async () => toast(await copyText(link.value) ? 'Link kopiert' : 'Kopieren fehlgeschlagen') }, 'Kopieren')),
-    el('button', {
+      el('button', { class: 'round', title: 'Kopieren', 'aria-label': 'Kopieren', onclick: async () => toast(await copyText(link.value) ? 'Link kopiert' : 'Kopieren fehlgeschlagen') }, icon('copy'))),
+    el('p', {}, el('button', {
+      class: 'small',
       onclick: async () => {
         if (!confirm('Neuen Link erzeugen? Der alte Link funktioniert dann nicht mehr. Wer gerade im Raum ist, bleibt drin.')) return;
         try {
           await api(`api/rooms/${st.room.id}/invite`, { method: 'POST' });
         } catch (e) { toast(e.message, { kind: 'error' }); }
       },
-    }, 'Link erneuern'),
+    }, icon('link'), 'Link erneuern')),
     el('h3', {}, 'SponsorBlock: automatisch überspringen'),
     el('div', { class: 'checks' }, boxes),
-    el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: () => d.close() }, 'Fertig')));
+    el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: () => d.close() }, icon('check'), 'Fertig')));
   if (wasOpen && !d.open) d.showModal();
 }
 
@@ -704,9 +924,9 @@ function tryPlay() {
     if (err && err.name === 'NotAllowedError' && p.overlay.dataset.kind !== 'play') {
       p.overlay.dataset.kind = 'play';
       p.showOverlay(el('button', {
-        class: 'primary big',
+        class: 'accent big',
         onclick: () => { p.overlay.dataset.kind = ''; p.showOverlay(); syncPlayer(true); },
-      }, '▶ Zum Mitschauen klicken'));
+      }, icon('play'), 'Zum Mitschauen klicken'));
     }
   });
 }
@@ -734,7 +954,7 @@ async function ensureLoaded() {
   } catch (err) {
     console.warn('Laden fehlgeschlagen', err);
     p.showOverlay(el('p', {}, 'Das Video konnte nicht geladen werden.'),
-      el('button', { onclick: () => syncPlayer(true) }, 'Erneut versuchen'));
+      el('button', { class: 'accent', onclick: () => syncPlayer(true) }, icon('sync'), 'Erneut versuchen'));
     return false;
   } finally {
     loading = false;
@@ -777,6 +997,11 @@ function onKey(ev) {
   if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
   if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
   if (st.ui.dialog.open || st.ui.kickDialog.open) return;
+  if (ev.key === '/') {
+    ev.preventDefault();
+    st.ui.searchInput.focus();
+    return;
+  }
   const p = st.player;
   if (!p || !st.playback) return;
   const pos = expectedPosition(st.playback, serverNow());
@@ -823,6 +1048,7 @@ async function main() {
   } catch {
     st.me = { logged_in: false };
   }
+  loadEmotes();
   if (st.me.logged_in || localStorage.getItem('rt_name')) connect();
   else nameGate();
 }

@@ -2,6 +2,8 @@
 // the controls only emit commands ('play', 'pause', 'seek', 'next', 'resync').
 import { el, clear } from './api.js';
 import { formatTime } from './sync.js';
+import { icon } from './icons.js';
+import { controlsHidden } from './ui.js';
 
 const shaka = window.shaka;
 
@@ -74,6 +76,8 @@ export class Player {
     this.trickRate = 1;
     this.userMuted = localStorage.getItem('rt_muted') === '1';
     this.dragging = null;
+    this.lastActivity = Date.now();
+    this.overControls = false;
 
     this.video = el('video', { playsinline: true, preload: 'auto' });
     this.video.volume = Number(localStorage.getItem('rt_volume') ?? 1);
@@ -81,7 +85,7 @@ export class Player {
     this.overlay = el('div', { class: 'player-overlay hidden' });
     this.badges = el('div', { class: 'player-badges' });
     this.buildControls();
-    clear(root).append(this.video, this.badges, this.overlay, this.controls);
+    clear(root).append(this.video, this.badges, this.overlay, this.controls, this.menu);
 
     shaka.polyfill.installAll();
     this.supported = shaka.Player.isBrowserSupported();
@@ -128,14 +132,22 @@ export class Player {
     this.bufLayer = el('div', { class: 'seek-buffer' });
     this.fill = el('div', { class: 'seek-fill' });
     this.knob = el('div', { class: 'seek-knob' });
+    this.tip = el('div', { class: 'seek-tip hidden' });
     this.seek = el('div', { class: 'seek', role: 'slider', 'aria-label': 'Zeitleiste', tabindex: -1 },
-      this.bufLayer, this.segLayer, this.fill, this.knob);
+      this.bufLayer, this.segLayer, this.fill, this.knob, this.tip);
     this.seek.addEventListener('pointerdown', (e) => this.onSeekPointer(e));
+    this.seek.addEventListener('pointermove', (e) => this.showTip(e));
+    this.seek.addEventListener('pointerleave', () => { if (this.dragging == null) this.tip.classList.add('hidden'); });
 
-    this.btnPlay = el('button', { class: 'icon', title: 'Abspielen/Pause (Leertaste)', onclick: () => this.emit(this.video.paused ? 'play' : 'pause') }, '▶');
-    this.btnNext = el('button', { class: 'icon', title: 'Nächstes Video', onclick: () => this.emit('next') }, '⏭');
+    const btn = (cls, title, name, onclick) => {
+      const b = el('button', { class: `pbtn ${cls}`.trim(), title, 'aria-label': title, onclick }, icon(name));
+      b.dataset.icon = name;
+      return b;
+    };
+    this.btnPlay = btn('play', 'Abspielen/Pause (Leertaste)', 'play', () => this.emit(this.video.paused ? 'play' : 'pause'));
+    this.btnNext = btn('', 'Nächstes Video', 'next', () => this.emit('next'));
     this.time = el('span', { class: 'time' }, '0:00 / 0:00');
-    this.btnMute = el('button', { class: 'icon', title: 'Stumm (m)', onclick: () => this.toggleMute() }, '🔊');
+    this.btnMute = btn('', 'Stumm (m)', 'volume', () => this.toggleMute());
     this.volume = el('input', { class: 'volume', type: 'range', min: 0, max: 1, step: 0.05, 'aria-label': 'Lautstärke' });
     this.volume.value = String(this.video.volume);
     this.volume.addEventListener('input', () => {
@@ -143,19 +155,99 @@ export class Player {
       localStorage.setItem('rt_volume', this.volume.value);
       if (this.video.volume > 0 && this.userMuted) this.toggleMute();
     });
-    this.quality = el('select', { class: 'quality', title: 'Qualität (nur für dich)' }, el('option', { value: 'auto' }, 'Auto'));
-    this.quality.addEventListener('change', () => this.selectQuality(this.quality.value));
-    this.btnSync = el('button', { class: 'icon', title: 'Neu synchronisieren', onclick: () => this.emit('resync') }, '⟳');
-    this.btnFull = el('button', { class: 'icon', title: 'Vollbild (f)', onclick: () => this.toggleFullscreen() }, '⛶');
+    this.btnGear = btn('', 'Qualität und mehr', 'gear', () => this.toggleMenu());
+    this.btnFull = btn('', 'Vollbild (f)', 'fullscreen', () => this.toggleFullscreen());
+    this.menu = el('div', { class: 'menu hidden', role: 'menu' });
     this.controls = el('div', { class: 'controls' },
       this.seek,
       el('div', { class: 'ctrl-row' },
-        this.btnPlay, this.btnNext, this.time,
+        this.btnPlay, this.btnNext, el('div', { class: 'volume-wrap' }, this.btnMute, this.volume), this.time,
         el('span', { class: 'spacer' }),
-        this.btnMute, this.volume, this.quality, this.btnSync, this.btnFull));
+        this.btnGear, this.btnFull));
     this.root.addEventListener('dblclick', (e) => {
       if (e.target === this.video) this.toggleFullscreen();
     });
+
+    // controls fade out while playing; any movement brings them back
+    const wake = () => { this.lastActivity = Date.now(); this.updateIdle(); };
+    for (const ev of ['pointermove', 'pointerdown', 'touchstart', 'focusin']) this.root.addEventListener(ev, wake, { passive: true });
+    this.root.addEventListener('pointerleave', () => { this.lastActivity = 0; this.updateIdle(); });
+    this.controls.addEventListener('pointerenter', () => { this.overControls = true; });
+    this.controls.addEventListener('pointerleave', () => { this.overControls = false; });
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Escape' && this.menuOpen) { this.closeMenu(); return; }
+      const t = e.target;
+      if (!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'))) wake();
+    });
+    document.addEventListener('pointerdown', (e) => {
+      if (this.menuOpen && !this.menu.contains(e.target) && !this.btnGear.contains(e.target)) this.closeMenu();
+    });
+    setInterval(() => this.updateIdle(), 300);
+  }
+
+  get menuOpen() {
+    return !this.menu.classList.contains('hidden');
+  }
+
+  toggleMenu() {
+    if (this.menuOpen) {
+      this.closeMenu();
+      return;
+    }
+    this.renderMenu();
+    this.menu.classList.remove('hidden');
+    const first = this.menu.querySelector('button');
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  closeMenu() {
+    this.menu.classList.add('hidden');
+  }
+
+  renderMenu() {
+    const tracks = this.shaka.getVariantTracks();
+    const heights = [...new Set(tracks.map((t) => t.height).filter(Boolean))].sort((a, b) => b - a);
+    const abr = this.shaka.getConfiguration().abr.enabled;
+    const active = tracks.find((t) => t.active);
+    const item = (label, selected, onclick) => el('button',
+      { role: 'menuitemradio', 'aria-checked': selected ? 'true' : 'false', onclick },
+      label, selected ? icon('check') : null);
+    const autoLabel = abr && active && active.height ? `Automatisch (${active.height}p)` : 'Automatisch';
+    clear(this.menu).append(...[
+      el('h4', {}, 'Qualität'),
+      item(autoLabel, abr, () => { this.selectQuality('auto'); this.closeMenu(); }),
+      ...heights.map((h) => item(`${h}p${h >= 1080 ? ' HD' : ''}`, !abr && !!active && active.height === h,
+        () => { this.selectQuality(String(h)); this.closeMenu(); })),
+      heights.length ? null : el('p', { class: 'small muted menu-note' }, 'Noch kein Video geladen'),
+      el('hr'),
+      el('button', { role: 'menuitem', onclick: () => { this.closeMenu(); this.emit('resync'); } }, icon('sync'), 'Neu synchronisieren'),
+    ].filter(Boolean));
+  }
+
+  updateIdle() {
+    const hidden = controlsHidden({
+      playing: !this.video.paused,
+      idleMs: Date.now() - this.lastActivity,
+      menuOpen: this.menuOpen,
+      dragging: this.dragging != null,
+      pointerOverControls: this.overControls,
+    });
+    this.root.classList.toggle('idle', hidden);
+  }
+
+  showTip(e) {
+    const d = this.totalDuration();
+    if (!d) return;
+    const f = this.seekFraction(e);
+    this.tip.textContent = formatTime(f * d);
+    this.tip.style.left = `${f * 100}%`;
+    this.tip.classList.remove('hidden');
+  }
+
+  setIcon(button, name) {
+    if (button.dataset.icon === name) return;
+    button.dataset.icon = name;
+    button.replaceChildren(icon(name));
   }
 
   seekFraction(e) {
@@ -168,13 +260,14 @@ export class Player {
     if (!d) return;
     try { this.seek.setPointerCapture(e.pointerId); } catch { /* synthetic or finished pointer */ }
     this.dragging = this.seekFraction(e) * d;
-    const move = (ev) => { this.dragging = this.seekFraction(ev) * d; this.updateUi(); };
+    const move = (ev) => { this.dragging = this.seekFraction(ev) * d; this.showTip(ev); this.updateUi(); };
     const up = (ev) => {
       this.seek.removeEventListener('pointermove', move);
       this.seek.removeEventListener('pointerup', up);
       this.seek.removeEventListener('pointercancel', up);
       const t = this.seekFraction(ev) * d;
       this.dragging = null;
+      this.tip.classList.add('hidden');
       if (ev.type === 'pointerup') this.emit('seek', t);
       this.updateUi();
     };
@@ -201,9 +294,12 @@ export class Player {
     }
     this.bufLayer.style.width = d ? `${Math.min(100, (buffered / d) * 100)}%` : '0%';
     this.time.textContent = `${formatTime(cur)} / ${formatTime(d)}`;
-    this.btnPlay.textContent = this.video.paused ? '▶' : '⏸';
-    this.btnMute.textContent = this.video.muted || this.video.volume === 0 ? '🔇' : '🔊';
-    this.root.classList.toggle('is-fullscreen', document.fullscreenElement === this.root);
+    this.setIcon(this.btnPlay, this.video.paused ? 'play' : 'pause');
+    const quiet = this.video.muted || this.video.volume === 0;
+    this.setIcon(this.btnMute, quiet ? 'muted' : (this.video.volume < 0.5 ? 'volume-low' : 'volume'));
+    const fs = document.fullscreenElement === this.root;
+    this.setIcon(this.btnFull, fs ? 'fullscreen-exit' : 'fullscreen');
+    this.root.classList.toggle('is-fullscreen', fs);
   }
 
   toggleMute() {
@@ -292,21 +388,7 @@ export class Player {
   }
 
   updateQualities() {
-    const tracks = this.shaka.getVariantTracks();
-    const heights = [...new Set(tracks.map((t) => t.height).filter(Boolean))].sort((a, b) => b - a);
-    const abr = this.shaka.getConfiguration().abr.enabled;
-    const active = tracks.find((t) => t.active);
-    const want = ['auto', ...heights.map(String)];
-    const have = [...this.quality.options].map((o) => o.value);
-    if (want.join() !== have.join()) {
-      clear(this.quality).append(...want.map((v) => el('option', { value: v }, v === 'auto' ? 'Auto' : `${v}p`)));
-    }
-    if (abr) {
-      this.quality.value = 'auto';
-      this.quality.options[0].textContent = active && active.height ? `Auto (${active.height}p)` : 'Auto';
-    } else if (active && active.height) {
-      this.quality.value = String(active.height);
-    }
+    if (this.menuOpen) this.renderMenu();
   }
 
   selectQuality(v) {

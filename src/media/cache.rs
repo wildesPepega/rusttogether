@@ -22,6 +22,8 @@ type SharedFetch = Shared<BoxFuture<'static, Result<Bytes, Arc<anyhow::Error>>>>
 struct Entry {
     size: u64,
     last: u64,
+    /// Unix time of the last read or write, for [`ChunkCache::sweep_expired`].
+    used_at: u64,
     video: String,
     is_dir: bool,
 }
@@ -48,10 +50,10 @@ impl ChunkCache {
         tokio::fs::create_dir_all(&chunks).await?;
         let found = tokio::task::spawn_blocking(move || scan_chunks(&chunks)).await??;
         let mut index = Index::default();
-        for (path, size, video) in found {
+        for (path, size, video, used_at) in found {
             index.clock += 1;
             index.used += size;
-            index.entries.insert(path, Entry { size, last: index.clock, video, is_dir: false });
+            index.entries.insert(path, Entry { size, last: index.clock, used_at, video, is_dir: false });
         }
         Ok(Arc::new(ChunkCache {
             dir,
@@ -81,6 +83,7 @@ impl ChunkCache {
         match idx.entries.get_mut(path) {
             Some(e) => {
                 e.last = clock;
+                e.used_at = crate::util::now_unix();
                 true
             }
             None => false,
@@ -99,19 +102,69 @@ impl ChunkCache {
             let mut idx = self.lock();
             idx.clock += 1;
             let clock = idx.clock;
-            if let Some(old) = idx.entries.insert(path, Entry { size, last: clock, video: video.as_str().to_string(), is_dir }) {
+            let entry = Entry { size, last: clock, used_at: crate::util::now_unix(), video: video.as_str().to_string(), is_dir };
+            if let Some(old) = idx.entries.insert(path, entry) {
                 idx.used -= old.size;
             }
             idx.used += size;
             self.collect_victims(&mut idx)
         };
+        self.delete(victims);
+    }
+
+    /// Deletes removed entries from disk; empty chunk folders go with them.
+    fn delete(&self, victims: Vec<(PathBuf, bool)>) {
         for (p, is_dir) in victims {
             let res = if is_dir { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
             if let Err(e) = res
                 && e.kind() != std::io::ErrorKind::NotFound {
                     tracing::warn!("Cache-Eintrag {} nicht löschbar: {e}", p.display());
                 }
+            if !is_dir {
+                // chunks/<video>/<itag>/<index>: drop the itag and video folders once empty
+                let mut dir = p.parent();
+                for _ in 0..2 {
+                    let Some(d) = dir else { break };
+                    if std::fs::remove_dir(d).is_err() {
+                        break;
+                    }
+                    dir = d.parent();
+                }
+            }
         }
+    }
+
+    /// Marks every entry of `video` as used at `now` (downloads are read outside the cache).
+    pub fn touch_video(&self, video: &VideoId, now: u64) {
+        let mut idx = self.lock();
+        for e in idx.entries.values_mut().filter(|e| e.video == video.as_str()) {
+            e.used_at = e.used_at.max(now);
+        }
+    }
+
+    /// Deletes every unpinned entry not used for `max_age` seconds; returns the affected videos.
+    pub fn sweep_expired(&self, max_age: u64, now: u64) -> HashSet<VideoId> {
+        let (victims, videos) = {
+            let pinned = self.pinned.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut idx = self.lock();
+            let expired: Vec<PathBuf> = idx
+                .entries
+                .iter()
+                .filter(|(_, e)| e.used_at.saturating_add(max_age) <= now && !pinned.iter().any(|p| p.as_str() == e.video))
+                .map(|(p, _)| p.clone())
+                .collect();
+            let mut victims = Vec::new();
+            let mut videos = HashSet::new();
+            for p in expired {
+                let e = idx.entries.remove(&p).expect("present");
+                idx.used -= e.size;
+                videos.extend(VideoId::parse(&e.video));
+                victims.push((p, e.is_dir));
+            }
+            (victims, videos)
+        };
+        self.delete(victims);
+        videos
     }
 
     /// Removes least-recently-used unpinned entries from the index until the size limit holds.
@@ -213,8 +266,22 @@ impl ChunkCache {
     }
 }
 
-/// Lists `chunks/<video>/<itag>/<index>` files as (path, size, video), oldest first.
-fn scan_chunks(root: &std::path::Path) -> anyhow::Result<Vec<(PathBuf, u64, String)>> {
+/// Deletes files directly inside `dir` whose modification time is older than `max_age`.
+pub fn prune_old_files(dir: &std::path::Path, max_age: std::time::Duration) -> usize {
+    let Ok(rd) = std::fs::read_dir(dir) else { return 0 };
+    let limit = std::time::SystemTime::now() - max_age;
+    let mut n = 0;
+    for e in rd.flatten() {
+        let Ok(md) = e.metadata() else { continue };
+        if md.is_file() && md.modified().is_ok_and(|m| m < limit) && std::fs::remove_file(e.path()).is_ok() {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Lists `chunks/<video>/<itag>/<index>` files as (path, size, video, unix mtime), oldest first.
+fn scan_chunks(root: &std::path::Path) -> anyhow::Result<Vec<(PathBuf, u64, String, u64)>> {
     let mut out = Vec::new();
     for v in std::fs::read_dir(root)? {
         let v = v?;
@@ -241,7 +308,13 @@ fn scan_chunks(root: &std::path::Path) -> anyhow::Result<Vec<(PathBuf, u64, Stri
         }
     }
     out.sort_by_key(|x| x.3);
-    Ok(out.into_iter().map(|(p, s, v, _)| (p, s, v)).collect())
+    Ok(out
+        .into_iter()
+        .map(|(p, s, v, m)| {
+            let secs = m.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            (p, s, v, secs)
+        })
+        .collect())
 }
 
 #[cfg(test)]
@@ -347,6 +420,49 @@ mod tests {
         c.get_or_fetch(key('g', 0), || async { Ok(mib(2)) }).await.unwrap();
         assert!(!ext.exists());
         assert_eq!(c.used_bytes(), 2 * CHUNK_SIZE);
+    }
+
+    #[tokio::test]
+    async fn expired_entries_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = ChunkCache::open(dir.path().to_path_buf(), 100 << 20).await.unwrap();
+        let now = crate::util::now_unix();
+        c.set_pinned([vid('a')].into());
+        c.get_or_fetch(key('a', 0), || async { Ok(Bytes::from_static(b"aa")) }).await.unwrap();
+        c.get_or_fetch(key('b', 0), || async { Ok(Bytes::from_static(b"bbb")) }).await.unwrap();
+        let ext = dir.path().join("downloads").join("eeeeeeeeeee");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("x"), b"1").unwrap();
+        c.register_external(&vid('e'), ext.clone(), 7);
+        let ext2 = dir.path().join("downloads").join("fffffffffff");
+        std::fs::create_dir_all(&ext2).unwrap();
+        c.register_external(&vid('f'), ext2.clone(), 11);
+
+        assert!(c.sweep_expired(3600, now + 10).is_empty());
+        c.touch_video(&vid('f'), now + 3000);
+        let gone = c.sweep_expired(3600, now + 3700);
+        assert_eq!(gone, [vid('b'), vid('e')].into());
+        assert!(c.contains(&key('a', 0)), "pinned video stays");
+        assert!(!c.contains(&key('b', 0)));
+        assert!(!dir.path().join("chunks").join("bbbbbbbbbbb").exists(), "empty video folder removed");
+        assert!(!ext.exists());
+        assert!(ext2.exists(), "recently used download stays");
+        assert_eq!(c.used_bytes(), 2 + 11);
+    }
+
+    #[test]
+    fn old_files_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old.jpg");
+        let new = dir.path().join("new.jpg");
+        std::fs::write(&old, b"x").unwrap();
+        std::fs::write(&new, b"y").unwrap();
+        let past = std::time::SystemTime::now() - Duration::from_secs(7200);
+        std::fs::File::options().write(true).open(&old).unwrap().set_modified(past).unwrap();
+        assert_eq!(prune_old_files(dir.path(), Duration::from_secs(3600)), 1);
+        assert!(!old.exists());
+        assert!(new.exists());
+        assert_eq!(prune_old_files(&dir.path().join("fehlt"), Duration::from_secs(3600)), 0);
     }
 
     #[tokio::test]

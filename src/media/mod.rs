@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use tokio::sync::broadcast;
 
-use crate::youtube::ytdlp::{PlaylistItem, VideoInfo, Ytdlp, YtdlpError};
+use crate::youtube::ytdlp::{PlaylistItem, SearchItem, VideoInfo, Ytdlp, YtdlpError};
 use crate::youtube::{PlaylistId, VideoId, YtRef};
 
 pub use access::AccessList;
@@ -45,6 +45,7 @@ pub struct VideoMeta {
 pub trait Resolver: Send + Sync {
     async fn resolve(&self, id: &VideoId) -> Result<VideoInfo, YtdlpError>;
     async fn playlist(&self, id: &PlaylistId) -> Result<Vec<PlaylistItem>, YtdlpError>;
+    async fn search(&self, query: &str) -> Result<Vec<SearchItem>, YtdlpError>;
 }
 
 /// The real resolver: yt-dlp with the configured maximum height.
@@ -54,6 +55,7 @@ pub struct YtdlpResolver {
 }
 
 pub const PLAYLIST_LIMIT: usize = 200;
+pub const SEARCH_LIMIT: usize = 12;
 
 #[async_trait]
 impl Resolver for YtdlpResolver {
@@ -62,6 +64,9 @@ impl Resolver for YtdlpResolver {
     }
     async fn playlist(&self, id: &PlaylistId) -> Result<Vec<PlaylistItem>, YtdlpError> {
         self.ytdlp.playlist(id, PLAYLIST_LIMIT).await
+    }
+    async fn search(&self, query: &str) -> Result<Vec<SearchItem>, YtdlpError> {
+        self.ytdlp.search(query, SEARCH_LIMIT).await
     }
 }
 

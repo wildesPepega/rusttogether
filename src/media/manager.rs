@@ -14,7 +14,7 @@ use super::download::{CANCELLED, DownloadEvent, Downloads, LocalVideo};
 use super::mpd::{MpdTrack, build_mpd, pick_families};
 use super::probe::{IndexInfo, probe_with};
 use super::{MediaService, MediaStatus, Resolver, VideoMeta};
-use crate::youtube::ytdlp::{StreamFormat, TrackKind, VideoInfo, YtdlpError};
+use crate::youtube::ytdlp::{SearchItem, StreamFormat, TrackKind, VideoInfo, YtdlpError};
 use crate::youtube::{VideoId, YtRef};
 
 pub const NOT_STREAMABLE: &str = "Dieses Video kann gerade nicht gestreamt werden.";
@@ -60,8 +60,14 @@ pub struct MediaManager {
     totals: Mutex<HashMap<(VideoId, String), u64>>,
     preparing: Mutex<HashMap<VideoId, SharedStatus>>,
     statuses: Mutex<HashMap<VideoId, MediaStatus>>,
+    searches: Mutex<SearchCache>,
     tx: broadcast::Sender<(VideoId, MediaStatus)>,
 }
+
+const SEARCH_CACHE_TTL: Duration = Duration::from_secs(600);
+
+/// Lower-cased query → (when, hits).
+type SearchCache = HashMap<String, (std::time::Instant, Arc<Vec<SearchItem>>)>;
 
 impl MediaManager {
     pub fn new(resolver: Arc<dyn Resolver>, http: reqwest::Client, cache: Arc<ChunkCache>, downloads: Arc<Downloads>) -> Arc<Self> {
@@ -78,8 +84,26 @@ impl MediaManager {
             totals: Mutex::new(HashMap::new()),
             preparing: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
+            searches: Mutex::new(HashMap::new()),
             tx,
         })
+    }
+
+    /// YouTube search; equal queries (ignoring case) within 10 minutes are answered from memory.
+    pub async fn search(&self, query: &str) -> Result<Arc<Vec<SearchItem>>, YtdlpError> {
+        let key = query.to_lowercase();
+        if let Some((at, hits)) = lock(&self.searches).get(&key)
+            && at.elapsed() < SEARCH_CACHE_TTL {
+                return Ok(hits.clone());
+            }
+        let hits = Arc::new(self.resolver.search(query).await?);
+        let mut cache = lock(&self.searches);
+        cache.retain(|_, (at, _)| at.elapsed() < SEARCH_CACHE_TTL);
+        if cache.len() >= 500 {
+            cache.clear();
+        }
+        cache.insert(key, (std::time::Instant::now(), hits.clone()));
+        Ok(hits)
     }
 
     fn me(&self) -> Arc<Self> {
@@ -377,9 +401,29 @@ impl MediaManager {
         }
     }
 
+    /// Deletes cached chunks and downloads unused for `max_age` seconds (videos playing in an active
+    /// room are pinned). A deleted download turns back into "Herunterladen".
+    pub fn sweep(&self, max_age: u64) {
+        self.sweep_at(max_age, crate::util::now_unix());
+    }
+
+    pub fn sweep_at(&self, max_age: u64, now: u64) {
+        let gone = self.cache.sweep_expired(max_age, now);
+        if !gone.is_empty() {
+            tracing::info!("{} Video(s) aus dem Cache gelöscht (länger als {} min ungenutzt)", gone.len(), max_age / 60);
+        }
+        for id in gone {
+            let was_downloaded = lock(&self.statuses).get(&id) == Some(&MediaStatus::Downloaded);
+            if was_downloaded && self.downloads.local(&id).is_none() {
+                self.set_status(&id, MediaStatus::NotStreamable { reason: NOT_STREAMABLE.into() });
+            }
+        }
+    }
+
     /// Streams `start..=end` (end defaults to the last byte) of a track through the chunk cache.
     pub async fn range(&self, id: &VideoId, itag: &str, start: u64, end: Option<u64>) -> Result<RangeBody, RangeError> {
         if let Some(local) = self.downloads.local(id) {
+            self.cache.touch_video(id, crate::util::now_unix());
             return local_range(&local, itag, start, end).await;
         }
         let info = self.resolve(id).await.map_err(|e| RangeError::Upstream(e.to_string()))?;
