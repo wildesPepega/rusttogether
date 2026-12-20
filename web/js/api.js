@@ -138,9 +138,9 @@ export function confirmDialog({ title, text, confirm = 'OK', danger = false, ico
   });
 }
 
-/** The wordmark in the header. */
-export function brand() {
-  return el('a', { class: 'brand', href: './' },
+/** The header links home. The same mark on the curtain is purely decorative. */
+export function brand({ link = true } = {}) {
+  return el(link ? 'a' : 'span', { class: 'brand', href: link ? './' : null },
     el('span', {}, el('span', { class: 'a' }, 'rust'), el('span', { class: 'b' }, 'together')),
     el('span', { class: 'sticker' }, 'Kino'));
 }

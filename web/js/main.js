@@ -1,4 +1,4 @@
-import { el } from './api.js';
+import { brand, el } from './api.js';
 import { routeFor } from './ui.js';
 
 const base = new URL(document.baseURI);
@@ -21,14 +21,32 @@ function loadPage(route) {
   return Promise.all([import('./room.js'), shakaScript]).then(([room]) => room);
 }
 
-function drawCurtain(node, opening) {
-  return Promise.all([...node.children].map((panel, i) => {
-    const off = { transform: `translateX(${i ? 102 : -102}%)` };
-    const closed = { transform: 'translateX(0)' };
-    return panel.animate(opening ? [closed, off] : [off, closed], {
-      duration: opening ? 340 : 225, easing: 'cubic-bezier(.45,0,.2,1)', fill: 'forwards',
-    }).finished.catch(() => {});
-  }));
+const curtainTiming = { close: 450, hold: 250, open: 530 };
+
+function drawCurtain(cover, opening) {
+  const timing = {
+    duration: opening ? curtainTiming.open : curtainTiming.close,
+    delay: opening ? 100 : 0, direction: opening ? 'reverse' : 'normal',
+    easing: 'cubic-bezier(.37,0,.63,1)', fill: 'both',
+  };
+  // Reveal the stripes in place, so they don't rush past on wide screens.
+  const panels = [...cover.querySelectorAll('.curtain-panel')].map((panel, i) => {
+    const inset = (x) => i ? `inset(0 0 0 ${x})` : `inset(0 ${x} 0 0)`;
+    panel.firstElementChild.animate([
+      { transform: 'translateX(0)', opacity: 1 },
+      { opacity: 1, offset: .78 },
+      { transform: `translateX(${i ? '-' : ''}50%)`, opacity: 0 },
+    ], timing);
+    return panel.animate({ clipPath: [inset('100%'), inset('calc(50% - 1px)')] }, timing).finished;
+  });
+  const mark = cover.querySelector('.brand');
+  if (opening) {
+    mark.animate({ opacity: [1, 0] }, { duration: 145, fill: 'forwards' });
+  } else {
+    mark.animate({ opacity: [0, 1], transform: ['translateY(-.32em)', 'translateY(0)'] },
+      { delay: timing.duration - 40, duration: 190, easing: 'ease-out', fill: 'both' });
+  }
+  return Promise.allSettled(panels);
 }
 
 // Browser back/forward can interrupt a transition. Only the latest one swaps views.
@@ -38,14 +56,16 @@ async function changeScene(swap, animate = true) {
   if (!animate || matchMedia('(prefers-reduced-motion: reduce)').matches || !Element.prototype.animate) {
     return swap();
   }
-  const cover = el('div', { class: 'curtain', 'aria-hidden': 'true' }, el('div'), el('div'));
+  const panel = () => el('div', { class: 'curtain-panel' }, el('div', { class: 'curtain-edge' }));
+  const cover = el('div', { class: 'curtain', 'aria-hidden': 'true' }, panel(), panel(), brand({ link: false }));
   curtain = cover;
   document.body.append(cover);
   try {
     await drawCurtain(cover, false);
     if (turn !== scene) return;
-    // A slow connection must not keep the curtain closed over the loading message.
-    await Promise.race([swap(), new Promise((resolve) => setTimeout(resolve, 900))]);
+    // Let the mark settle while the new view loads, with a ceiling for slow connections.
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+    await Promise.all([wait(curtainTiming.hold), Promise.race([swap(), wait(900)])]);
     if (turn === scene) await drawCurtain(cover, true);
   } finally {
     cover.remove();
