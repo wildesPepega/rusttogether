@@ -34,6 +34,44 @@ pub struct RoomRow {
     pub shared: bool,
     /// The owner's Discord display name, as of their last visit to the room list.
     pub owner_name: String,
+    /// Shown in the public room list on the start page.
+    pub listed: bool,
+    /// Argon2 hash; set means everybody but owner and admin types the password to get in.
+    pub password_hash: Option<String>,
+    /// Six characters to join without the link, see [`new_join_code`].
+    pub join_code: String,
+    /// Rooms made without Discord login belong to this browser key (`owner_id` is then 0).
+    pub owner_guest: Option<String>,
+}
+
+/// A person banned from a room: recognized by Discord id when they had one, else by browser id.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BanRow {
+    pub id: i64,
+    pub discord_id: Option<u64>,
+    pub client_id: String,
+    pub name: String,
+    pub reason: String,
+    pub created_at: i64,
+}
+
+/// Join codes use no characters that are easy to mix up (0/O, 1/I).
+const CODE_CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+pub const JOIN_CODE_LEN: usize = 6;
+
+pub fn new_join_code(rng: &mut impl rand::Rng) -> String {
+    use rand::RngExt;
+    (0..JOIN_CODE_LEN).map(|_| CODE_CHARS[rng.random_range(0..CODE_CHARS.len())] as char).collect()
+}
+
+pub fn valid_join_code(code: &str) -> bool {
+    code.len() == JOIN_CODE_LEN && code.bytes().all(|b| CODE_CHARS.contains(&b))
+}
+
+/// What people type: any case, spaces and dashes allowed.
+pub fn normalize_join_code(input: &str) -> Option<String> {
+    let code: String = input.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_ascii_uppercase();
+    valid_join_code(&code).then_some(code)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,6 +156,45 @@ CREATE TABLE settings (
 );
 ";
 
+const SCHEMA_V4: &str = "
+ALTER TABLE rooms ADD COLUMN listed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rooms ADD COLUMN password_hash TEXT;
+ALTER TABLE rooms ADD COLUMN join_code TEXT;
+ALTER TABLE rooms ADD COLUMN owner_guest TEXT;
+CREATE UNIQUE INDEX rooms_join_code ON rooms(join_code);
+CREATE INDEX rooms_owner_guest ON rooms(owner_guest);
+CREATE TABLE bans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    room_id INTEGER NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+    discord_id INTEGER,
+    client_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX bans_room ON bans(room_id);
+-- earlier versions kept banned browser ids in a JSON list
+INSERT INTO bans (room_id, client_id, name, reason, created_at)
+    SELECT rooms.id, j.value, '', '', strftime('%s','now') FROM rooms, json_each(rooms.banned) j;
+UPDATE rooms SET banned = '[]';
+";
+
+/// Gives every room without a join code a fresh unique one.
+fn fill_join_codes(c: &Connection) -> rusqlite::Result<()> {
+    let ids: Vec<i64> = c.prepare("SELECT id FROM rooms WHERE join_code IS NULL")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    let mut rng = rand::rng();
+    for id in ids {
+        loop {
+            match c.execute("UPDATE rooms SET join_code = ?2 WHERE id = ?1", params![id, new_join_code(&mut rng)]) {
+                Ok(_) => break,
+                Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(())
+}
+
 fn migrate(c: &mut Connection) -> rusqlite::Result<()> {
     c.execute_batch("PRAGMA foreign_keys=ON;")?;
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -137,6 +214,13 @@ fn migrate(c: &mut Connection) -> rusqlite::Result<()> {
         let tx = c.transaction()?;
         tx.execute_batch(SCHEMA_V3)?;
         tx.execute_batch("PRAGMA user_version = 3;")?;
+        tx.commit()?;
+    }
+    if v < 4 {
+        let tx = c.transaction()?;
+        tx.execute_batch(SCHEMA_V4)?;
+        fill_join_codes(&tx)?;
+        tx.execute_batch("PRAGMA user_version = 4;")?;
         tx.commit()?;
     }
     Ok(())
@@ -187,7 +271,8 @@ pub mod q {
 
     const SESSION_COLS: &str = "id, discord_id, name, avatar, access_token, refresh_token, token_expires, can_create, role_checked_at, expires_at";
     const ROOM_COLS: &str =
-        "id, owner_id, name, invite_token, categories, current_video, current_title, current_duration, current_added_by, position, banned, shared, owner_name";
+        "id, owner_id, name, invite_token, categories, current_video, current_title, current_duration, current_added_by, position, banned, shared, owner_name, listed, password_hash, \
+         COALESCE(join_code, ''), owner_guest";
 
     fn session_row(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
         Ok(SessionRow {
@@ -224,6 +309,10 @@ pub mod q {
             banned: parse_list(r.get(10)?),
             shared: r.get(11)?,
             owner_name: r.get(12)?,
+            listed: r.get(13)?,
+            password_hash: r.get(14)?,
+            join_code: r.get(15)?,
+            owner_guest: r.get(16)?,
         })
     }
 
@@ -286,12 +375,83 @@ pub mod q {
     }
 
     pub fn create_room(c: &Connection, owner: u64, name: &str, token: &str, cats: &[String]) -> rusqlite::Result<RoomRow> {
+        insert_room(c, owner, None, name, token, cats)
+    }
+
+    /// A room made without Discord login, managed from the browser that holds `guest`.
+    pub fn create_guest_room(c: &Connection, guest: &str, name: &str, token: &str, cats: &[String]) -> rusqlite::Result<RoomRow> {
+        insert_room(c, 0, Some(guest), name, token, cats)
+    }
+
+    fn insert_room(c: &Connection, owner: u64, guest: Option<&str>, name: &str, token: &str, cats: &[String]) -> rusqlite::Result<RoomRow> {
         c.execute(
-            "INSERT INTO rooms (owner_id, name, invite_token, categories, last_used_at) VALUES (?1, ?2, ?3, ?4, strftime('%s','now'))",
-            params![owner as i64, name, token, json_list(cats)],
+            "INSERT INTO rooms (owner_id, owner_guest, name, invite_token, categories, last_used_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, strftime('%s','now'))",
+            params![owner as i64, guest, name, token, json_list(cats)],
         )?;
         let id = c.last_insert_rowid();
+        fill_join_codes(c)?;
         Ok(room_by_id(c, id)?.expect("just inserted"))
+    }
+
+    pub fn room_by_code(c: &Connection, code: &str) -> rusqlite::Result<Option<RoomRow>> {
+        c.query_row(&format!("SELECT {ROOM_COLS} FROM rooms WHERE join_code = ?1"), params![code], room_row).optional()
+    }
+
+    /// Fails with a constraint error when another room has the code.
+    pub fn set_join_code(c: &Connection, id: i64, code: &str) -> rusqlite::Result<()> {
+        c.execute("UPDATE rooms SET join_code = ?2 WHERE id = ?1", params![id, code])?;
+        Ok(())
+    }
+
+    pub fn set_listed(c: &Connection, id: i64, listed: bool) -> rusqlite::Result<()> {
+        c.execute("UPDATE rooms SET listed = ?2 WHERE id = ?1", params![id, listed])?;
+        Ok(())
+    }
+
+    pub fn set_password_hash(c: &Connection, id: i64, hash: Option<&str>) -> rusqlite::Result<()> {
+        c.execute("UPDATE rooms SET password_hash = ?2 WHERE id = ?1", params![id, hash])?;
+        Ok(())
+    }
+
+    /// The public room list, oldest first.
+    pub fn listed_rooms(c: &Connection) -> rusqlite::Result<Vec<RoomRow>> {
+        let mut st = c.prepare(&format!("SELECT {ROOM_COLS} FROM rooms WHERE listed = 1 ORDER BY id"))?;
+        st.query_map([], room_row)?.collect()
+    }
+
+    pub fn rooms_by_guest(c: &Connection, guest: &str) -> rusqlite::Result<Vec<RoomRow>> {
+        let mut st = c.prepare(&format!("SELECT {ROOM_COLS} FROM rooms WHERE owner_guest = ?1 ORDER BY id"))?;
+        st.query_map(params![guest], room_row)?.collect()
+    }
+
+    pub fn add_ban(c: &Connection, room: i64, discord: Option<u64>, client_id: &str, name: &str, reason: &str, now: i64) -> rusqlite::Result<i64> {
+        c.execute(
+            "INSERT INTO bans (room_id, discord_id, client_id, name, reason, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![room, discord.map(|d| d as i64), client_id, name, reason, now],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    pub fn bans(c: &Connection, room: i64) -> rusqlite::Result<Vec<BanRow>> {
+        let mut st = c.prepare(
+            "SELECT id, discord_id, client_id, name, reason, created_at FROM bans WHERE room_id = ?1 ORDER BY id",
+        )?;
+        st.query_map(params![room], |r| {
+            Ok(BanRow {
+                id: r.get(0)?,
+                discord_id: r.get::<_, Option<i64>>(1)?.map(|d| d as u64),
+                client_id: r.get(2)?,
+                name: r.get(3)?,
+                reason: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?
+        .collect()
+    }
+
+    pub fn remove_ban(c: &Connection, room: i64, ban: i64) -> rusqlite::Result<bool> {
+        Ok(c.execute("DELETE FROM bans WHERE room_id = ?1 AND id = ?2", params![room, ban])? > 0)
     }
 
     pub fn room_by_token(c: &Connection, token: &str) -> rusqlite::Result<Option<RoomRow>> {
@@ -305,7 +465,7 @@ pub mod q {
     }
 
     pub fn rooms_by_owner(c: &Connection, owner: u64) -> rusqlite::Result<Vec<RoomRow>> {
-        let mut st = c.prepare(&format!("SELECT {ROOM_COLS} FROM rooms WHERE owner_id = ?1 ORDER BY id"))?;
+        let mut st = c.prepare(&format!("SELECT {ROOM_COLS} FROM rooms WHERE owner_id = ?1 AND owner_id != 0 ORDER BY id"))?;
         st.query_map(params![owner as i64], room_row)?.collect()
     }
 
@@ -741,5 +901,92 @@ mod tests {
         );
         assert_eq!(q::known_users(&c, 0, 1).unwrap().len(), 1);
         assert!(q::known_users(&c, 300, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn v3_rooms_get_codes_and_old_bans_move_over() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v3.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(SCHEMA_V1).unwrap();
+            c.execute_batch(SCHEMA_V2).unwrap();
+            c.execute_batch(SCHEMA_V3).unwrap();
+            c.execute_batch("PRAGMA user_version = 3;").unwrap();
+            for (name, tok) in [("A", "ta"), ("B", "tb")] {
+                c.execute(
+                    "INSERT INTO rooms (owner_id, name, invite_token, categories, banned) VALUES (7, ?1, ?2, '[]', '[\"cid1\"]')",
+                    params![name, tok],
+                )
+                .unwrap();
+            }
+        }
+        let db = Db::open(&p).unwrap();
+        let c = db.0.lock().unwrap();
+        let a = q::room_by_token(&c, "ta").unwrap().unwrap();
+        let b = q::room_by_token(&c, "tb").unwrap().unwrap();
+        assert!(valid_join_code(&a.join_code), "{}", a.join_code);
+        assert_ne!(a.join_code, b.join_code);
+        assert!(!a.listed && a.password_hash.is_none() && a.owner_guest.is_none());
+        let bans = q::bans(&c, a.id).unwrap();
+        assert_eq!(bans.len(), 1);
+        assert_eq!((bans[0].client_id.as_str(), bans[0].discord_id), ("cid1", None));
+    }
+
+    #[test]
+    fn join_codes_listing_password_and_guest_owners() {
+        let db = Db::open_memory().unwrap();
+        let c = db.0.lock().unwrap();
+        let r = q::create_room(&c, 1, "Kino", "tok", &[]).unwrap();
+        assert!(valid_join_code(&r.join_code));
+        assert_eq!(q::room_by_code(&c, &r.join_code).unwrap().unwrap().id, r.id);
+        q::set_join_code(&c, r.id, "ABC234").unwrap();
+        assert_eq!(q::room_by_code(&c, "ABC234").unwrap().unwrap().id, r.id);
+        assert!(q::room_by_code(&c, &r.join_code).unwrap().is_none());
+
+        assert!(q::listed_rooms(&c).unwrap().is_empty());
+        q::set_listed(&c, r.id, true).unwrap();
+        q::set_password_hash(&c, r.id, Some("hash")).unwrap();
+        let listed = q::listed_rooms(&c).unwrap();
+        assert_eq!((listed.len(), listed[0].password_hash.as_deref()), (1, Some("hash")));
+        q::set_password_hash(&c, r.id, None).unwrap();
+        assert!(q::room_by_id(&c, r.id).unwrap().unwrap().password_hash.is_none());
+
+        let g = q::create_guest_room(&c, "guestkey", "Gast", "tg", &[]).unwrap();
+        assert_eq!((g.owner_id, g.owner_guest.as_deref()), (0, Some("guestkey")));
+        assert_eq!(q::rooms_by_guest(&c, "guestkey").unwrap().len(), 1);
+        assert!(q::rooms_by_guest(&c, "other").unwrap().is_empty());
+        assert!(q::rooms_by_owner(&c, 0).unwrap().is_empty(), "guest rooms belong to nobody's Discord account");
+    }
+
+    #[test]
+    fn bans_roundtrip() {
+        let db = Db::open_memory().unwrap();
+        let c = db.0.lock().unwrap();
+        let r = q::create_room(&c, 1, "Kino", "tok", &[]).unwrap();
+        let id = q::add_ban(&c, r.id, Some(42), "cid", "Anna", "Spam", 10).unwrap();
+        q::add_ban(&c, r.id, None, "cid2", "Bob", "", 20).unwrap();
+        let bans = q::bans(&c, r.id).unwrap();
+        assert_eq!(bans.len(), 2);
+        assert_eq!(bans[0], BanRow { id, discord_id: Some(42), client_id: "cid".into(), name: "Anna".into(), reason: "Spam".into(), created_at: 10 });
+        assert!(q::remove_ban(&c, r.id, id).unwrap());
+        assert!(!q::remove_ban(&c, r.id, id).unwrap());
+        let other = q::create_room(&c, 1, "Zwei", "tok2", &[]).unwrap();
+        assert!(!q::remove_ban(&c, other.id, bans[1].id).unwrap(), "only bans of this room");
+        q::delete_room(&c, r.id).unwrap();
+        assert!(q::bans(&c, r.id).unwrap().is_empty());
+    }
+
+    #[test]
+    fn join_code_normalizing() {
+        assert_eq!(normalize_join_code(" abc-234 "), Some("ABC234".into()));
+        assert_eq!(normalize_join_code("abc 234"), Some("ABC234".into()));
+        assert_eq!(normalize_join_code("ABC23"), None);
+        assert_eq!(normalize_join_code("ABC2340"), None);
+        assert_eq!(normalize_join_code("ABC10O"), None, "0, 1, O and I are not used");
+        let mut rng = rand::rng();
+        for _ in 0..50 {
+            assert!(valid_join_code(&new_join_code(&mut rng)));
+        }
     }
 }

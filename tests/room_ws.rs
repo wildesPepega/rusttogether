@@ -110,6 +110,12 @@ impl Client {
         c.send(json!({"t": "hello", "name": name, "client_id": client_id, "tab_id": "tab"})).await;
         c
     }
+    async fn connect_pw(e: &Env, name: &str, client_id: &str, password: &str) -> Client {
+        let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{}/ws/{}", e.addr, e.token)).await.unwrap();
+        let mut c = Client { ws, seen: Vec::new() };
+        c.send(json!({"t": "hello", "name": name, "client_id": client_id, "tab_id": "tab", "password": password})).await;
+        c
+    }
     async fn send(&mut self, v: Value) {
         self.ws.send(Message::Text(v.to_string().into())).await.unwrap();
     }
@@ -360,55 +366,95 @@ async fn empty_room_pauses() {
     assert!((5.2..5.8).contains(&p), "{p}");
 }
 
-#[tokio::test]
-async fn kick_revokes() {
-    let e = env().await;
-    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
-    let wb = b.welcome().await;
-    let b_id = wb["you"].as_u64().unwrap();
-    let b_sid = e.state.tokens.verify(wb["media_token"].as_str().unwrap(), rusttogether::util::now_unix()).unwrap().sid;
+/// Joins as the room owner directly through the actor; returns (member id, receiver).
+async fn join_owner(e: &Env) -> (rusttogether::room::actor::RoomHandle, u64, mpsc::Receiver<ServerMsg>) {
     let handle = e.state.rooms.handle(e.room_id).await.unwrap();
     let (tx, mut rx) = mpsc::channel::<ServerMsg>(64);
-    let owner = handle
-        .join(
-            JoinInfo {
-                name: "Paul".into(),
-                client_id: "co".into(),
-                tab_id: "t".into(),
-                discord: Some((OWNER, None)),
-                ip: "127.0.0.1".parse().unwrap(),
-            },
-            tx,
-        )
-        .await
-        .unwrap();
+    let info = JoinInfo {
+        name: "Paul".into(),
+        client_id: "co".into(),
+        tab_id: "t".into(),
+        discord: Some((OWNER, None)),
+        ip: "127.0.0.1".parse().unwrap(),
+        guest_key: None,
+    };
+    let owner = handle.join(info, tx).await.unwrap();
     match rx.recv().await.unwrap() {
-        ServerMsg::Welcome { owner: is_owner, invite, .. } => {
+        ServerMsg::Welcome { owner: is_owner, bans, .. } => {
             assert!(is_owner);
-            assert!(invite.unwrap().ends_with("/r/invitetoken123"));
+            assert_eq!(bans, Some(vec![]), "owners get the ban list");
         }
         other => panic!("{other:?}"),
     }
-    handle.send(owner, ClientMsg::Kick { member: b_id, relink: true }).await;
-    b.expect(1000, is("kicked")).await;
-    assert!(b.closed(1000).await);
-    let new_url = loop {
+    (handle, owner, rx)
+}
+
+async fn next_bans(rx: &mut mpsc::Receiver<ServerMsg>) -> Vec<rusttogether::room::protocol::BanInfo> {
+    loop {
         match tokio::time::timeout(Duration::from_secs(1), rx.recv()).await.unwrap().unwrap() {
-            ServerMsg::Invite { url } => break url,
+            ServerMsg::Bans { bans } => break bans,
             _ => continue,
         }
-    };
-    let new_token = new_url.rsplit('/').next().unwrap().to_string();
-    assert_ne!(new_token, "invitetoken123");
+    }
+}
+
+#[tokio::test]
+async fn kick_with_reason_lets_people_come_back() {
+    let e = env().await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    let wb = b.welcome().await;
+    assert!(wb["bans"].is_null(), "guests never see the ban list");
+    let b_id = wb["you"].as_u64().unwrap();
+    let b_sid = e.state.tokens.verify(wb["media_token"].as_str().unwrap(), rusttogether::util::now_unix()).unwrap().sid;
+    let (handle, owner, _rx) = join_owner(&e).await;
+    handle.send(owner, ClientMsg::Kick { member: b_id, reason: "  Zu   laut ".into(), ban: false }).await;
+    let m = b.expect(1000, is("kicked")).await;
+    assert_eq!((m["reason"].as_str(), m["banned"].as_bool()), (Some("Zu laut"), Some(false)));
+    assert!(b.closed(1000).await);
     assert!(e.state.access.is_revoked(&b_sid));
-    let mut b2 = Client::connect(&e, &new_token, "Bob", "cb").await;
-    let err = b2.expect(1000, is("error")).await;
-    assert_eq!(err["message"], "Du wurdest aus diesem Raum entfernt.");
-    let mut c = Client::connect(&e, &new_token, "Carl", "cc").await;
-    c.welcome().await;
-    // old link is dead
-    let old = tokio_tungstenite::connect_async(format!("ws://{}/ws/invitetoken123", e.addr)).await;
-    assert!(old.is_err());
+    // a kick is no ban
+    Client::connect(&e, &e.token, "Bob", "cb").await.welcome().await;
+}
+
+#[tokio::test]
+async fn ban_and_unban() {
+    let e = env().await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    let b_id = b.welcome().await["you"].as_u64().unwrap();
+    let (handle, owner, mut rx) = join_owner(&e).await;
+    handle.send(owner, ClientMsg::Kick { member: b_id, reason: String::new(), ban: true }).await;
+    let m = b.expect(1000, is("kicked")).await;
+    assert_eq!((m["reason"].as_str(), m["banned"].as_bool()), (None, Some(true)));
+    let bans = next_bans(&mut rx).await;
+    assert_eq!(bans.len(), 1);
+    assert_eq!((bans[0].name.as_str(), bans[0].reason.as_str()), ("Bob", ""));
+
+    let mut again = Client::connect(&e, &e.token, "Bobby", "cb").await;
+    assert_eq!(again.expect(1000, is("error")).await["message"], "Du wurdest aus diesem Raum gebannt.");
+    // renewing the link does not lift bans
+    e.state.rooms.invite_changed(e.room_id, e.token.clone()).await;
+    let mut again = Client::connect(&e, &e.token, "Bobby", "cb").await;
+    again.expect(1000, is("error")).await;
+
+    handle.send(owner, ClientMsg::Unban { ban: bans[0].id }).await;
+    assert!(next_bans(&mut rx).await.is_empty());
+    Client::connect(&e, &e.token, "Bob", "cb").await.welcome().await;
+}
+
+#[tokio::test]
+async fn bans_survive_restarts_and_show_the_reason() {
+    let e = env().await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    let b_id = b.welcome().await["you"].as_u64().unwrap();
+    let (handle, owner, mut rx) = join_owner(&e).await;
+    handle.send(owner, ClientMsg::Kick { member: b_id, reason: "Spam".into(), ban: true }).await;
+    next_bans(&mut rx).await;
+    let stored = e.state.db.call({ let id = e.room_id; move |c| q::bans(c, id) }).await.unwrap();
+    assert_eq!((stored.len(), stored[0].client_id.as_str(), stored[0].reason.as_str()), (1, "cb", "Spam"));
+    // a fresh actor reads them from the database
+    e.state.rooms.delete(e.room_id).await;
+    let mut again = Client::connect(&e, &e.token, "Bob", "cb").await;
+    assert_eq!(again.expect(1000, is("error")).await["message"], "Du wurdest aus diesem Raum gebannt. Grund: Spam");
 }
 
 #[tokio::test]
@@ -418,7 +464,7 @@ async fn non_owner_cannot_kick() {
     let wa = a.welcome().await;
     let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
     b.welcome().await;
-    b.send(json!({"t": "kick", "member": wa["you"], "relink": false})).await;
+    b.send(json!({"t": "kick", "member": wa["you"], "ban": true, "reason": "x"})).await;
     let err = b.expect(1000, is("error")).await;
     assert_eq!(err["message"], "Nur der Raumbesitzer darf das");
 }
@@ -670,4 +716,66 @@ async fn cleanup_spares_rooms_in_use() {
     let idle = e.state.db.call(move |c| rusttogether::db::q::idle_rooms(c, before)).await.unwrap();
     assert!(idle.is_empty(), "{idle:?}");
     assert!(e.state.sweep_rooms().await.is_empty());
+}
+
+#[tokio::test]
+async fn password_protected_rooms() {
+    let e = env().await;
+    let hash = rusttogether::password::hash("Popcorn!".into()).await.unwrap();
+    let id = e.room_id;
+    e.state.db.call(move |c| q::set_password_hash(c, id, Some(&hash))).await.unwrap();
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    let m = a.expect(1000, is("password_required")).await;
+    assert_eq!(m["wrong"], false);
+    assert!(a.closed(1000).await);
+    let mut a = Client::connect_pw(&e, "Anna", "ca", "popcorn!").await;
+    assert_eq!(a.expect(2000, is("password_required")).await["wrong"], true);
+    Client::connect_pw(&e, "Anna", "ca", "Popcorn!").await.welcome().await;
+}
+
+#[tokio::test]
+async fn password_guessing_is_limited() {
+    let e = env().await;
+    let hash = rusttogether::password::hash("richtig".into()).await.unwrap();
+    let id = e.room_id;
+    e.state.db.call(move |c| q::set_password_hash(c, id, Some(&hash))).await.unwrap();
+    let mut limited = false;
+    for i in 0..12 {
+        let mut a = Client::connect_pw(&e, "Anna", &format!("c{i}"), "falsch").await;
+        let m = a.expect(3000, |v| v["t"] == "password_required" || v["t"] == "error").await;
+        if m["t"] == "error" {
+            assert_eq!(m["message"], "Zu viele falsche Passwörter. Warte ein paar Minuten.");
+            limited = true;
+            break;
+        }
+    }
+    assert!(limited);
+    // even the right password waits now
+    let mut a = Client::connect_pw(&e, "Anna", "cz", "richtig").await;
+    assert_eq!(a.expect(3000, is("error")).await["t"], "error");
+}
+
+#[tokio::test]
+async fn gifs_in_chat_only_from_klipy() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    let gif = |url: &str| json!({"t": "gif", "slug": "dancing-cat-123", "url": url, "width": 220, "height": 160});
+    a.send(gif("https://static.klipy.com/ii/abc/dancing.webp")).await;
+    let m = a.expect(1000, is("chat")).await;
+    assert_eq!(m["line"]["text"], "");
+    assert_eq!(m["line"]["gif"], json!({"slug": "dancing-cat-123", "url": "https://static.klipy.com/ii/abc/dancing.webp", "width": 220, "height": 160}));
+    for bad in ["http://static.klipy.com/x.gif", "https://klipy.com.evil.example/x.gif", "https://evil.example/x.gif", "javascript:alert(1)"] {
+        a.send(gif(bad)).await;
+        assert_eq!(a.expect(1000, |v| v["t"] == "error" || v["t"] == "chat").await["t"], "error", "{bad}");
+    }
+    a.send(json!({"t": "gif", "slug": "a b", "url": "https://static.klipy.com/x.gif", "width": 1, "height": 1})).await;
+    assert_eq!(a.expect(1000, |v| v["t"] == "error" || v["t"] == "chat").await["t"], "error");
+    // late joiners see it in the chat history
+    let w = Client::connect(&e, &e.token, "Bob", "cb").await.welcome().await;
+    assert_eq!(w["chat"][0]["gif"]["slug"], "dancing-cat-123");
+    // plain messages carry no gif field
+    a.send(json!({"t": "chat", "text": "hi"})).await;
+    let m = a.expect(1000, |v| v["t"] == "chat" && v["line"]["text"] == "hi").await;
+    assert!(m["line"].get("gif").is_none());
 }

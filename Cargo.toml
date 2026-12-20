@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+argon2 = { version = "0.5", features = ["std"] }
 async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["ws", "macros"] }
 base64 = "0.23.1"

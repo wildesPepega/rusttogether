@@ -61,6 +61,11 @@ function withToken(uri, token) {
   }
 }
 
+/** True where the browser offers a picture-in-picture API for this video. */
+export function pipSupported(video) {
+  return !!document.pictureInPictureEnabled && !video.disablePictureInPicture && typeof video.requestPictureInPicture === 'function';
+}
+
 export class Player {
   constructor(root) {
     const shaka = window.shaka;
@@ -80,7 +85,7 @@ export class Player {
     this.dragging = null;
     this.lastActivity = Date.now();
     this.overControls = false;
-    this.extras = { chapters: [], storyboard: null, sheetUrl: null };
+    this.extras = { chapters: [], storyboard: null, sheetUrl: null, subtitles: [], subUrl: null };
     /** Set by the room: builds the content of the reaction menu. */
     this.reactContent = null;
 
@@ -201,6 +206,8 @@ export class Player {
     this.btnReact = btn('hidden', 'Mit Emote reagieren', 'smiley', () => this.toggleReact());
     this.btnGear = btn('', 'Qualität und mehr', 'gear', () => this.toggleMenu());
     this.btnFull = btn('', 'Vollbild (f)', 'fullscreen', () => this.toggleFullscreen());
+    // Firefox has no API for this but its own toggle on the video; that one stays allowed.
+    this.btnPip = btn(pipSupported(this.video) ? '' : 'hidden', 'Bild-in-Bild (p)', 'pip', () => this.togglePip());
     this.menu = el('div', { class: 'menu hidden', role: 'menu' });
     this.reactMenu = el('div', { class: 'menu react-menu hidden', role: 'dialog', 'aria-label': 'Reaktionen' });
     this.controls = el('div', { class: 'controls' },
@@ -208,7 +215,7 @@ export class Player {
       el('div', { class: 'ctrl-row' },
         this.btnPlay, this.btnNext, el('div', { class: 'volume-wrap' }, this.btnMute, this.volume), this.time,
         el('span', { class: 'spacer' }),
-        this.btnReact, this.btnGear, this.btnFull));
+        this.btnReact, this.btnGear, this.btnPip, this.btnFull));
     this.bindVideoClicks(togglePlayback);
 
     // controls fade out while playing; any movement brings them back
@@ -294,10 +301,45 @@ export class Player {
   }
 
   /** Chapters and seek-bar previews of the loaded video; `sheetUrl(n)` gives the n-th sheet. */
-  setExtras(video, data, sheetUrl) {
+  setExtras(video, data, sheetUrl, subUrl) {
     if (video !== this.loaded) return;
-    this.extras = { chapters: data.chapters || [], storyboard: data.storyboard || null, sheetUrl };
+    this.extras = { chapters: data.chapters || [], storyboard: data.storyboard || null, sheetUrl, subtitles: data.subtitles || [], subUrl };
     this.renderChapters();
+    this.applySubtitles();
+    if (this.menuOpen) this.renderMenu();
+  }
+
+  /** Shows the remembered subtitle language when this video has it. */
+  applySubtitles() {
+    for (const t of this.video.querySelectorAll('track')) t.remove();
+    const lang = localStorage.getItem('rt_subs') || '';
+    const sub = this.extras.subtitles.find((s) => s.lang === lang);
+    if (!sub || !this.extras.subUrl) return;
+    const track = el('track', { kind: 'subtitles', srclang: sub.lang, label: sub.name, src: this.extras.subUrl(sub.lang), default: true });
+    this.video.append(track);
+    const show = () => { track.track.mode = 'showing'; };
+    // YouTube places captions at the left edge; centre them above our control bar
+    track.addEventListener('load', () => {
+      for (const cue of track.track.cues || []) {
+        cue.line = -4;
+        cue.align = 'center';
+        cue.position = 'auto';
+        cue.size = 100;
+      }
+      show();
+    }, { once: true });
+    show();
+  }
+
+  selectSubtitles(lang) {
+    if (lang) localStorage.setItem('rt_subs', lang);
+    else localStorage.removeItem('rt_subs');
+    this.applySubtitles();
+  }
+
+  togglePip() {
+    if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
+    else if (pipSupported(this.video)) this.video.requestPictureInPicture().catch(() => {});
   }
 
   renderChapters() {
@@ -343,9 +385,22 @@ export class Player {
       ...heights.map((h) => item(`${h}p${h >= 1080 ? ' HD' : ''}`, !abr && !!active && active.height === h,
         () => { this.selectQuality(String(h)); this.closeMenu(); })),
       heights.length ? null : el('p', { class: 'small muted menu-note' }, 'Noch kein Video geladen'),
+      ...this.subtitleItems(item),
       el('hr'),
       el('button', { role: 'menuitem', onclick: () => { this.closeMenu(); this.emit('resync'); } }, icon('sync'), 'Neu synchronisieren'),
     ].filter(Boolean));
+  }
+
+  subtitleItems(item) {
+    const subs = this.extras.subtitles;
+    if (!subs.length) return [];
+    const current = this.video.querySelector('track')?.srclang || '';
+    return [
+      el('h4', {}, 'Untertitel'),
+      item('Aus', !current, () => { this.selectSubtitles(''); this.closeMenu(); }),
+      ...subs.map((s) => item(s.auto ? `${s.name} (automatisch)` : s.name, current === s.lang,
+        () => { this.selectSubtitles(s.lang); this.closeMenu(); })),
+    ];
   }
 
   updateIdle() {
@@ -443,6 +498,7 @@ export class Player {
     const fs = document.fullscreenElement === this.root;
     this.setIcon(this.btnFull, fs ? 'fullscreen-exit' : 'fullscreen');
     this.root.classList.toggle('is-fullscreen', fs);
+    this.btnPip.classList.toggle('active', document.pictureInPictureElement === this.video);
   }
 
   toggleMute() {
@@ -511,8 +567,9 @@ export class Player {
     this.token = token;
     this.duration = duration || 0;
     this.loaded = null;
-    this.extras = { chapters: [], storyboard: null, sheetUrl: null };
+    this.extras = { chapters: [], storyboard: null, sheetUrl: null, subtitles: [], subUrl: null };
     this.renderChapters();
+    this.applySubtitles();
     await this.ready;
     if (seq !== this.loadSeq) return false;
     const q = new URLSearchParams({ t: token, v: codecs.v.join(','), a: codecs.a.join(',') });
@@ -531,8 +588,9 @@ export class Player {
     this.trickRate = 1;
     this.duration = 0;
     this.setSegments([], 0);
-    this.extras = { chapters: [], storyboard: null, sheetUrl: null };
+    this.extras = { chapters: [], storyboard: null, sheetUrl: null, subtitles: [], subUrl: null };
     this.renderChapters();
+    this.applySubtitles();
     try { await this.shaka.unload(); } catch { /* ignore */ }
     this.updateUi();
   }

@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 
 use super::logic::{Playback, Queue, QueueEntry, SkipOutcome, SkipState, skip_outcome};
-use super::protocol::{ChatLine, ClientMsg, HistoryItem, MediaEntry, MemberInfo, MemberState, RoomInfo, ServerMsg};
+use super::protocol::{BanInfo, ChatLine, Gif, ClientMsg, HistoryItem, MediaEntry, MemberInfo, MemberState, RoomInfo, ServerMsg};
 use crate::config::Config;
-use crate::db::{Db, RoomRow, StoredEntry, q};
+use crate::db::{BanRow, Db, RoomRow, StoredEntry, q};
 use crate::media::{AccessList, MediaService, MediaStatus, VideoMeta};
 use crate::names::{dedupe_name, validate_name};
 use crate::sponsorblock::{ALL_CATEGORIES, Segment, SegmentSource, filter_for_room};
@@ -18,7 +18,17 @@ use crate::util::{RateLimiter, now_secs, now_unix};
 use crate::youtube::{VideoId, parse_youtube_url};
 
 pub const CLOSED: &str = "Der Raum wird gerade neu gestartet. Bitte lade die Seite neu.";
-pub const BANNED: &str = "Du wurdest aus diesem Raum entfernt.";
+pub const BANNED: &str = "Du wurdest aus diesem Raum gebannt.";
+const REASON_MAX: usize = 200;
+
+/// Kick and ban reasons: whitespace collapsed, no control characters, at most 200 characters.
+fn clean_reason(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ").chars().filter(|c| !c.is_control()).take(REASON_MAX).collect()
+}
+
+fn ban_info(b: &BanRow) -> BanInfo {
+    BanInfo { id: b.id, name: b.name.clone(), reason: b.reason.clone(), at: b.created_at, discord: b.discord_id.is_some() }
+}
 const TOKEN_LIFETIME: u64 = 12 * 3600;
 const CHAT_RING: usize = 100;
 const LOG_RING: usize = 200;
@@ -46,6 +56,8 @@ pub struct JoinInfo {
     /// Discord user id and avatar hash of a logged-in user.
     pub discord: Option<(u64, Option<String>)>,
     pub ip: IpAddr,
+    /// Browser key of people without Discord login who created rooms.
+    pub guest_key: Option<String>,
 }
 
 enum Cmd {
@@ -57,6 +69,8 @@ enum Cmd {
     Segments { video: VideoId, segments: Vec<Segment> },
     InviteChanged { token: String },
     SharedChanged { shared: bool },
+    /// Settings changed in the database (listed, password, join code): read the room again.
+    Reload,
     Delete,
 }
 
@@ -108,13 +122,15 @@ impl Rooms {
                 return Ok(h.clone());
             }
         let db = self.deps.db.clone();
-        let (row, queue, history) = db
-            .call(move |c| Ok((q::room_by_id(c, room_id)?, q::load_queue(c, room_id)?, q::load_history(c, room_id)?)))
+        let (row, queue, history, bans) = db
+            .call(move |c| {
+                Ok((q::room_by_id(c, room_id)?, q::load_queue(c, room_id)?, q::load_history(c, room_id)?, q::bans(c, room_id)?))
+            })
             .await?;
         let row = row.ok_or_else(|| anyhow::anyhow!("Raum existiert nicht"))?;
         let (tx, rx) = mpsc::channel(256);
         let online = Arc::new(AtomicUsize::new(0));
-        let actor = Actor::new(self.deps.clone(), row, queue, history, tx.clone(), online.clone());
+        let actor = Actor::new(self.deps.clone(), row, queue, history, bans, tx.clone(), online.clone());
         tokio::spawn(actor.run(rx));
         let h = RoomHandle { tx, online };
         handles.insert(room_id, h.clone());
@@ -150,6 +166,12 @@ impl Rooms {
         }
     }
 
+    pub async fn settings_changed(&self, room_id: i64) {
+        if let Some(h) = self.handles.lock().await.get(&room_id) {
+            let _ = h.tx.send(Cmd::Reload).await;
+        }
+    }
+
     pub async fn shared_changed(&self, room_id: i64, shared: bool) {
         if let Some(h) = self.handles.lock().await.get(&room_id) {
             let _ = h.tx.send(Cmd::SharedChanged { shared }).await;
@@ -167,6 +189,7 @@ struct Member {
     avatar: Option<String>,
     client_id: String,
     discord: bool,
+    discord_id: Option<u64>,
     admin: bool,
     owner: bool,
     sid: String,
@@ -238,6 +261,7 @@ struct Actor {
     last_persist: Instant,
     empty_since: Option<Instant>,
     exit: bool,
+    bans: Vec<BanRow>,
 }
 
 impl Actor {
@@ -246,6 +270,7 @@ impl Actor {
         row: RoomRow,
         queue: Vec<StoredEntry>,
         history: Vec<StoredEntry>,
+        bans: Vec<BanRow>,
         self_tx: mpsc::Sender<Cmd>,
         online: Arc<AtomicUsize>,
     ) -> Self {
@@ -274,6 +299,7 @@ impl Actor {
             empty_since: Some(Instant::now()),
             exit: false,
             row,
+            bans,
         };
         if let Some(cur) = a.row.current.clone()
             && let Some(video) = VideoId::parse(&cur.video) {
@@ -317,6 +343,22 @@ impl Actor {
         filter_for_room(&self.segments, &self.row.categories)
     }
 
+    fn is_moderator(&self, id: u64) -> bool {
+        self.members.get(&id).is_some_and(|m| m.owner || m.admin)
+    }
+
+    fn ban_list(&self) -> Vec<BanInfo> {
+        self.bans.iter().rev().map(ban_info).collect()
+    }
+
+    /// The ban list changed: owners and admins in the room get the new one.
+    fn send_bans(&self) {
+        let bans = self.ban_list();
+        for m in self.members.values().filter(|m| m.owner || m.admin) {
+            let _ = m.out.try_send(ServerMsg::Bans { bans: bans.clone() });
+        }
+    }
+
     fn send_to(&self, id: u64, msg: ServerMsg) {
         if let Some(m) = self.members.get(&id) {
             let _ = m.out.try_send(msg);
@@ -333,11 +375,14 @@ impl Actor {
         self.send_to(id, ServerMsg::Error { message: message.to_string() });
     }
 
-    fn push_chat(&mut self, from: String, avatar: Option<String>, text: String) {
+    fn push_chat(&mut self, from: String, avatar: Option<String>, text: String, gif: Option<Gif>) {
         if self.deps.cfg.log_chat {
-            tracing::info!(target: "rusttogether::chat", "[{}] <{from}> {text}", self.row.name);
+            match &gif {
+                Some(g) => tracing::info!(target: "rusttogether::chat", "[{}] <{from}> [GIF {}]", self.row.name, g.slug),
+                None => tracing::info!(target: "rusttogether::chat", "[{}] <{from}> {text}", self.row.name),
+            }
         }
-        let line = ChatLine { ts: now_secs(), from: Some(from), avatar, text };
+        let line = ChatLine { ts: now_secs(), from: Some(from), avatar, text, gif };
         self.chat.push_back(line.clone());
         while self.chat.len() > CHAT_RING {
             self.chat.pop_front();
@@ -348,7 +393,7 @@ impl Actor {
     /// A room event: goes to the room's log tab and the server console.
     fn system(&mut self, text: String) {
         tracing::info!("[{}] {text}", self.row.name);
-        let line = ChatLine { ts: now_secs(), from: None, avatar: None, text };
+        let line = ChatLine { ts: now_secs(), from: None, avatar: None, text, gif: None };
         self.log.push_back(line.clone());
         while self.log.len() > LOG_RING {
             self.log.pop_front();
@@ -377,7 +422,14 @@ impl Actor {
     }
 
     fn room_info(&self) -> RoomInfo {
-        RoomInfo { id: self.row.id, name: self.row.name.clone(), categories: self.row.categories.clone(), shared: self.row.shared }
+        RoomInfo {
+            id: self.row.id,
+            name: self.row.name.clone(),
+            categories: self.row.categories.clone(),
+            shared: self.row.shared,
+            listed: self.row.listed,
+            password: self.row.password_hash.is_some(),
+        }
     }
 
     fn invite_url(&self) -> String {
@@ -662,9 +714,24 @@ impl Actor {
             }
             Cmd::InviteChanged { token } => {
                 self.row.invite_token = token;
-                self.row.banned.clear();
                 // members who are inside keep their access across reconnects
                 self.broadcast(ServerMsg::Invite { url: self.invite_url() });
+            }
+            Cmd::Reload => {
+                let id = self.row.id;
+                if let Ok(Some(row)) = self.deps.db.call(move |c| q::room_by_id(c, id)).await {
+                    let code_changed = row.join_code != self.row.join_code;
+                    self.row.shared = row.shared;
+                    self.row.listed = row.listed;
+                    self.row.password_hash = row.password_hash;
+                    self.row.join_code = row.join_code;
+                    self.broadcast(ServerMsg::Room { room: self.room_info() });
+                    if code_changed {
+                        for m in self.members.values().filter(|m| m.owner || m.admin) {
+                            let _ = m.out.try_send(ServerMsg::JoinCode { code: self.row.join_code.clone() });
+                        }
+                    }
+                }
             }
             Cmd::SharedChanged { shared } => {
                 self.row.shared = shared;
@@ -684,8 +751,14 @@ impl Actor {
     }
 
     async fn join(&mut self, info: JoinInfo, out: mpsc::Sender<ServerMsg>) -> Result<u64, String> {
-        if self.row.banned.contains(&info.client_id) {
-            return Err(BANNED.into());
+        let uid = info.discord.as_ref().map(|(uid, _)| *uid);
+        let owner = uid.is_some_and(|u| u == self.row.owner_id && u != 0)
+            || (self.row.owner_guest.is_some() && self.row.owner_guest == info.guest_key);
+        let admin = uid == Some(crate::auth::session::ADMIN_ID);
+        if !owner && !admin
+            && let Some(b) = self.bans.iter().find(|b| b.client_id == info.client_id || (b.discord_id.is_some() && b.discord_id == uid))
+        {
+            return Err(if b.reason.is_empty() { BANNED.into() } else { format!("{BANNED} Grund: {}", b.reason) });
         }
         let taken: Vec<&str> = self.members.values().map(|m| m.name.as_str()).collect();
         let name = dedupe_name(&info.name, &taken);
@@ -693,7 +766,6 @@ impl Actor {
         let id = self.next_member;
         let sid = random_token();
         let (token, exp) = self.sign_token(&sid);
-        let owner = info.discord.as_ref().is_some_and(|(uid, _)| *uid == self.row.owner_id);
         let avatar = info
             .discord
             .as_ref()
@@ -704,7 +776,8 @@ impl Actor {
             avatar,
             client_id: info.client_id,
             discord: info.discord.is_some(),
-            admin: info.discord.as_ref().is_some_and(|(uid, _)| *uid == crate::auth::session::ADMIN_ID),
+            discord_id: uid,
+            admin,
             owner,
             sid,
             exp,
@@ -737,6 +810,8 @@ impl Actor {
             media: self.media_entries(),
             segments: self.room_segments(),
             invite: owner.then(|| self.invite_url()),
+            bans: (owner || admin).then(|| self.ban_list()),
+            join_code: (owner || admin).then(|| self.row.join_code.clone()),
         };
         self.send_to(id, welcome);
         for m in self.members.values().filter(|m| m.id != id) {
@@ -942,7 +1017,20 @@ impl Actor {
                     return;
                 }
                 let avatar = member.avatar.clone();
-                self.push_chat(name, avatar, text);
+                self.push_chat(name, avatar, text, None);
+            }
+            ClientMsg::Gif { slug, url, width, height } => {
+                let Some(gif) = Gif::checked(slug, url, width, height) else {
+                    self.error(id, "Dieses GIF geht nicht");
+                    return;
+                };
+                let Some(member) = self.members.get_mut(&id) else { return };
+                if !member.chat_limit.check(Instant::now()) {
+                    self.error(id, "Nicht so schnell!");
+                    return;
+                }
+                let avatar = member.avatar.clone();
+                self.push_chat(name, avatar, String::new(), Some(gif));
             }
             ClientMsg::Rename { name: new } => match validate_name(&new) {
                 Err(e) => self.error(id, &e.to_string()),
@@ -984,37 +1072,56 @@ impl Actor {
                     self.deps.media.cancel_download(&v);
                 }
             }
-            ClientMsg::Kick { member, relink } => {
-                if !self.members.get(&id).is_some_and(|m| m.owner) {
+            ClientMsg::Kick { member, reason, ban } => {
+                if !self.is_moderator(id) {
                     self.error(id, "Nur der Raumbesitzer darf das");
                     return;
                 }
-                if member == id {
+                if member == id || self.is_moderator(member) {
                     return;
                 }
                 let Some(target) = self.members.remove(&member) else { return };
-                let _ = target.out.try_send(ServerMsg::Kicked);
+                let reason = clean_reason(&reason);
+                let _ = target.out.try_send(ServerMsg::Kicked { reason: (!reason.is_empty()).then(|| reason.clone()), banned: ban });
                 self.deps.access.revoke(&target.sid, target.exp);
                 self.online.store(self.members.len(), Ordering::SeqCst);
-                if relink {
-                    let token = random_token();
-                    let rid = self.row.id;
-                    let t = token.clone();
-                    let _ = self.deps.db.call(move |c| q::set_invite_token(c, rid, &t)).await;
-                    self.row.invite_token = token;
-                    self.row.banned = vec![target.client_id.clone()];
-                } else if !self.row.banned.contains(&target.client_id) {
-                    self.row.banned.push(target.client_id.clone());
+                if ban {
+                    let (rid, did, cid, tname, r, now) =
+                        (self.row.id, target.discord_id, target.client_id.clone(), target.name.clone(), reason.clone(), now_unix() as i64);
+                    match self.deps.db.call(move |c| q::add_ban(c, rid, did, &cid, &tname, &r, now)).await {
+                        Ok(ban_id) => self.bans.push(BanRow {
+                            id: ban_id,
+                            discord_id: target.discord_id,
+                            client_id: target.client_id.clone(),
+                            name: target.name.clone(),
+                            reason: reason.clone(),
+                            created_at: now,
+                        }),
+                        Err(e) => tracing::warn!("Bann speichern: {e:#}"),
+                    }
+                    self.send_bans();
                 }
-                let rid = self.row.id;
-                let banned = self.row.banned.clone();
-                let _ = self.deps.db.call(move |c| q::set_banned(c, rid, &banned)).await;
                 self.broadcast_members();
-                self.system(format!("{} wurde aus dem Raum entfernt", target.name));
-                if relink {
-                    self.broadcast(ServerMsg::Invite { url: self.invite_url() });
+                let verb = if ban { "gebannt" } else { "aus dem Raum entfernt" };
+                match reason.is_empty() {
+                    true => self.system(format!("{} wurde {verb}", target.name)),
+                    false => self.system(format!("{} wurde {verb} ({reason})", target.name)),
                 }
                 self.maybe_start();
+            }
+            ClientMsg::Unban { ban } => {
+                if !self.is_moderator(id) {
+                    self.error(id, "Nur der Raumbesitzer darf das");
+                    return;
+                }
+                let rid = self.row.id;
+                if let Ok(true) = self.deps.db.call(move |c| q::remove_ban(c, rid, ban)).await
+                    && let Some(pos) = self.bans.iter().position(|b| b.id == ban)
+                {
+                    let b = self.bans.remove(pos);
+                    self.send_bans();
+                    self.system(format!("Bann für {} aufgehoben", if b.name.is_empty() { "jemanden" } else { &b.name }));
+                }
             }
             ClientMsg::SetCategories { categories } => {
                 if !self.members.get(&id).is_some_and(|m| m.owner) {

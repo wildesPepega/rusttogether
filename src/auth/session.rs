@@ -12,6 +12,8 @@ use crate::util::now_unix;
 
 pub const SESSION_COOKIE: &str = "rt_session";
 pub const OAUTH_COOKIE: &str = "rt_oauth";
+/// Browser key of people who create rooms without Discord login.
+pub const GUEST_COOKIE: &str = "rt_guest";
 pub const SESSION_DAYS: i64 = 30;
 const ROLE_RECHECK_SECS: i64 = 600;
 
@@ -43,7 +45,8 @@ pub const ADMIN_ID: u64 = 479277901171392532;
 /// on the admin page, or the Discord role. Changes to any list apply immediately.
 pub fn effective_can_create(st: &AppState, s: &SessionRow) -> bool {
     let cfg = &st.cfg;
-    s.discord_id == ADMIN_ID
+    st.live.room_creation() != crate::settings::RoomCreation::Watchmasters
+        || s.discord_id == ADMIN_ID
         || st.live.is_listed_watchmaster(s.discord_id)
         || can_create(&cfg.discord, s.discord_id, None)
         || (uses_roles(&cfg.discord) && s.can_create)
@@ -95,6 +98,11 @@ pub async fn session_from_headers(st: &AppState, headers: &HeaderMap) -> Option<
 /// Discord identity for a WebSocket join: (user id, display name, avatar hash).
 pub async fn discord_identity(st: &AppState, headers: &HeaderMap) -> Option<DiscordIdentity> {
     session_from_headers(st, headers).await.map(|s| (s.discord_id, s.name, s.avatar))
+}
+
+/// The guest owner key from the cookie, if it has the right shape.
+pub fn guest_key(headers: &HeaderMap) -> Option<String> {
+    cookie(headers, GUEST_COOKIE).filter(|k| k.len() == 22 && k.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
 pub fn json_error(status: StatusCode, message: &str) -> Response {

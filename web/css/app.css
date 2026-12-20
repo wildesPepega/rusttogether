@@ -170,7 +170,7 @@ button.mini {
 button.mini:active:not(:disabled) { transform: translateY(2px); }
 
 /* Preserve the rounded ends of the Three.js mesh when the label gets wider. */
-:is(button, .button):where(:not(.link, .menu *, .picker-grid *, .react-btn)) {
+:is(button, .button):where(:not(.link, .menu *, .picker-grid *, .gif-grid *, .timecode, .react-btn)) {
   position: relative; isolation: isolate;
   --surface: var(--cap-up);
   &::before {
@@ -457,6 +457,41 @@ dialog.admin-modal {
 }
 .picker-grid button:hover:not(:disabled) { border-color: var(--ink); background: var(--note-mint); box-shadow: none; transform: none; }
 .picker-grid img { max-width: 40px; max-height: 32px; }
+/* chat: clickable video times, GIFs */
+button.timecode {
+  min-height: 0; padding: 0 .3rem; border: var(--line-thin); border-radius: 6px; box-shadow: none;
+  background: var(--note-mint); color: inherit; font: inherit; font-variant-numeric: tabular-nums; cursor: pointer;
+}
+button.timecode:hover { background: var(--note-green); transform: none; }
+.chat-gif { display: block; max-width: min(100%, 240px); height: auto; margin-top: .2rem; border-radius: 10px; border: var(--line-thin); }
+.gif-picker { max-height: 380px; }
+.gif-grid { overflow-y: auto; columns: 3 90px; column-gap: .3rem; }
+.gif-grid button {
+  display: block; width: 100%; min-height: 0; margin: 0 0 .3rem; padding: 0; border: 2px solid transparent;
+  border-radius: 8px; box-shadow: none; background: transparent; break-inside: avoid; cursor: pointer;
+}
+.gif-grid button:hover { border-color: var(--ink); transform: none; }
+.gif-grid img { display: block; width: 100%; height: auto; border-radius: 6px; }
+.gif-grid > p { column-span: all; margin: .3rem 0; }
+.gif-picker > button { align-self: center; margin-top: .3rem; }
+.gif-credit { margin: .4rem 0 0; text-align: right; }
+.gif-credit button.link { font-size: inherit; }
+/* rooms: join codes, bans, privacy */
+.join-code { font: 700 1.1rem ui-monospace, SFMono-Regular, Menlo, monospace; letter-spacing: .18em; padding: .1rem .5rem; border: var(--line-thin); border-radius: 8px; background: var(--paper); }
+.code-row { align-items: center; }
+.code-input { text-transform: uppercase; letter-spacing: .15em; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.code-input::placeholder { text-transform: none; letter-spacing: normal; font-family: inherit; }
+ul.bans { list-style: none; margin: 0; padding: 0; }
+ul.bans li { display: flex; align-items: center; justify-content: space-between; gap: .6rem; padding: .45rem 0; }
+ul.bans li + li { border-top: 1px dashed var(--soft); }
+dialog.kick form { display: flex; flex-direction: column; gap: .5rem; }
+dialog.privacy { width: min(620px, 94vw); max-height: 86vh; overflow-y: auto; }
+dialog.privacy h3 { margin: 1rem 0 .3rem; font-size: 1.05rem; }
+dialog.privacy ul { margin: 0; padding-left: 1.2rem; color: var(--soft); line-height: 1.5; }
+dialog.privacy .row { margin-top: 1.2rem; }
+.join-stack { margin-top: 2rem; }
+.pbtn.active { background: rgba(255, 255, 255, .22); }
+.player video::cue { color: #fff; background: rgba(0, 0, 0, .72); }
 .c0 { color: var(--c0); } .c1 { color: var(--c1); } .c2 { color: var(--c2); } .c3 { color: var(--c3); } .c4 { color: var(--c4); }
 .c5 { color: var(--c5); } .c6 { color: var(--c6); } .c7 { color: var(--c7); } .c8 { color: var(--c8); } .c9 { color: var(--c9); }
 

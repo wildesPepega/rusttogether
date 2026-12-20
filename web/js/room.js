@@ -4,10 +4,11 @@ import { Player, pickCodecs, CATEGORY_NAMES } from './player.js';
 import { icon } from './icons.js';
 import { openAdmin } from './admin.js';
 import { requestSignal } from './connection.js';
-import { tokenize, stackZeroWidth, completeEmote, nameColor } from './chat.js';
+import { tokenize, stackZeroWidth, completeEmote, nameColor, splitTimes } from './chat.js';
+import { buildGifPicker } from './gifs.js';
 import { isLink, formatViews, waitingText, guestAvatar, SearchQueue, Seen } from './ui.js';
 
-const BAN_MESSAGE = 'Du wurdest aus diesem Raum entfernt.';
+const BAN_MESSAGE = 'Du wurdest aus diesem Raum gebannt.';
 const RECONNECT_DELAYS = [1, 2, 4];
 const ALL_CATEGORIES = Object.keys(CATEGORY_NAMES);
 const STATE_LABELS = { loading: 'lädt', ready: 'bereit', playing: 'schaut', buffering: 'puffert' };
@@ -38,6 +39,12 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     attempt: 0,
     you: null,
     owner: false,
+    /** Owner or admin: may kick, ban and unban. */
+    moderator: false,
+    bans: [],
+    joinCode: '',
+    passwordNeeded: false,
+    klipyKey: null,
     name: '',
     room: null,
     members: [],
@@ -94,6 +101,10 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       sessionStorage.setItem('rt_tab_id', id);
     }
     return id;
+  }
+
+  function passwordKey() {
+    return `rt_pw_${st.token}`;
   }
 
   function serverNow() {
@@ -188,11 +199,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         } catch (e) { toast(e.message, { kind: 'error' }); }
       },
     }, icon('dice'));
+    const pw = st.passwordNeeded && !sessionStorage.getItem(passwordKey()) ? passwordField('gate-pw') : null;
     const form = el('form', { class: 'gate' },
       el('p', { class: 'muted' }, 'Du wurdest eingeladen in'),
       el('h1', {}, st.roomName ? `„${st.roomName}“` : 'Raum beitreten'),
       el('label', { for: 'gate-name' }, 'Wie sollen dich die anderen nennen?'),
       el('div', { class: 'gate-name' }, preview, input, dice),
+      pw ? el('label', { for: 'gate-pw' }, icon('lock'), ' Passwort des Raums') : null,
+      pw,
       error ? el('p', { class: 'error' }, error) : null,
       el('button', { class: 'primary big wide', type: 'submit' }, icon('door'), 'Beitreten'),
       el('p', { class: 'muted small' }, 'Kein Konto nötig. Dieser Browser merkt sich deinen Namen.'),
@@ -209,6 +223,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       if (form.inert) return;
       form.inert = true;
       localStorage.setItem('rt_name', input.value.trim());
+      if (pw) sessionStorage.setItem(passwordKey(), pw.value);
       changeScene(() => {
         clear(app).append(el('p', { class: 'muted center', role: 'status' }, 'Verbinde mit dem Raum…'));
         return connect();
@@ -218,6 +233,34 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       el('section', { class: 'note mint tilt-l' },
         el('span', { class: 'doodle' }, icon('popcorn')),
         form)));
+    input.focus();
+  }
+
+  function passwordField(id) {
+    return el('input', { id, type: 'password', name: 'password', maxlength: 100, autocomplete: 'current-password', required: true });
+  }
+
+  function passwordGate(error) {
+    connection.socket(null);
+    const input = passwordField('gate-password');
+    const form = el('form', { class: 'gate' },
+      el('span', { class: 'doodle' }, icon('lock')),
+      el('h1', {}, st.roomName ? `„${st.roomName}“` : 'Raum beitreten'),
+      el('label', { for: 'gate-password' }, 'Dieser Raum hat ein Passwort'),
+      input,
+      error ? el('p', { class: 'error' }, error) : null,
+      el('button', { class: 'primary big wide', type: 'submit' }, icon('door'), 'Beitreten'));
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      if (form.inert) return;
+      form.inert = true;
+      sessionStorage.setItem(passwordKey(), input.value);
+      changeScene(() => {
+        clear(app).append(el('p', { class: 'muted center', role: 'status' }, 'Verbinde mit dem Raum…'));
+        return connect();
+      });
+    });
+    clear(app).append(pageShell(el('section', { class: 'note mint tilt-l' }, form)));
     input.focus();
   }
 
@@ -243,13 +286,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         name: st.me && st.me.logged_in ? null : localStorage.getItem('rt_name'),
         client_id: clientId(),
         tab_id: tabId(),
+        password: sessionStorage.getItem(passwordKey()),
       }));
     };
     ws.onmessage = (ev) => {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       handle(msg);
-      if (st.fatal || (msg.t === 'error' && !st.welcomed)) {
+      if (st.fatal || (!st.welcomed && (msg.t === 'error' || msg.t === 'password_required'))) {
         clearTimeout(socketTimeout);
         ready();
       }
@@ -371,7 +415,10 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         st.invite = m.url;
         try {
           const u = new URL(m.url);
+          const pw = sessionStorage.getItem(passwordKey());
+          sessionStorage.removeItem(passwordKey());
           st.token = u.pathname.split('/').filter(Boolean).pop();
+          if (pw) sessionStorage.setItem(passwordKey(), pw);
           history.replaceState(null, '', u.pathname);
         } catch { /* keep old */ }
         renderSettings();
@@ -383,11 +430,28 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         if (!(st.me && st.me.logged_in)) localStorage.setItem('rt_name', m.name);
         renderMembers();
         return;
-      case 'kicked': return fatal('Du wurdest aus dem Raum entfernt.', null);
+      case 'kicked':
+        return fatal(m.banned ? BAN_MESSAGE : 'Du wurdest aus dem Raum entfernt.', m.reason ? `Grund: ${m.reason}` : null);
+      case 'password_required': {
+        st.ws.onclose = null;
+        st.ws.close();
+        sessionStorage.removeItem(passwordKey());
+        return passwordGate(m.wrong ? 'Das Passwort stimmt nicht.' : null);
+      }
+      case 'bans': st.bans = m.bans; renderSettings(); return;
+      case 'join_code': st.joinCode = m.code; renderSettings(); return;
       case 'deleted': return fatal('Dieser Raum wurde gelöscht.', null);
       case 'error':
         if (!st.welcomed) {
-          if (m.message === BAN_MESSAGE) return fatal(BAN_MESSAGE, null);
+          if (m.message.startsWith(BAN_MESSAGE)) {
+            const reason = m.message.slice(BAN_MESSAGE.length).trim();
+            return fatal(BAN_MESSAGE, reason || null);
+          }
+          if (m.message.startsWith('Zu viele falsche Passwörter')) {
+            st.ws.onclose = null;
+            st.ws.close();
+            return passwordGate(m.message);
+          }
           st.fatal = false;
           st.ws.onclose = null;
           st.ws.close();
@@ -405,6 +469,9 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     st.attempt = 0;
     st.you = m.you;
     st.owner = m.owner;
+    st.moderator = m.owner || Array.isArray(m.bans);
+    st.bans = m.bans || [];
+    st.joinCode = m.join_code || '';
     st.name = m.name;
     st.room = m.room;
     st.members = m.members;
@@ -572,7 +639,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     const out = [];
     for (const part of stackZeroWidth(tokenize(text, st.emotes))) {
       if (part.t === 'text') {
-        out.push(document.createTextNode(part.v));
+        for (const bit of splitTimes(part.v)) {
+          if (bit.t === 'time' && st.current) {
+            out.push(el('button', {
+              type: 'button', class: 'timecode', title: `Zu ${bit.v} springen`,
+              onclick: () => send({ t: 'seek', pos: bit.sec }),
+            }, bit.v));
+          } else out.push(document.createTextNode(bit.v));
+        }
       } else if (part.t === 'stack') {
         out.push(el('span', { class: 'emote-stack' }, emoteImg(part.base, false), ...part.over.map((p) => emoteImg(p, true))));
       } else {
@@ -590,7 +664,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         el('div', { class: 'msg-header' },
           el('span', { class: `who c${nameColor(line.from || '')}` }, line.from),
           el('span', { class: 'ts' }, time)),
-        richText(line.text)));
+        line.gif ? gifImage(line.gif) : richText(line.text)));
+  }
+
+  function gifImage(g) {
+    return el('img', {
+      class: 'chat-gif', src: g.url, width: g.width, height: g.height, alt: 'GIF', title: 'GIF über KLIPY',
+      loading: 'lazy', referrerpolicy: 'no-referrer',
+    });
   }
 
   function renderChat() {
@@ -714,8 +795,11 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     ui.chatInput = el('input', { name: 'chat', maxlength: 500, placeholder: 'Nachricht…', title: 'Tab ergänzt Emote-Namen', autocomplete: 'off', 'aria-label': 'Nachricht' });
     ui.chatInput.addEventListener('keydown', onChatKey);
     const picker = buildPicker(ui.chatInput);
+    const gifs = st.klipyKey ? buildGifPicker(st.klipyKey, (g) => send({ t: 'gif', ...g })) : null;
+    if (gifs) gifs.onOpen = () => picker.picker.classList.add('hidden');
     const chatForm = el('form', { class: 'chat-form' },
-      el('button', { type: 'button', class: 'round', title: 'Emotes', 'aria-label': 'Emotes', onclick: picker.toggle }, icon('smiley')),
+      el('button', { type: 'button', class: 'round', title: 'Emotes', 'aria-label': 'Emotes', onclick: () => { gifs?.close(); picker.toggle(); } }, icon('smiley')),
+      gifs ? el('button', { type: 'button', class: 'round', title: 'GIFs', 'aria-label': 'GIFs', onclick: gifs.toggle }, icon('gif')) : null,
       ui.chatInput,
       el('button', { type: 'submit', class: 'round primary', title: 'Senden', 'aria-label': 'Senden' }, icon('send')));
     chatForm.addEventListener('submit', (ev) => {
@@ -746,7 +830,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     ui.tabs = el('nav', { class: 'tabs', role: 'tablist' }, TABS.map(tabButton));
     ui.panels = el('div', { class: 'panels' },
       el('div', { dataset: { panel: 'queue' } }, ui.queueList),
-      el('div', { class: 'chat-panel', dataset: { panel: 'chat' } }, ui.chatList, picker.picker, chatForm),
+      el('div', { class: 'chat-panel', dataset: { panel: 'chat' } }, ui.chatList, picker.picker, gifs ? gifs.picker : null, chatForm),
       el('div', { dataset: { panel: 'log' } }, ui.logList),
       el('div', { dataset: { panel: 'members' } }, renameForm, discordHint(), ui.memberList),
       el('div', { dataset: { panel: 'history' } }, ui.historyList));
@@ -825,7 +909,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     st.ui.title.textContent = name;
     st.ui.title.title = name;
     document.title = `${name} – rusttogether`;
-    st.ui.settingsBtn.classList.toggle('hidden', !st.owner);
+    st.ui.settingsBtn.classList.toggle('hidden', !st.moderator);
   }
 
   function renderTabLabels() {
@@ -976,8 +1060,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         st.current && m.state ? el('span', { class: `state state-${m.state}` },
           STATE_ICONS[m.state] ? icon(STATE_ICONS[m.state], m.state === 'loading' || m.state === 'buffering' ? 'spin' : '') : null,
           STATE_LABELS[m.state] || m.state) : null,
-        st.owner && m.id !== st.you
-          ? el('button', { class: 'mini danger', title: 'Rauswerfen', 'aria-label': `${m.name} rauswerfen`, onclick: () => openKick(m) }, icon('kick')) : null));
+        st.moderator && m.id !== st.you && !m.owner && !m.admin
+          ? el('button', { class: 'mini danger', title: 'Rauswerfen oder bannen', 'aria-label': `${m.name} rauswerfen`, onclick: () => openKick(m) }, icon('kick')) : null));
     }
     renderTabLabels();
   }
@@ -998,22 +1082,43 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
 
   function openKick(m) {
     const d = st.ui.kickDialog;
-    clear(d).append(
+    const reason = el('input', { id: 'kick-reason', maxlength: 200, autocomplete: 'off', placeholder: 'Optional' });
+    const ban = el('input', { type: 'checkbox' });
+    const go = el('button', { class: 'danger', type: 'submit' }, icon('kick'), 'Rauswerfen');
+    ban.addEventListener('change', () => {
+      clear(go).append(icon(ban.checked ? 'ban' : 'kick'), ban.checked ? 'Bannen' : 'Rauswerfen');
+    });
+    const form = el('form', { method: 'dialog' },
       el('h2', {}, `${m.name} rauswerfen?`),
-      el('p', { class: 'muted' }, 'Mit „Link erneuern“ wird der Einladungslink ausgetauscht. Alle, die gerade im Raum sind, bekommen den neuen Link automatisch.'),
+      el('label', { for: 'kick-reason' }, 'Grund'),
+      reason,
+      el('p', { class: 'muted small' }, `${m.name} sieht den Grund.`),
+      el('label', { class: 'check top' }, ban,
+        el('span', {}, 'Bannen',
+          el('small', { class: 'muted block' }, 'Kommt mit diesem Browser und diesem Discord-Konto nicht wieder rein, bis du den Bann in den Raumeinstellungen aufhebst.'))),
       el('div', { class: 'row end' },
-        el('button', { class: 'ghost', onclick: () => closeDialog(d) }, 'Abbrechen'),
-        el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: false }); closeDialog(d); } }, icon('kick'), 'Rauswerfen'),
-        el('button', { class: 'danger', onclick: () => { send({ t: 'kick', member: m.id, relink: true }); closeDialog(d); } }, icon('link'), 'Rauswerfen und Link erneuern')));
+        el('button', { class: 'ghost', type: 'button', onclick: () => closeDialog(d) }, 'Abbrechen'),
+        go));
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      send({ t: 'kick', member: m.id, reason: reason.value.trim(), ban: ban.checked });
+      closeDialog(d);
+    });
+    clear(d).append(form);
     d.showModal();
+    reason.focus();
   }
 
-  function sharedToggle() {
-    const cb = el('input', { type: 'checkbox', checked: !!st.room.shared });
+  async function patchRoom(body) {
+    await api(`api/rooms/${st.room.id}`, { method: 'PATCH', body });
+  }
+
+  function roomToggle(key, title, hint) {
+    const cb = el('input', { type: 'checkbox', checked: !!st.room[key] });
     cb.addEventListener('change', async () => {
       cb.disabled = true;
       try {
-        await api(`api/rooms/${st.room.id}`, { method: 'PATCH', body: { shared: cb.checked } });
+        await patchRoom({ [key]: cb.checked });
       } catch (e) {
         cb.checked = !cb.checked;
         toast(e.message, { kind: 'error' });
@@ -1021,14 +1126,80 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         cb.disabled = false;
       }
     });
-    return el('label', { class: 'check top' }, cb,
-      el('span', {}, 'Für alle WatchMaster sichtbar',
-        el('small', { class: 'muted block' }, 'Andere WatchMaster sehen den Raum dann auf ihrer Startseite und können über den Link beitreten. Verwalten kannst nur du ihn.')));
+    return el('label', { class: 'check top' }, cb, el('span', {}, title, el('small', { class: 'muted block' }, hint)));
+  }
+
+  function passwordSection() {
+    const input = el('input', { type: 'password', maxlength: 100, autocomplete: 'new-password', 'aria-label': 'Neues Passwort',
+      placeholder: st.room.password ? 'Neues Passwort' : 'Passwort' });
+    const save = async (password) => {
+      try {
+        await patchRoom({ password });
+        input.value = '';
+        toast(password ? 'Passwort gespeichert' : 'Passwort entfernt');
+      } catch (e) { toast(e.message, { kind: 'error' }); }
+    };
+    const form = el('form', { class: 'row' }, input,
+      el('button', { type: 'submit', class: 'small' }, icon('key'), 'Speichern'));
+    form.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      if (input.value) save(input.value);
+    });
+    return [
+      el('p', { class: 'muted small' }, st.room.password
+        ? 'Dieser Raum hat ein Passwort. Wer beitritt, muss es eingeben. Du selbst nicht.'
+        : 'Ohne Passwort reicht der Link oder der Joincode.'),
+      form,
+      st.room.password ? el('p', {}, el('button', { class: 'small ghost', onclick: () => save('') }, icon('trash'), 'Passwort entfernen')) : null,
+    ];
+  }
+
+  function joinCodeSection() {
+    return [
+      el('p', { class: 'muted small' }, 'Mit diesem Code kommt man auf der Startseite in den Raum, auch ohne Link.'),
+      el('div', { class: 'row' },
+        el('code', { class: 'join-code' }, st.joinCode || '…'),
+        el('button', { class: 'round', title: 'Kopieren', 'aria-label': 'Joincode kopieren',
+          onclick: async () => toast(await copyText(st.joinCode) ? 'Code kopiert' : 'Kopieren fehlgeschlagen') }, icon('copy')),
+        el('button', { class: 'small', onclick: async () => {
+          try {
+            const r = await api(`api/rooms/${st.room.id}/code`, { method: 'POST' });
+            st.joinCode = r.join_code;
+            renderSettings();
+          } catch (e) { toast(e.message, { kind: 'error' }); }
+        } }, icon('sync'), 'Code erneuern')),
+    ];
+  }
+
+  function banSection() {
+    if (!st.bans.length) return [el('p', { class: 'muted small' }, 'Niemand ist gebannt.')];
+    return [el('ul', { class: 'bans' }, st.bans.map((b) => el('li', {},
+      el('div', {},
+        el('strong', {}, b.name),
+        b.discord ? el('span', { class: 'muted small' }, ' · Discord') : null,
+        el('div', { class: 'muted small' },
+          new Date(b.at * 1000).toLocaleDateString('de-DE'), b.reason ? ` · ${b.reason}` : '')),
+      el('button', { class: 'small', onclick: () => send({ t: 'unban', ban: b.id }) }, icon('undo'), 'Entbannen'))))];
+  }
+
+  function sharedToggle() {
+    return roomToggle('shared', 'Für alle WatchMaster sichtbar',
+      'Andere WatchMaster sehen den Raum dann auf ihrer Startseite und können über den Link beitreten. Verwalten kannst nur du ihn.');
   }
 
   function renderSettings() {
-    if (!st.ui || !st.owner || !st.room) return;
+    if (!st.ui || !st.moderator || !st.room) return;
     const d = st.ui.dialog;
+    if (!st.owner) {
+      // admins in someone else's room: only the bans
+      const wasOpen = d.open;
+      clear(d).append(
+        el('h2', {}, 'Gebannt'),
+        ...banSection(),
+        el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: () => closeDialog(d) }, icon('check'), 'Fertig')));
+      if (wasOpen && !d.open) d.showModal();
+      return;
+    }
     const cats = new Set(st.room.categories);
     const boxes = ALL_CATEGORIES.map((c) => {
       const cb = el('input', { type: 'checkbox', value: c, checked: cats.has(c) });
@@ -1061,8 +1232,16 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
           } catch (e) { toast(e.message, { kind: 'error' }); }
         },
       }, icon('link'), 'Link erneuern')),
+      el('h3', {}, 'Joincode'),
+      ...joinCodeSection(),
       el('h3', {}, 'Sichtbarkeit'),
+      roomToggle('listed', 'In der öffentlichen Raumliste zeigen',
+        'Alle sehen den Raum dann auf der Startseite und können beitreten. Mit Passwort brauchen sie zusätzlich das Passwort.'),
       sharedToggle(),
+      el('h3', {}, 'Passwort'),
+      ...passwordSection(),
+      el('h3', {}, 'Gebannt'),
+      ...banSection(),
       el('h3', {}, 'SponsorBlock: automatisch überspringen'),
       el('div', { class: 'checks' }, boxes),
       el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: () => closeDialog(d) }, icon('check'), 'Fertig')));
@@ -1143,7 +1322,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     const q = () => `t=${encodeURIComponent(st.mediaToken)}`;
     try {
       const x = await api(`media/${video}/extras?${q()}`);
-      if (st.player) st.player.setExtras(video, x, (n) => `media/${video}/sb/${n}?${q()}`);
+      if (st.player) st.player.setExtras(video, x, (n) => `media/${video}/sb/${n}?${q()}`, (lang) => `media/${video}/subs/${lang}?${q()}`);
     } catch { /* nothing to show */ }
   }
 
@@ -1239,6 +1418,9 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       case 'f':
         p.toggleFullscreen();
         break;
+      case 'p':
+        p.togglePip();
+        break;
       case 'm':
         p.toggleMute();
         break;
@@ -1253,6 +1435,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       const info = await connection.read(`api/join/${encodeURIComponent(st.token)}`);
       if (signal.aborted) return;
       st.roomName = info.room_name;
+      st.passwordNeeded = !!info.password;
+      st.klipyKey = info.klipy_key || null;
     } catch (e) {
       if (e.status === 404) {
         fatal('Raum nicht gefunden', 'Diesen Raum gibt es nicht (mehr). Frag nach einem neuen Link.');

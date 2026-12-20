@@ -39,6 +39,17 @@ pub struct VideoInfo {
     pub expires_at: u64,
     pub chapters: Vec<Chapter>,
     pub storyboard: Option<Storyboard>,
+    pub subtitles: Vec<Subtitle>,
+}
+
+/// A subtitle track as WebVTT. `url` is signed and stays on the server.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Subtitle {
+    pub lang: String,
+    pub name: String,
+    /// YouTube's automatic captions (only in the spoken language).
+    pub auto: bool,
+    pub url: String,
 }
 
 /// A chapter from the video description, in seconds.
@@ -117,6 +128,55 @@ struct RawInfo {
     #[serde(default)]
     formats: Vec<RawFormat>,
     chapters: Option<Vec<RawChapter>>,
+    subtitles: Option<std::collections::BTreeMap<String, Vec<RawSub>>>,
+    automatic_captions: Option<std::collections::BTreeMap<String, Vec<RawSub>>>,
+}
+
+#[derive(Deserialize)]
+struct RawSub {
+    ext: Option<String>,
+    url: Option<String>,
+    name: Option<String>,
+}
+
+fn valid_lang(l: &str) -> bool {
+    (1..=20).contains(&l.len()) && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// The WebVTT url of a track, only from YouTube's own hosts.
+fn vtt_url(formats: &[RawSub]) -> Option<(String, Option<String>)> {
+    let f = formats.iter().find(|f| f.ext.as_deref() == Some("vtt"))?;
+    let url = f.url.clone()?;
+    let host = url::Url::parse(&url).ok().filter(|u| u.scheme() == "https")?.host_str()?.to_string();
+    (host == "youtube.com" || host.ends_with(".youtube.com")).then(|| (url, f.name.clone()))
+}
+
+/// Real subtitles in every language (at most 30), plus automatic captions in the spoken language.
+/// Automatic translations are left out: YouTube answers them with 429.
+fn subtitles(manual: Option<&std::collections::BTreeMap<String, Vec<RawSub>>>, auto: Option<&std::collections::BTreeMap<String, Vec<RawSub>>>) -> Vec<Subtitle> {
+    let clean = |n: Option<String>, lang: &str| {
+        let n: String = n.unwrap_or_default().chars().filter(|c| !c.is_control()).take(60).collect();
+        if n.trim().is_empty() { lang.to_string() } else { n.trim().to_string() }
+    };
+    let mut out: Vec<Subtitle> = Vec::new();
+    for (lang, formats) in manual.into_iter().flatten() {
+        if lang == "live_chat" || !valid_lang(lang) || out.len() >= 30 {
+            continue;
+        }
+        if let Some((url, name)) = vtt_url(formats) {
+            out.push(Subtitle { lang: lang.clone(), name: clean(name, lang), auto: false, url });
+        }
+    }
+    for (key, formats) in auto.into_iter().flatten() {
+        let Some(lang) = key.strip_suffix("-orig") else { continue };
+        if !valid_lang(lang) || out.iter().any(|s| s.lang == lang) {
+            continue;
+        }
+        if let Some((url, name)) = vtt_url(formats) {
+            out.push(Subtitle { lang: lang.to_string(), name: clean(name, lang), auto: true, url });
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -299,6 +359,7 @@ pub fn parse_info_json(json: &str, max_height: u32) -> Result<VideoInfo, YtdlpEr
         expires_at,
         chapters: chapters(raw.chapters.as_ref()),
         storyboard: pick_storyboard(&raw.formats),
+        subtitles: subtitles(raw.subtitles.as_ref(), raw.automatic_captions.as_ref()),
     })
 }
 
@@ -535,6 +596,35 @@ mod tests {
         assert_eq!(f("140").codecs, "mp4a.40.2");
         assert!(f("140").bandwidth > 120_000 && f("140").bandwidth < 140_000);
         assert_eq!(info.expires_at, 1797743330);
+    }
+
+    #[test]
+    fn subtitles_parsed() {
+        let base = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ytdlp_info.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&base).unwrap();
+        let track = |lang: &str, host: &str| {
+            serde_json::json!([
+                {"ext": "json3", "url": format!("https://{host}/api/timedtext?lang={lang}&fmt=json3"), "name": "x"},
+                {"ext": "vtt", "url": format!("https://{host}/api/timedtext?lang={lang}&fmt=vtt"), "name": format!("Name {lang}")}
+            ])
+        };
+        v["subtitles"] = serde_json::json!({
+            "de": track("de", "www.youtube.com"),
+            "en": track("en", "www.youtube.com"),
+            "live_chat": track("live_chat", "www.youtube.com"),
+            "fr": track("fr", "evil.example"),
+            "../x": track("x", "www.youtube.com"),
+        });
+        v["automatic_captions"] = serde_json::json!({
+            "en-orig": track("en", "www.youtube.com"),
+            "de": track("de", "www.youtube.com"),
+            "ja-orig": track("ja", "www.youtube.com"),
+        });
+        let info = parse_info_json(&v.to_string(), 1080).unwrap();
+        let got: Vec<(&str, &str, bool)> = info.subtitles.iter().map(|s| (s.lang.as_str(), s.name.as_str(), s.auto)).collect();
+        // real ones first; automatic only in the original language, translations are not offered
+        assert_eq!(got, vec![("de", "Name de", false), ("en", "Name en", false), ("ja", "Name ja", true)]);
+        assert!(info.subtitles[0].url.ends_with("fmt=vtt"));
     }
 
     #[test]

@@ -22,6 +22,7 @@ pub fn routes() -> Router<AppState> {
         .route("/media/{video}/manifest.mpd", get(manifest))
         .route("/media/{video}/extras", get(extras))
         .route("/media/{video}/sb/{n}", get(storyboard_sheet))
+        .route("/media/{video}/subs/{lang}", get(subtitle))
         .route("/media/{video}/{itag}", get(media))
         .route("/thumb/{video}", get(thumb))
 }
@@ -145,10 +146,11 @@ async fn extras(State(st): State<AppState>, Path(video): Path<String>, Query(q):
                 "interval": b.interval,
                 "sheets": b.sheets.len(),
             })),
+            "subtitles": info.subtitles.iter().map(|s| serde_json::json!({ "lang": s.lang, "name": s.name, "auto": s.auto })).collect::<Vec<_>>(),
         }),
         Err(e) => {
             tracing::debug!(video = %vid, "Kapitel/Vorschau nicht verfügbar: {e}");
-            serde_json::json!({ "chapters": [], "storyboard": null })
+            serde_json::json!({ "chapters": [], "storyboard": null, "subtitles": [] })
         }
     };
     ([(header::CACHE_CONTROL, "private, max-age=600")], axum::Json(body)).into_response()
@@ -194,6 +196,49 @@ async fn storyboard_sheet(
         }
     };
     ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=86400")], bytes).into_response()
+}
+
+/// A subtitle track as WebVTT, fetched from YouTube once and then served from `cache/subs/`.
+async fn subtitle(State(st): State<AppState>, Path((video, lang)): Path<(String, String)>, Query(q): Query<MediaQuery>) -> Response {
+    let (vid, _) = match authorize(&st, &video, q.t.as_deref()) {
+        Ok(x) => x,
+        Err(s) => return s.into_response(),
+    };
+    if lang.is_empty() || lang.len() > 20 || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let path = st.cfg.cache_dir.join("subs").join(format!("{vid}.{lang}.vtt"));
+    let text = match tokio::fs::read(&path).await {
+        Ok(b) => b,
+        Err(_) => {
+            let Some(url) = st.media.resolve(&vid).await.ok().and_then(|i| i.subtitles.iter().find(|s| s.lang == lang).map(|s| s.url.clone()))
+            else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let fetched = async {
+                let resp = st.http.get(&url).timeout(std::time::Duration::from_secs(15)).send().await?;
+                anyhow::ensure!(resp.status().is_success(), "Untertitel: {}", resp.status());
+                let b = resp.bytes().await?;
+                anyhow::ensure!(b.len() <= 4_000_000 && b.starts_with(b"WEBVTT"), "Untertitel: keine WebVTT-Datei");
+                Ok::<_, anyhow::Error>(b.to_vec())
+            }
+            .await;
+            match fetched {
+                Ok(b) => {
+                    if let Some(dir) = path.parent() {
+                        let _ = tokio::fs::create_dir_all(dir).await;
+                    }
+                    let _ = tokio::fs::write(&path, &b).await;
+                    b
+                }
+                Err(e) => {
+                    tracing::debug!(video = %vid, "Untertitel {lang}: {e:#}");
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+            }
+        }
+    };
+    ([(header::CONTENT_TYPE, "text/vtt; charset=utf-8"), (header::CACHE_CONTROL, "private, max-age=86400")], text).into_response()
 }
 
 /// Thumbnails for any video (search hits too) – a valid room token is enough.

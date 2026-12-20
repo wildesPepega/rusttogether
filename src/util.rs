@@ -29,13 +29,23 @@ impl RateLimiter {
         RateLimiter { capacity, per, tokens: capacity as f64, last: None }
     }
 
-    pub fn check(&mut self, now: Instant) -> bool {
+    fn refill(&mut self, now: Instant) {
         if let Some(last) = self.last {
             let elapsed = now.saturating_duration_since(last).as_secs_f64();
             let rate = self.capacity as f64 / self.per.as_secs_f64();
             self.tokens = (self.tokens + elapsed * rate).min(self.capacity as f64);
         }
         self.last = Some(now);
+    }
+
+    /// Whether a `check` would pass, without using anything up.
+    pub fn peek(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        self.tokens >= 1.0
+    }
+
+    pub fn check(&mut self, now: Instant) -> bool {
+        self.refill(now);
         if self.tokens >= 1.0 {
             self.tokens -= 1.0;
             true
@@ -48,6 +58,16 @@ impl RateLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peek_uses_nothing() {
+        let t0 = Instant::now();
+        let mut r = RateLimiter::new(1, Duration::from_secs(10));
+        assert!(r.peek(t0));
+        assert!(r.peek(t0));
+        assert!(r.check(t0));
+        assert!(!r.peek(t0));
+    }
 
     #[test]
     fn rate_limiter_refills() {

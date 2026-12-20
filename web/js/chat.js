@@ -61,3 +61,48 @@ export function nameColor(name) {
   }
   return h % 10;
 }
+
+const TIME_RE = /(?<![\w:])(?:(\d{1,2}):)?(\d{1,2}):(\d{2})(?![\w:])/g;
+
+/** Splits chat text into text and video times like `1:23` or `1:02:03` (clickable in the chat). */
+export function splitTimes(text) {
+  const out = [];
+  let last = 0;
+  for (const m of text.matchAll(TIME_RE)) {
+    const [h, min, sec] = [Number(m[1] || 0), Number(m[2]), Number(m[3])];
+    if (sec >= 60 || (m[1] !== undefined && (min >= 60 || m[2].length !== 2))) continue;
+    if (m.index > last) out.push({ t: 'text', v: text.slice(last, m.index) });
+    out.push({ t: 'time', v: m[0], sec: h * 3600 + min * 60 + sec });
+    last = m.index + m[0].length;
+  }
+  if (last < text.length) out.push({ t: 'text', v: text.slice(last) });
+  return out;
+}
+
+function klipyFile(f) {
+  if (!f || typeof f.url !== 'string' || !(f.width > 0) || !(f.height > 0)) return null;
+  try {
+    const u = new URL(f.url);
+    if (u.protocol !== 'https:' || !(u.hostname === 'klipy.com' || u.hostname.endsWith('.klipy.com'))) return null;
+  } catch { return null; }
+  return { url: f.url, width: Math.round(f.width), height: Math.round(f.height) };
+}
+
+/**
+ * KLIPY search/trending response -> items in KLIPY's order. Items without media (ads) are skipped.
+ * `preview` is shown in the picker, `gif` is what goes into the chat.
+ */
+export function parseKlipy(res) {
+  const page = res && res.data;
+  const list = page && Array.isArray(page.data) ? page.data : [];
+  const items = [];
+  for (const it of list) {
+    const file = it && it.file;
+    if (!file || typeof it.slug !== 'string') continue;
+    const preview = klipyFile(file.sm?.webp) || klipyFile(file.sm?.gif) || klipyFile(file.xs?.gif);
+    const gif = klipyFile(file.md?.gif) || klipyFile(file.sm?.gif) || klipyFile(file.hd?.gif);
+    if (!preview || !gif) continue;
+    items.push({ slug: it.slug, title: typeof it.title === 'string' ? it.title : '', preview, gif: { slug: it.slug, ...gif } });
+  }
+  return { items, hasNext: !!(page && page.has_next) };
+}

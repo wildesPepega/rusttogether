@@ -99,6 +99,8 @@ function watchmasters(data) {
     data.roles ? el('p', { class: 'small muted' }, 'Auch die konfigurierte Discord-Rolle erlaubt das Erstellen von Räumen.') : null);
 }
 
+const CLEANUP_KEYS = ['cache_ttl_minutes', 'room_idle_days'];
+
 function cleanup({ settings, limits, rooms }) {
   const field = (key, title, unit, hint) => el('label', {}, title,
     el('span', { class: 'row' }, el('input', { type: 'number', name: key, required: true,
@@ -114,7 +116,7 @@ function cleanup({ settings, limits, rooms }) {
   form.addEventListener('submit', async (event) => {
     event.preventDefault();
     const body = {};
-    for (const key of Object.keys(settings)) {
+    for (const key of CLEANUP_KEYS) {
       const value = form.elements[key].valueAsNumber;
       if (value !== settings[key]) body[key] = value;
     }
@@ -129,7 +131,7 @@ function cleanup({ settings, limits, rooms }) {
     try {
       const result = await api('api/admin/settings', { method: 'PATCH', body });
       settings = result.settings;
-      for (const key of Object.keys(settings)) form.elements[key].value = settings[key];
+      for (const key of CLEANUP_KEYS) form.elements[key].value = settings[key];
       toast('Löschfristen gespeichert');
     } catch (e) { toast(e.message, { kind: 'error' }); }
     finally { save.disabled = false; }
@@ -139,10 +141,93 @@ function cleanup({ settings, limits, rooms }) {
     form, el('p', { class: 'small muted' }, 'Der Server prüft Videos jede Minute und Räume stündlich sowie beim Start.'));
 }
 
+const CREATION = [
+  ['watchmasters', 'Nur WatchMaster', 'Wie bisher: nur freigeschaltete Discord-Konten.'],
+  ['discord', 'Alle mit Discord-Login', 'Jedes Discord-Konto kann nach dem Login Räume erstellen.'],
+  ['everyone', 'Alle, auch ohne Login', 'Räume gehören dann dem Browser. Höchstens 10 pro Browser und 5 pro Stunde und IP.'],
+];
+
+function rooms({ settings }) {
+  const radios = CREATION.map(([value, title, hint]) => el('label', { class: 'check top' },
+    el('input', { type: 'radio', name: 'room_creation', value, checked: settings.room_creation === value }),
+    el('span', {}, title, el('small', { class: 'muted block' }, hint))));
+  const form = el('form', { class: 'admin-form' }, ...radios);
+  form.addEventListener('change', async () => {
+    const value = form.elements.room_creation.value;
+    try {
+      const result = await api('api/admin/settings', { method: 'PATCH', body: { room_creation: value } });
+      settings.room_creation = result.settings.room_creation;
+      toast('Gespeichert');
+    } catch (e) {
+      form.elements.room_creation.value = settings.room_creation;
+      toast(e.message, { kind: 'error' });
+    }
+  });
+  return card('green', 'door', 'Wer darf Räume erstellen?', form);
+}
+
+function gifs({ settings }) {
+  const key = el('input', { name: 'klipy_key', maxlength: 100, autocomplete: 'off', spellcheck: false,
+    value: settings.klipy_key, placeholder: 'App-Key von KLIPY' });
+  const save = el('button', { class: 'primary', type: 'submit' }, icon('check'), 'Speichern');
+  const form = el('form', { class: 'admin-form' }, el('label', {}, 'KLIPY-Schlüssel', key), save);
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    save.disabled = true;
+    try {
+      const result = await api('api/admin/settings', { method: 'PATCH', body: { klipy_key: key.value } });
+      key.value = result.settings.klipy_key;
+      toast(key.value ? 'GIFs sind an' : 'GIFs sind aus');
+    } catch (e) { toast(e.message, { kind: 'error' }); }
+    finally { save.disabled = false; }
+  });
+  return card('rose', 'gif', 'GIFs im Chat', form,
+    el('p', { class: 'small muted' },
+      'Leer lassen schaltet GIFs aus. Den Schlüssel gibt es kostenlos im KLIPY-Partnerbereich. '
+      + 'Er steht sichtbar in der Seite, weil Browser KLIPY direkt fragen müssen. Ein Proxy über diesen Server ist laut KLIPY nicht erlaubt.'));
+}
+
+function emotes(data) {
+  const input = el('input', { name: 'source', maxlength: 200, required: true, autocomplete: 'off',
+    placeholder: 'https://7tv.app/users/… oder /emote-sets/…' });
+  const add = el('button', { class: 'primary', type: 'submit' }, icon('plus'), 'Hinzufügen');
+  const form = el('form', { class: 'admin-form' }, el('label', {}, '7TV-Link', input), add);
+  const list = el('ul', { class: 'people' });
+  const render = (sets) => {
+    clear(list);
+    if (!sets.length) list.append(el('li', { class: 'muted small' }, 'Nur die globalen 7TV-Emotes und die aus der Serverkonfiguration.'));
+    for (const s of sets) {
+      list.append(el('li', { class: 'person' },
+        el('div', {}, el('strong', {}, s.name || s.id),
+          el('div', { class: 'small muted' }, s.kind === 'user' ? 'Profil – folgt dem aktiven Emote-Set' : 'Emote-Set')),
+        el('button', { class: 'round small danger', title: 'Entfernen', 'aria-label': `${s.name || s.id} entfernen`, onclick: async () => {
+          try {
+            const result = await api(`api/admin/emote-sets/${s.kind}/${encodeURIComponent(s.id)}`, { method: 'DELETE' });
+            render(result.emote_sets);
+          } catch (e) { toast(e.message, { kind: 'error' }); }
+        } }, icon('trash'))));
+    }
+  };
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    add.disabled = true;
+    try {
+      const result = await api('api/admin/emote-sets', { method: 'POST', body: { source: input.value.trim() } });
+      input.value = '';
+      render(result.emote_sets);
+      toast('Emotes hinzugefügt. Neue Gäste sehen sie sofort.');
+    } catch (e) { toast(e.message, { kind: 'error' }); }
+    finally { add.disabled = false; }
+  });
+  render(data.emote_sets || []);
+  return card('mint', 'smiley', '7TV-Emotes', form, list,
+    el('p', { class: 'small muted' }, 'Ein Profil-Link nimmt immer das aktuell aktive Emote-Set dieser Person. Höchstens 20 Einträge.'));
+}
+
 async function fill(container, read = api) {
   try {
     const data = await read('api/admin');
-    clear(container).append(watchmasters(data), cleanup(data));
+    clear(container).append(watchmasters(data), rooms(data), cleanup(data), emotes(data), gifs(data));
   } catch (e) {
     clear(container).append(el('p', { class: 'error center' }, e.message));
   }

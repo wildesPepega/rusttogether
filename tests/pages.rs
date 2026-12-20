@@ -46,6 +46,25 @@ async fn room_page_with_subpath() {
 }
 
 #[tokio::test]
+async fn csp_opens_for_klipy_only_with_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = Arc::new(test_config(dir.path(), &[]));
+    let st = AppState::new(cfg, Db::open_memory().unwrap(), Overrides::default()).await.unwrap();
+    let csp = |st: &AppState| {
+        let st = st.clone();
+        async move {
+            let r = build_router(st).oneshot(Request::get("/r/abc").body(Body::empty()).unwrap()).await.unwrap();
+            r.headers()["content-security-policy"].to_str().unwrap().to_string()
+        }
+    };
+    assert!(!csp(&st).await.contains("klipy"));
+    st.live.update_text(|t| t.klipy_key = "key".into());
+    let c = csp(&st).await;
+    assert!(c.contains("img-src 'self' data: https://*.klipy.com;"), "{c}");
+    assert!(c.contains("https://api.klipy.com;"), "{c}");
+}
+
+#[tokio::test]
 async fn admin_page() {
     let (s, _, _) = get("https://w.example/wt/", "/admin").await;
     assert_eq!(s, StatusCode::UNAUTHORIZED);

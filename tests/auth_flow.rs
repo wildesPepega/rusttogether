@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
@@ -476,13 +476,23 @@ async fn admin_settings_apply_while_running() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.json()["settings"], json!({"cache_ttl_minutes": 15, "room_idle_days": 7}));
+    let v = r.json()["settings"].clone();
+    assert_eq!((v["cache_ttl_minutes"].as_u64(), v["room_idle_days"].as_u64()), (Some(15), Some(7)));
     assert_eq!(e.state.live.cache_ttl_secs(), 900);
     assert_eq!(e.state.live.room_idle_days(), 7);
     // only the given field changes
     let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"room_idle_days": 0}))).await;
-    assert_eq!(r.json()["settings"], json!({"cache_ttl_minutes": 15, "room_idle_days": 0}));
-    for bad in [json!({"cache_ttl_minutes": 20000}), json!({"room_idle_days": 366}), json!({"room_idle_days": -1})] {
+    let v = r.json()["settings"].clone();
+    assert_eq!((v["cache_ttl_minutes"].as_u64(), v["room_idle_days"].as_u64()), (Some(15), Some(0)));
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"klipy_key": " abc-DEF_123 "}))).await;
+    assert_eq!(r.json()["settings"]["klipy_key"], "abc-DEF_123");
+    for bad in [
+        json!({"cache_ttl_minutes": 20000}),
+        json!({"room_idle_days": 366}),
+        json!({"room_idle_days": -1}),
+        json!({"klipy_key": "<script>"}),
+        json!({"unbekannt": 1}),
+    ] {
         let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(bad.clone())).await;
         assert!(r.status.is_client_error(), "{bad}");
     }
@@ -524,4 +534,195 @@ async fn cancelled_login_returns_to_the_room() {
     assert_eq!((r.status, r.header("location")), (StatusCode::SEE_OTHER, "http://localhost:8080/r/tok"));
     let r = call(&e, "GET", "/auth/callback?error=access_denied", None, None, None).await;
     assert_eq!(r.header("location"), "http://localhost:8080/");
+}
+
+#[tokio::test]
+async fn room_listing_password_and_join_code() {
+    let e = env(&[], "111").await;
+    let owner = login(&e).await;
+    let room = call(&e, "POST", "/api/rooms", Some(&owner), Some(ORIGIN), Some(json!({"name": "Kino"}))).await.json();
+    let id = room["id"].as_i64().unwrap();
+    assert_eq!((room["listed"].as_bool(), room["password"].as_bool()), (Some(false), Some(false)));
+    let code = room["join_code"].as_str().unwrap().to_string();
+    assert_eq!(code.len(), 6);
+    let token = room["invite_url"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+
+    // nothing public yet
+    assert_eq!(call(&e, "GET", "/api/public", None, None, None).await.json(), json!([]));
+    // the code works from anywhere, any case, with a dash
+    let lower = format!("{}-{}", &code[..3], &code[3..]).to_lowercase();
+    let r = call(&e, "GET", &format!("/api/code/{lower}"), None, None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["url"], format!("http://localhost:8080/r/{token}"));
+    assert_eq!(call(&e, "GET", "/api/code/ZZZZZZ", None, None, None).await.status, StatusCode::NOT_FOUND);
+
+    let r = call(&e, "PATCH", &format!("/api/rooms/{id}"), Some(&owner), Some(ORIGIN), Some(json!({"listed": true, "password": "Popcorn"}))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    let room = r.json();
+    assert_eq!((room["listed"].as_bool(), room["password"].as_bool(), room["shared"].as_bool()), (Some(true), Some(true), Some(false)));
+    let stored = e.state.db.call(move |c| q::room_by_id(c, id)).await.unwrap().unwrap();
+    assert!(stored.password_hash.unwrap().starts_with("$argon2id$"), "never stored in plain text");
+
+    let public = call(&e, "GET", "/api/public", None, None, None).await.json();
+    assert_eq!(public.as_array().unwrap().len(), 1);
+    assert_eq!(public[0]["name"], "Kino");
+    assert_eq!(public[0]["password"], true);
+    assert_eq!(public[0]["online"], 0);
+    assert_eq!(public[0]["url"], format!("http://localhost:8080/r/{token}"));
+    assert!(public[0].get("join_code").is_none() && public[0].get("id").is_none());
+    let info = call(&e, "GET", &format!("/api/join/{token}"), None, None, None).await.json();
+    assert_eq!(info["password"], true);
+    // the owner gets in without it, so the name form does not ask
+    let info = call(&e, "GET", &format!("/api/join/{token}"), Some(&owner), None, None).await.json();
+    assert_eq!(info["password"], false);
+
+    // a new code; the old one is gone
+    let r = call(&e, "POST", &format!("/api/rooms/{id}/code"), Some(&owner), Some(ORIGIN), None).await;
+    let new_code = r.json()["join_code"].as_str().unwrap().to_string();
+    assert_ne!(new_code, code);
+    assert_eq!(call(&e, "GET", &format!("/api/code/{code}"), None, None, None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(call(&e, "GET", &format!("/api/code/{new_code}"), None, None, None).await.status, StatusCode::OK);
+
+    for bad in [json!({"password": "x".repeat(101)}), json!({"listed": "ja"})] {
+        let r = call(&e, "PATCH", &format!("/api/rooms/{id}"), Some(&owner), Some(ORIGIN), Some(bad.clone())).await;
+        assert!(r.status.is_client_error(), "{bad}");
+    }
+    let r = call(&e, "PATCH", &format!("/api/rooms/{id}"), Some(&owner), Some(ORIGIN), Some(json!({"password": ""}))).await;
+    assert_eq!(r.json()["password"], false);
+    let r = call(&e, "PATCH", &format!("/api/rooms/{id}"), Some(&owner), Some(ORIGIN), Some(json!({"listed": false}))).await;
+    assert_eq!(r.json()["listed"], false);
+    assert_eq!(call(&e, "GET", "/api/public", None, None, None).await.json(), json!([]));
+}
+
+#[tokio::test]
+async fn join_codes_cannot_be_guessed_fast() {
+    let e = env(&[], "111").await;
+    let mut limited = false;
+    for _ in 0..40 {
+        let r = call(&e, "GET", "/api/code/ABCDEF", None, None, None).await;
+        if r.status == StatusCode::TOO_MANY_REQUESTS {
+            limited = true;
+            break;
+        }
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+    }
+    assert!(limited);
+}
+
+#[tokio::test]
+async fn admin_decides_who_creates_rooms() {
+    let e = env(&[], FRIEND).await;
+    let friend = login(&e).await;
+    *e.fd.user_id.lock().unwrap() = ADMIN.into();
+    let admin = login(&e).await;
+    let set = |mode: &str| json!({"room_creation": mode});
+    let a = call(&e, "GET", "/api/admin", Some(&admin), None, None).await.json();
+    assert_eq!(a["settings"]["room_creation"], "watchmasters");
+    let anon = call(&e, "POST", "/api/rooms", None, Some(ORIGIN), Some(json!({"name": "Gast"}))).await;
+    assert_eq!(anon.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&e, "GET", "/api/me", None, None, None).await.json()["can_create"], false);
+
+    // everybody with Discord
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(set("discord"))).await;
+    assert_eq!(r.json()["settings"]["room_creation"], "discord");
+    assert_eq!(call(&e, "GET", "/api/me", Some(&friend), None, None).await.json()["can_create"], true);
+    // logged out: the start page says whether a Discord login is enough
+    assert_eq!(call(&e, "GET", "/api/me", None, None, None).await.json()["room_creation"], "discord");
+    let r = call(&e, "POST", "/api/rooms", Some(&friend), Some(ORIGIN), Some(json!({"name": "Freund"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(call(&e, "POST", "/api/rooms", None, Some(ORIGIN), Some(json!({"name": "Gast"}))).await.status, StatusCode::UNAUTHORIZED);
+
+    // everybody, also without login: the browser gets a key
+    call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(set("everyone"))).await;
+    assert_eq!(call(&e, "GET", "/api/me", None, None, None).await.json()["can_create"], true);
+    let r = call(&e, "POST", "/api/rooms", None, Some(ORIGIN), Some(json!({"name": "Gast"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(r.json()["mine"], true);
+    let guest = format!("rt_guest={}", r.cookie("rt_guest").expect("guest key cookie"));
+    let id = r.json()["id"].as_i64().unwrap();
+    let mine = call(&e, "GET", "/api/rooms", Some(&guest), None, None).await.json();
+    assert_eq!(mine.as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), vec!["Gast"]);
+    // the same browser keeps its key
+    let r = call(&e, "POST", "/api/rooms", Some(&guest), Some(ORIGIN), Some(json!({"name": "Gast 2"}))).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert!(r.cookie("rt_guest").is_none());
+    let r = call(&e, "PATCH", &format!("/api/rooms/{id}"), Some(&guest), Some(ORIGIN), Some(json!({"listed": true}))).await;
+    assert_eq!(r.json()["listed"], true);
+    let other = "rt_guest=AAAAAAAAAAAAAAAAAAAAAA";
+    assert_eq!(call(&e, "DELETE", &format!("/api/rooms/{id}"), Some(other), Some(ORIGIN), None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(call(&e, "DELETE", &format!("/api/rooms/{id}"), Some(&friend), Some(ORIGIN), None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(call(&e, "DELETE", &format!("/api/rooms/{id}"), Some(&guest), Some(ORIGIN), None).await.status, StatusCode::NO_CONTENT);
+
+    // back to WatchMasters only: the friend's room stays theirs
+    call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(set("watchmasters"))).await;
+    assert_eq!(call(&e, "POST", "/api/rooms", Some(&friend), Some(ORIGIN), Some(json!({"name": "x"}))).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(call(&e, "GET", "/api/rooms", Some(&friend), None, None).await.json().as_array().unwrap().len(), 1);
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(set("alle"))).await;
+    assert!(r.status.is_client_error());
+}
+
+#[tokio::test]
+async fn guests_without_login_create_at_most_a_few_rooms() {
+    let e = env(&[], ADMIN).await;
+    e.state.live.update_text(|t| t.room_creation = rusttogether::settings::RoomCreation::Everyone);
+    let mut created = 0;
+    for i in 0..20 {
+        let r = call(&e, "POST", "/api/rooms", None, Some(ORIGIN), Some(json!({"name": format!("R{i}")}))).await;
+        if r.status != StatusCode::CREATED {
+            assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+            break;
+        }
+        created += 1;
+    }
+    assert_eq!(created, 5);
+}
+
+
+/// A fake 7TV API: one user with an active set, one fixed set.
+async fn fake_7tv() -> SocketAddr {
+    let app = axum::Router::new()
+        .route("/users/{id}", get(|Path(id): Path<String>| async move {
+            match id.as_str() {
+                "01FE9DRF000009TR6M9N941CYW" => axum::Json(json!({"display_name": "Streamer", "connections": [{"emote_set_id": "01JBFJ7JMP7ND89794FJBV34JV"}]})).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }))
+        .route("/emote-sets/{id}", get(|Path(id): Path<String>| async move {
+            match id.as_str() {
+                "01JBFJ7JMP7ND89794FJBV34JV" => axum::Json(json!({"name": "Streamer-Set", "emotes": [{"id": "01AAA", "name": "Kappa2", "flags": 0}]})).into_response(),
+                "global" => axum::Json(json!({"name": "Global", "emotes": [{"id": "01GGG", "name": "Glob", "flags": 0}]})).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }));
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    addr
+}
+
+#[tokio::test]
+async fn admin_adds_7tv_emotes_without_restart() {
+    let api = format!("http://{}", fake_7tv().await);
+    let e = env(&[("RT_7TV_API", api.as_str())], ADMIN).await;
+    let admin = login(&e).await;
+    let names = |e: &Env| {
+        let st = e.state.clone();
+        async move { st.emotes.list().await.iter().map(|x| x.name.clone()).collect::<Vec<_>>() }
+    };
+    assert_eq!(names(&e).await, vec!["Glob"]);
+    let add = |src: &str| json!({"source": src});
+    let r = call(&e, "POST", "/api/admin/emote-sets", Some(&admin), Some(ORIGIN), Some(add("https://7tv.app/users/01FE9DRF000009TR6M9N941CYW"))).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["emote_sets"], json!([{"kind": "user", "id": "01FE9DRF000009TR6M9N941CYW", "name": "Streamer"}]));
+    assert_eq!(names(&e).await, vec!["Kappa2", "Glob"]);
+    for bad in ["https://7tv.app/users/01FE9DRF000009TR6M9N941CYW", "https://7tv.app/emote-sets/01ZZZ", "https://evil.example/x"] {
+        let r = call(&e, "POST", "/api/admin/emote-sets", Some(&admin), Some(ORIGIN), Some(add(bad))).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+    // survives a restart
+    let reloaded = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    assert_eq!(reloaded.text().emote_sets.len(), 1);
+    let r = call(&e, "DELETE", "/api/admin/emote-sets/user/01FE9DRF000009TR6M9N941CYW", Some(&admin), Some(ORIGIN), None).await;
+    assert_eq!(r.json()["emote_sets"], json!([]));
+    assert_eq!(names(&e).await, vec!["Glob"]);
 }

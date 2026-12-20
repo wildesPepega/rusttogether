@@ -62,6 +62,14 @@ ICONS = {
     "broom": ("broom", "bold"),
     "clock": ("clock", "bold"),
     "arrow-left": ("arrow-left", "bold"),
+    "pip": ("picture-in-picture", "bold"),
+    "subtitles": ("closed-captioning", "bold"),
+    "gif": ("gif", "bold"),
+    "ban": ("prohibit", "bold"),
+    "globe": ("globe", "bold"),
+    "key": ("key", "bold"),
+    "hash": ("hash", "bold"),
+    "info": ("info", "bold"),
 }
 
 

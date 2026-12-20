@@ -61,6 +61,59 @@ pub fn merge(sets: Vec<Vec<Emote>>, global: Vec<Emote>) -> Vec<Emote> {
     out
 }
 
+/// An emote source added on the admin page: a fixed 7TV emote set, or a 7TV profile whose active
+/// set is used (it follows the streamer's changes).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmoteSource {
+    /// `set` or `user`.
+    pub kind: String,
+    pub id: String,
+    /// Display name, looked up when added.
+    pub name: String,
+}
+
+/// Reads what the admin pasted: a 7TV link (`7tv.app/emote-sets/<id>`, `7tv.app/users/<id>`) or a bare set id.
+pub fn parse_source(input: &str) -> Option<(String, String)> {
+    let s = input.trim().trim_end_matches('/');
+    let path = s
+        .strip_prefix("https://")
+        .or_else(|| s.strip_prefix("http://"))
+        .unwrap_or(s)
+        .trim_start_matches("www.");
+    let (kind, id) = if let Some(rest) = path.strip_prefix("7tv.app/") {
+        let (seg, id) = rest.split_once('/')?;
+        let id = id.split(['?', '#', '/']).next()?;
+        match seg {
+            "emote-sets" => ("set", id),
+            "users" => ("user", id),
+            _ => return None,
+        }
+    } else if path.contains('/') || path.contains('.') {
+        return None;
+    } else {
+        ("set", path)
+    };
+    valid_id(id).then(|| (kind.to_string(), id.to_string()))
+}
+
+/// The active emote set of a 7TV user (`GET /v3/users/{id}`): the first connection that has one.
+pub fn parse_user(json: &str) -> Option<(String, Option<String>)> {
+    #[derive(Deserialize)]
+    struct User {
+        #[serde(default)]
+        display_name: String,
+        #[serde(default)]
+        connections: Vec<Conn>,
+    }
+    #[derive(Deserialize)]
+    struct Conn {
+        emote_set_id: Option<String>,
+    }
+    let u: User = serde_json::from_str(json).ok()?;
+    let set = u.connections.into_iter().filter_map(|c| c.emote_set_id).find(|id| valid_id(id));
+    Some((u.display_name, set))
+}
+
 struct Loaded {
     at: Instant,
     ttl: Duration,
@@ -70,6 +123,7 @@ struct Loaded {
 pub struct Emotes {
     http: reqwest::Client,
     cfg: EmoteConfig,
+    extra: Mutex<Vec<EmoteSource>>,
     dir: PathBuf,
     loaded: Mutex<Option<Loaded>>,
     loading: tokio::sync::Mutex<()>,
@@ -77,7 +131,47 @@ pub struct Emotes {
 
 impl Emotes {
     pub fn new(http: reqwest::Client, cfg: EmoteConfig, dir: PathBuf) -> Self {
-        Emotes { http, cfg, dir, loaded: Mutex::new(None), loading: tokio::sync::Mutex::new(()) }
+        Emotes { http, cfg, dir, extra: Mutex::new(Vec::new()), loaded: Mutex::new(None), loading: tokio::sync::Mutex::new(()) }
+    }
+
+    /// Sources from the admin page; the list is loaded again on the next request.
+    pub fn set_sources(&self, sources: Vec<EmoteSource>) {
+        *self.extra.lock().unwrap_or_else(|e| e.into_inner()) = sources;
+        *self.loaded.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
+    async fn get_json(&self, path: &str) -> anyhow::Result<String> {
+        let url = format!("{}{path}", self.cfg.api_base);
+        let resp = self.http.get(&url).timeout(Duration::from_secs(15)).send().await?;
+        anyhow::ensure!(resp.status().is_success(), "{url}: {}", resp.status());
+        Ok(resp.text().await?)
+    }
+
+    /// Checks a pasted source with 7TV and returns it with its display name.
+    pub async fn resolve(&self, input: &str) -> Result<EmoteSource, String> {
+        let Some((kind, id)) = parse_source(input) else {
+            return Err("Das ist kein 7TV-Link. Kopier den Link eines 7TV-Profils oder Emote-Sets.".into());
+        };
+        let fail = |e: anyhow::Error| {
+            tracing::debug!("7TV {kind} {id}: {e:#}");
+            "7TV kennt diesen Link nicht oder ist gerade nicht erreichbar.".to_string()
+        };
+        if kind == "user" {
+            let json = self.get_json(&format!("/users/{id}")).await.map_err(fail)?;
+            let (name, set) = parse_user(&json).ok_or("7TV hat unerwartet geantwortet.")?;
+            if set.is_none() {
+                return Err(format!("{name} hat bei 7TV kein aktives Emote-Set."));
+            }
+            return Ok(EmoteSource { kind, id, name });
+        }
+        #[derive(Deserialize)]
+        struct Named {
+            #[serde(default)]
+            name: String,
+        }
+        let json = self.get_json(&format!("/emote-sets/{id}")).await.map_err(fail)?;
+        let name = serde_json::from_str::<Named>(&json).map(|n| n.name).unwrap_or_default();
+        Ok(EmoteSource { kind, id, name })
     }
 
     fn cached(&self) -> Option<Arc<Vec<Emote>>> {
@@ -110,7 +204,24 @@ impl Emotes {
         if let Err(e) = &global {
             tracing::warn!("7TV-Emotes nicht ladbar: {e:#}");
         }
-        for id in &self.cfg.sets {
+        let extra = self.extra.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut ids: Vec<String> = Vec::new();
+        for src in &extra {
+            if src.kind == "user" {
+                match self.get_json(&format!("/users/{}", src.id)).await.map(|j| parse_user(&j).and_then(|u| u.1)) {
+                    Ok(Some(set)) => ids.push(set),
+                    Ok(None) => tracing::warn!("7TV-Profil {} hat kein aktives Emote-Set", src.name),
+                    Err(e) => {
+                        failed = true;
+                        tracing::warn!("7TV-Profil {} nicht ladbar: {e:#}", src.name);
+                    }
+                }
+            } else {
+                ids.push(src.id.clone());
+            }
+        }
+        ids.extend(self.cfg.sets.iter().cloned());
+        for id in &ids {
             match self.fetch_set(id).await {
                 Ok(s) => sets.push(s),
                 Err(e) => {
@@ -168,6 +279,29 @@ impl Emotes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sources_from_links() {
+        let set = |id: &str| Some(("set".to_string(), id.to_string()));
+        let user = |id: &str| Some(("user".to_string(), id.to_string()));
+        assert_eq!(parse_source("https://7tv.app/emote-sets/01JBFJ7JMP7ND89794FJBV34JV"), set("01JBFJ7JMP7ND89794FJBV34JV"));
+        assert_eq!(parse_source(" 7tv.app/users/01FE9DRF000009TR6M9N941CYW/ "), user("01FE9DRF000009TR6M9N941CYW"));
+        assert_eq!(parse_source("https://www.7tv.app/users/01FE9DRF000009TR6M9N941CYW?tab=emotes"), user("01FE9DRF000009TR6M9N941CYW"));
+        assert_eq!(parse_source("01JBFJ7JMP7ND89794FJBV34JV"), set("01JBFJ7JMP7ND89794FJBV34JV"));
+        assert_eq!(parse_source("https://evil.example/emote-sets/abc"), None);
+        assert_eq!(parse_source("https://7tv.app/emotes/abc"), None);
+        assert_eq!(parse_source("https://7tv.app/users/../x"), None);
+        assert_eq!(parse_source(""), None);
+    }
+
+    #[test]
+    fn active_set_of_a_user() {
+        let json = r#"{"id":"u1","display_name":"Streamer","connections":[
+            {"platform":"TWITCH","emote_set_id":null},{"platform":"KICK","emote_set_id":"01JBFJ7JMP7ND89794FJBV34JV"}]}"#;
+        assert_eq!(parse_user(json), Some(("Streamer".into(), Some("01JBFJ7JMP7ND89794FJBV34JV".into()))));
+        assert_eq!(parse_user(r#"{"display_name":"Leer","connections":[]}"#), Some(("Leer".into(), None)));
+        assert_eq!(parse_user("kaputt"), None);
+    }
 
     #[test]
     fn ids_validated() {

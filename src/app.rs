@@ -28,6 +28,9 @@ pub struct AppState {
     pub rooms: Arc<Rooms>,
     pub join_limits: Arc<Mutex<HashMap<IpAddr, RateLimiter>>>,
     pub search_limits: Arc<Mutex<HashMap<String, RateLimiter>>>,
+    pub password_limits: Arc<Mutex<HashMap<IpAddr, RateLimiter>>>,
+    /// Join code lookups and room creation without login, per IP.
+    pub ip_limits: Arc<Mutex<HashMap<(&'static str, IpAddr), RateLimiter>>>,
     pub oauth_states: Arc<crate::auth::discord::OAuthStates>,
     pub emotes: Arc<crate::emotes::Emotes>,
     pub live: Arc<crate::settings::LiveSettings>,
@@ -78,10 +81,14 @@ impl AppState {
             ready_timeout: ov.ready_timeout.unwrap_or(Duration::from_secs(5)),
         });
         let live = Arc::new(crate::settings::LiveSettings::load(&cfg, &db).await?);
+        let emote_sources = live.text().emote_sets;
         let emotes = Arc::new(crate::emotes::Emotes::new(http.clone(), cfg.emotes.clone(), cfg.cache_dir.join("emotes")));
+        emotes.set_sources(emote_sources);
         Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms, emotes, live,
             join_limits: Arc::new(Mutex::new(HashMap::new())),
             search_limits: Arc::new(Mutex::new(HashMap::new())),
+            password_limits: Arc::new(Mutex::new(HashMap::new())),
+            ip_limits: Arc::new(Mutex::new(HashMap::new())),
             oauth_states: Arc::default(),
         })
     }
@@ -93,7 +100,7 @@ impl AppState {
             return;
         }
         self.media.sweep(ttl);
-        for dir in ["thumbs", "storyboards"] {
+        for dir in ["thumbs", "storyboards", "subs"] {
             crate::media::cache::prune_old_files(&self.cfg.cache_dir.join(dir), Duration::from_secs(ttl));
         }
     }
@@ -139,6 +146,25 @@ impl AppState {
         map.entry(sid.to_string())
             .or_insert_with(|| RateLimiter::new(10, Duration::from_secs(60)))
             .check(std::time::Instant::now())
+    }
+
+    /// At most 10 wrong room passwords per 10 minutes and IP. `record` uses up an attempt.
+    pub fn password_attempt(&self, ip: IpAddr, record: bool) -> bool {
+        let mut map = self.password_limits.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 10_000 {
+            map.clear();
+        }
+        let l = map.entry(ip).or_insert_with(|| RateLimiter::new(10, Duration::from_secs(600)));
+        if record { l.check(std::time::Instant::now()) } else { l.peek(std::time::Instant::now()) }
+    }
+
+    /// Token bucket per (purpose, IP): `capacity` uses per `per`.
+    pub fn ip_allowed(&self, purpose: &'static str, ip: IpAddr, capacity: u32, per: Duration) -> bool {
+        let mut map = self.ip_limits.lock().unwrap_or_else(|e| e.into_inner());
+        if map.len() > 20_000 {
+            map.clear();
+        }
+        map.entry((purpose, ip)).or_insert_with(|| RateLimiter::new(capacity, per)).check(std::time::Instant::now())
     }
 
     /// At most 20 room joins per minute and IP.

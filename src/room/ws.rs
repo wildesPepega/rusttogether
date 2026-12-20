@@ -13,7 +13,7 @@ use tokio::sync::mpsc;
 use super::actor::{CLOSED, JoinInfo};
 use super::protocol::{ClientMsg, ServerMsg};
 use crate::app::AppState;
-use crate::db::q;
+use crate::db::{RoomRow, q};
 use crate::names::validate_name;
 use crate::util::now_secs;
 
@@ -54,14 +54,14 @@ async fn ws_handler(
     if !st.join_allowed(ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
-    // The session cookie only counts when the page itself is ours (no cross-site WebSocket hijacking).
-    let discord = if crate::auth::session::same_origin(&st.cfg, &headers) {
-        crate::auth::session::discord_identity(&st, &headers).await
-    } else {
-        None
-    };
-    ws.max_message_size(64 * 1024).on_upgrade(move |socket| run_socket(st, room.id, socket, ip, discord))
+    // Cookies only count when the page itself is ours (no cross-site WebSocket hijacking).
+    let ours = crate::auth::session::same_origin(&st.cfg, &headers);
+    let discord = if ours { crate::auth::session::discord_identity(&st, &headers).await } else { None };
+    let guest = if ours { crate::auth::session::guest_key(&headers) } else { None };
+    ws.max_message_size(64 * 1024).on_upgrade(move |socket| run_socket(st, room, socket, ip, discord, guest))
 }
+
+const TOO_MANY_PASSWORDS: &str = "Zu viele falsche Passwörter. Warte ein paar Minuten.";
 
 fn valid_client_id(s: &str) -> bool {
     (1..=64).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
@@ -74,7 +74,21 @@ async fn send_and_close(mut socket: WebSocket, msg: ServerMsg) {
     let _ = socket.send(Message::Close(None)).await;
 }
 
-async fn run_socket(st: AppState, room_id: i64, mut socket: WebSocket, ip: IpAddr, discord: Option<DiscordIdentity>) {
+/// Owners and the admin never need the room password.
+pub(crate) fn skips_password(room: &RoomRow, discord: Option<u64>, guest: Option<&str>) -> bool {
+    discord.is_some_and(|d| d == crate::auth::session::ADMIN_ID || (d == room.owner_id && d != 0))
+        || (room.owner_guest.is_some() && room.owner_guest.as_deref() == guest)
+}
+
+async fn run_socket(
+    st: AppState,
+    room: RoomRow,
+    mut socket: WebSocket,
+    ip: IpAddr,
+    discord: Option<DiscordIdentity>,
+    guest: Option<String>,
+) {
+    let room_id = room.id;
     let hello = tokio::time::timeout(Duration::from_secs(10), async {
         while let Some(Ok(msg)) = socket.next().await {
             if let Message::Text(t) = msg {
@@ -84,11 +98,25 @@ async fn run_socket(st: AppState, room_id: i64, mut socket: WebSocket, ip: IpAdd
         None
     })
     .await;
-    let Ok(Some(ClientMsg::Hello { name, client_id, tab_id })) = hello else {
+    let Ok(Some(ClientMsg::Hello { name, client_id, tab_id, password })) = hello else {
         return send_and_close(socket, ServerMsg::Error { message: "Ungültige Anmeldung am Raum".into() }).await;
     };
     if !valid_client_id(&client_id) || tab_id.len() > 64 {
         return send_and_close(socket, ServerMsg::Error { message: "Ungültige Client-ID".into() }).await;
+    }
+    if let Some(hash) = room.password_hash.clone()
+        && !skips_password(&room, discord.as_ref().map(|d| d.0), guest.as_deref())
+    {
+        let Some(pw) = password.filter(|p| crate::password::valid(p)) else {
+            return send_and_close(socket, ServerMsg::PasswordRequired { wrong: false }).await;
+        };
+        if !st.password_attempt(ip, false) {
+            return send_and_close(socket, ServerMsg::Error { message: TOO_MANY_PASSWORDS.into() }).await;
+        }
+        if !crate::password::verify(hash, pw).await {
+            st.password_attempt(ip, true);
+            return send_and_close(socket, ServerMsg::PasswordRequired { wrong: true }).await;
+        }
     }
     let (name, discord_info) = match discord {
         Some((uid, dname, avatar)) => (validate_name(&dname).unwrap_or_else(|_| "Discord-Nutzer".into()), Some((uid, avatar))),
@@ -97,7 +125,7 @@ async fn run_socket(st: AppState, room_id: i64, mut socket: WebSocket, ip: IpAdd
             Err(e) => return send_and_close(socket, ServerMsg::Error { message: e.to_string() }).await,
         },
     };
-    let info = JoinInfo { name, client_id, tab_id, discord: discord_info, ip };
+    let info = JoinInfo { name, client_id, tab_id, discord: discord_info, ip, guest_key: guest };
     let (out_tx, mut out_rx) = mpsc::channel::<ServerMsg>(256);
     let mut joined = None;
     for _ in 0..2 {
@@ -121,7 +149,7 @@ async fn run_socket(st: AppState, room_id: i64, mut socket: WebSocket, ip: IpAdd
     let (mut sink, mut stream) = socket.split();
     let mut writer = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            let last = matches!(msg, ServerMsg::Kicked | ServerMsg::Deleted);
+            let last = matches!(msg, ServerMsg::Kicked { .. } | ServerMsg::Deleted);
             let Ok(json) = serde_json::to_string(&msg) else { continue };
             if let Err(e) = sink.send(Message::Text(json.into())).await {
                 tracing::debug!("WebSocket: Senden fehlgeschlagen: {e}");

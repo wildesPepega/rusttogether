@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::auth::session::{ADMIN_ID, CurrentUser, json_error};
 use crate::db::q;
-use crate::settings::{KEY_CACHE_TTL, KEY_ROOM_IDLE, MAX_CACHE_TTL_MINUTES, MAX_ROOM_IDLE_DAYS};
+use crate::settings::{KEY_EMOTE_SETS, KEY_KLIPY, KEY_ROOM_CREATION, MAX_EMOTE_SETS, RoomCreation, KEY_CACHE_TTL, KEY_ROOM_IDLE, MAX_CACHE_TTL_MINUTES, MAX_ROOM_IDLE_DAYS};
 use crate::util::now_unix;
 
 pub fn routes() -> Router<AppState> {
@@ -25,6 +25,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/watchmasters", post(add_watchmaster))
         .route("/api/admin/watchmasters/{id}", delete(remove_watchmaster))
         .route("/api/admin/settings", axum::routing::patch(update_settings))
+        .route("/api/admin/emote-sets", post(add_emote_source))
+        .route("/api/admin/emote-sets/{kind}/{id}", delete(remove_emote_source))
 }
 
 /// A logged-in admin; 401 without login, 403 for everybody else.
@@ -70,6 +72,7 @@ fn internal(e: anyhow::Error) -> Response {
 
 /// Everything the admin page shows.
 async fn payload(st: &AppState) -> anyhow::Result<Value> {
+    let text = st.live.text();
     let (known, listed, rooms) = st
         .db
         .call(|c| Ok((q::known_users(c, now_unix() as i64, 500)?, q::watchmasters(c)?, q::count_rooms(c)?)))
@@ -109,7 +112,10 @@ async fn payload(st: &AppState) -> anyhow::Result<Value> {
         "settings": {
             "cache_ttl_minutes": st.live.cache_ttl_secs() / 60,
             "room_idle_days": st.live.room_idle_days(),
+            "room_creation": text.room_creation,
+            "klipy_key": text.klipy_key,
         },
+        "emote_sets": text.emote_sets,
         "limits": { "cache_ttl_minutes": MAX_CACHE_TTL_MINUTES, "room_idle_days": MAX_ROOM_IDLE_DAYS },
         "rooms": rooms,
     }))
@@ -182,9 +188,72 @@ async fn remove_watchmaster(State(st): State<AppState>, _admin: AdminUser, Path(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateSettings {
     cache_ttl_minutes: Option<u64>,
     room_idle_days: Option<u64>,
+    room_creation: Option<RoomCreation>,
+    /// Empty turns GIFs off.
+    klipy_key: Option<String>,
+}
+
+/// KLIPY app keys: letters, digits, `-` and `_`, at most 100 characters (they end up in the page).
+fn valid_klipy_key(k: &str) -> bool {
+    k.len() <= 100 && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+async fn store_text(st: &AppState) -> anyhow::Result<()> {
+    let t = st.live.text();
+    let sets = serde_json::to_string(&t.emote_sets)?;
+    st.db
+        .call(move |c| {
+            q::set_setting(c, KEY_ROOM_CREATION, t.room_creation.as_str())?;
+            q::set_setting(c, KEY_KLIPY, &t.klipy_key)?;
+            q::set_setting(c, KEY_EMOTE_SETS, &sets)
+        })
+        .await
+}
+
+#[derive(Deserialize)]
+struct AddEmoteSource {
+    source: String,
+}
+
+async fn add_emote_source(State(st): State<AppState>, _admin: AdminUser, Json(body): Json<AddEmoteSource>) -> Response {
+    if st.live.text().emote_sets.len() >= MAX_EMOTE_SETS {
+        return json_error(StatusCode::BAD_REQUEST, "Mehr als 20 Emote-Sets gehen nicht");
+    }
+    let src = match st.emotes.resolve(&body.source).await {
+        Ok(s) => s,
+        Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
+    };
+    if st.live.text().emote_sets.iter().any(|s| s.kind == src.kind && s.id == src.id) {
+        return json_error(StatusCode::BAD_REQUEST, "Das ist schon eingetragen");
+    }
+    tracing::info!("7TV-Emotes von „{}“ hinzugefügt", src.name);
+    st.live.update_text(|t| t.emote_sets.push(src));
+    if let Err(e) = store_text(&st).await {
+        return internal(e);
+    }
+    st.emotes.set_sources(st.live.text().emote_sets);
+    reply(&st).await
+}
+
+async fn remove_emote_source(State(st): State<AppState>, _admin: AdminUser, Path((kind, id)): Path<(String, String)>) -> Response {
+    let mut removed = false;
+    st.live.update_text(|t| {
+        let before = t.emote_sets.len();
+        t.emote_sets.retain(|s| !(s.kind == kind && s.id == id));
+        removed = t.emote_sets.len() != before;
+    });
+    if !removed {
+        return json_error(StatusCode::NOT_FOUND, "Dieses Emote-Set ist nicht eingetragen");
+    }
+    if let Err(e) = store_text(&st).await {
+        return internal(e);
+    }
+    st.emotes.set_sources(st.live.text().emote_sets);
+    reply(&st).await
 }
 
 async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(body): Json<UpdateSettings>) -> Response {
@@ -193,6 +262,27 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
     }
     if body.room_idle_days.is_some_and(|d| d > MAX_ROOM_IDLE_DAYS) {
         return json_error(StatusCode::BAD_REQUEST, "Räume können höchstens 365 Tage ungenutzt bleiben");
+    }
+    let key = body.klipy_key.as_deref().map(str::trim);
+    if key.is_some_and(|k| !valid_klipy_key(k)) {
+        return json_error(StatusCode::BAD_REQUEST, "Der KLIPY-Schlüssel enthält ungültige Zeichen");
+    }
+    if body.room_creation.is_some() || key.is_some() {
+        let (creation, key) = (body.room_creation, key.map(str::to_string));
+        st.live.update_text(|t| {
+            if let Some(c) = creation {
+                t.room_creation = c;
+            }
+            if let Some(k) = key {
+                t.klipy_key = k;
+            }
+        });
+        if let Err(e) = store_text(&st).await {
+            return internal(e);
+        }
+        if let Some(c) = creation {
+            tracing::info!("Räume erstellen dürfen jetzt: {}", c.as_str());
+        }
     }
     let (ttl, idle) = (body.cache_ttl_minutes, body.room_idle_days);
     let live = st.live.clone();

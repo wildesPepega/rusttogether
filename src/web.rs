@@ -12,7 +12,10 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::AppState;
-use crate::auth::session::{CurrentUser, MaybeUser, effective_can_create, ADMIN_ID, json_error, same_origin};
+use crate::auth::session::{
+    ADMIN_ID, GUEST_COOKIE, MaybeUser, effective_can_create, guest_key, json_error, same_origin, set_cookie,
+};
+use crate::settings::RoomCreation;
 use crate::db::{RoomRow, q};
 use crate::names::random_name;
 use crate::tokens::random_token;
@@ -52,9 +55,15 @@ fn csp(st: &AppState) -> String {
         Some(p) => format!("{ws_scheme}://{host}:{p}"),
         None => format!("{ws_scheme}://{host}"),
     };
+    // GIFs: with a KLIPY key the browser talks to KLIPY directly (KLIPY's terms forbid proxying).
+    let (gif_img, gif_api) = if st.live.text().klipy_key.is_empty() {
+        ("", "")
+    } else {
+        (" https://*.klipy.com", " https://api.klipy.com")
+    };
     format!(
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
-         media-src 'self' blob:; connect-src 'self' {ws}; worker-src 'self' blob:; object-src 'none'; \
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:{gif_img}; \
+         media-src 'self' blob:; connect-src 'self' {ws}{gif_api}; worker-src 'self' blob:; object-src 'none'; \
          frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
     )
 }
@@ -113,6 +122,9 @@ pub fn api_routes() -> Router<AppState> {
         .route("/api/rooms", get(list_rooms).post(create_room))
         .route("/api/rooms/{id}", delete(delete_room).patch(update_room))
         .route("/api/rooms/{id}/invite", post(new_invite))
+        .route("/api/rooms/{id}/code", post(new_code))
+        .route("/api/code/{code}", get(code_lookup))
+        .route("/api/public", get(public_rooms))
         .route("/api/random-name", get(random_name_handler))
         .route("/api/join/{token}", get(join_info))
         .route("/api/search", get(search))
@@ -185,9 +197,59 @@ fn avatar_url(st: &AppState, user: u64, hash: Option<&str>) -> Option<String> {
     hash.map(|h| st.cfg.url(&format!("/avatar/{user}/{h}")))
 }
 
+/// Who manages rooms in this request: a Discord session and/or the browser's guest key.
+pub struct Owner {
+    pub session: Option<crate::db::SessionRow>,
+    pub guest: Option<String>,
+}
+
+impl axum::extract::FromRequestParts<AppState> for Owner {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        let MaybeUser(session) = MaybeUser::from_request_parts(parts, st).await?;
+        Ok(Owner { session, guest: guest_key(&parts.headers) })
+    }
+}
+
+impl Owner {
+    fn owns(&self, r: &RoomRow) -> bool {
+        self.session.as_ref().is_some_and(|s| s.discord_id == r.owner_id && r.owner_id != 0)
+            || (r.owner_guest.is_some() && r.owner_guest == self.guest)
+    }
+}
+
+/// Client IP behind the reverse proxy; 127.0.0.1 when the request did not come over TCP (tests).
+fn request_ip(parts_headers: &axum::http::HeaderMap, ext: &axum::http::Extensions) -> std::net::IpAddr {
+    let peer = ext
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0)
+        .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+    crate::room::ws::client_ip(parts_headers, peer)
+}
+
+pub struct PeerIp(pub std::net::IpAddr);
+
+impl axum::extract::FromRequestParts<AppState> for PeerIp {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &AppState) -> Result<Self, Self::Rejection> {
+        Ok(PeerIp(request_ip(&parts.headers, &parts.extensions)))
+    }
+}
+
 async fn me(State(st): State<AppState>, MaybeUser(s): MaybeUser) -> Response {
     match s {
-        None => Json(json!({ "logged_in": false, "name": null, "avatar": null, "can_create": false, "admin": false })).into_response(),
+        None => Json(json!({
+            "logged_in": false,
+            "name": null,
+            "avatar": null,
+            "can_create": st.live.room_creation() == RoomCreation::Everyone,
+            "room_creation": st.live.room_creation().as_str(),
+            "admin": false,
+            "room_idle_days": st.live.room_idle_days(),
+        }))
+        .into_response(),
         Some(s) => Json(json!({
             "logged_in": true,
             "name": s.name,
@@ -200,30 +262,44 @@ async fn me(State(st): State<AppState>, MaybeUser(s): MaybeUser) -> Response {
     }
 }
 
-async fn room_json(st: &AppState, r: &RoomRow, me: u64) -> serde_json::Value {
+async fn room_json(st: &AppState, r: &RoomRow, owner: &Owner) -> serde_json::Value {
+    let mine = owner.owns(r);
     json!({
         "id": r.id,
         "name": r.name,
         "invite_url": st.cfg.url(&format!("/r/{}", r.invite_token)),
         "online": st.rooms.online_count(r.id).await,
-        "mine": r.owner_id == me,
+        "mine": mine,
         "shared": r.shared,
-        "owner": r.owner_name,
+        "listed": r.listed,
+        "password": r.password_hash.is_some(),
+        "join_code": if mine { Some(r.join_code.as_str()) } else { None },
+        "owner": if r.owner_guest.is_some() { "Gast" } else { r.owner_name.as_str() },
     })
 }
 
-/// The user's own rooms, then – for WatchMasters – the rooms other WatchMasters share.
-async fn list_rooms(State(st): State<AppState>, CurrentUser(s): CurrentUser) -> Response {
-    let me = s.discord_id;
-    let name = s.name.clone();
-    let watch_master = effective_can_create(&st, &s);
+/// The user's own rooms (Discord account and this browser), then – for WatchMasters – the rooms other
+/// WatchMasters share.
+async fn list_rooms(State(st): State<AppState>, owner: Owner) -> Response {
+    if owner.session.is_none() && owner.guest.is_none() {
+        return json_error(StatusCode::UNAUTHORIZED, "Nicht angemeldet");
+    }
+    let session = owner.session.clone();
+    let watch_master = session.as_ref().is_some_and(|s| effective_can_create(&st, s));
+    let guest = owner.guest.clone();
     let res = st
         .db
         .call(move |c| {
-            q::set_owner_name(c, me, &name)?;
-            let mut rooms = q::rooms_by_owner(c, me)?;
-            if watch_master {
-                rooms.extend(q::shared_rooms_except(c, me)?);
+            let mut rooms = Vec::new();
+            if let Some(s) = &session {
+                q::set_owner_name(c, s.discord_id, &s.name)?;
+                rooms = q::rooms_by_owner(c, s.discord_id)?;
+            }
+            if let Some(g) = &guest {
+                rooms.extend(q::rooms_by_guest(c, g)?);
+            }
+            if let (Some(s), true) = (&session, watch_master) {
+                rooms.extend(q::shared_rooms_except(c, s.discord_id)?);
             }
             Ok(rooms)
         })
@@ -232,10 +308,45 @@ async fn list_rooms(State(st): State<AppState>, CurrentUser(s): CurrentUser) -> 
         Ok(rooms) => {
             let mut out = Vec::with_capacity(rooms.len());
             for r in &rooms {
-                out.push(room_json(&st, r, me).await);
+                out.push(room_json(&st, r, &owner).await);
             }
             Json(out).into_response()
         }
+        Err(e) => internal(e),
+    }
+}
+
+/// The public room list: everybody sees it, also without login.
+async fn public_rooms(State(st): State<AppState>) -> Response {
+    match st.db.call(q::listed_rooms).await {
+        Ok(rooms) => {
+            let mut out = Vec::with_capacity(rooms.len());
+            for r in &rooms {
+                out.push(json!({
+                    "name": r.name,
+                    "url": st.cfg.url(&format!("/r/{}", r.invite_token)),
+                    "online": st.rooms.online_count(r.id).await,
+                    "password": r.password_hash.is_some(),
+                    "owner": if r.owner_guest.is_some() { "Gast" } else { r.owner_name.as_str() },
+                }));
+            }
+            ([(header::CACHE_CONTROL, "no-store")], Json(out)).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+/// Join code to room link. 20 lookups per minute and IP, so codes cannot be tried out.
+async fn code_lookup(State(st): State<AppState>, PeerIp(ip): PeerIp, Path(code): Path<String>) -> Response {
+    if !st.ip_allowed("code", ip, 20, Duration::from_secs(60)) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "Zu viele Versuche – warte kurz");
+    }
+    let Some(code) = crate::db::normalize_join_code(&code) else {
+        return json_error(StatusCode::NOT_FOUND, "Diesen Code gibt es nicht");
+    };
+    match st.db.call(move |c| q::room_by_code(c, &code)).await {
+        Ok(Some(r)) => Json(json!({ "url": st.cfg.url(&format!("/r/{}", r.invite_token)), "name": r.name })).into_response(),
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "Diesen Code gibt es nicht"),
         Err(e) => internal(e),
     }
 }
@@ -257,67 +368,152 @@ fn clean_room_name(raw: &str) -> Option<String> {
     ((1..=60).contains(&len) && !name.chars().any(char::is_control)).then_some(name)
 }
 
-async fn create_room(State(st): State<AppState>, CurrentUser(s): CurrentUser, Json(body): Json<CreateRoom>) -> Response {
-    if !effective_can_create(&st, &s) {
-        return json_error(StatusCode::FORBIDDEN, "Du darfst keine Räume erstellen");
-    }
+/// Rooms without login: 5 per hour and IP, 10 per browser.
+const GUEST_ROOMS_PER_HOUR: u32 = 5;
+const GUEST_ROOMS_MAX: usize = 10;
+
+async fn create_room(State(st): State<AppState>, PeerIp(ip): PeerIp, mut owner: Owner, Json(body): Json<CreateRoom>) -> Response {
     let Some(name) = clean_room_name(&body.name) else {
         return json_error(StatusCode::BAD_REQUEST, "Der Raumname muss 1 bis 60 Zeichen lang sein");
     };
-    let owner = s.discord_id;
-    let owner_name = s.name.clone();
     let cats = st.cfg.default_categories.clone();
-    let res = st
-        .db
-        .call(move |c| {
-            let r = q::create_room(c, owner, &name, &random_token(), &cats)?;
-            q::set_owner_name(c, owner, &owner_name)?;
-            Ok(q::room_by_id(c, r.id)?.unwrap_or(r))
-        })
-        .await;
-    match res {
-        Ok(r) => (StatusCode::CREATED, Json(room_json(&st, &r, owner).await)).into_response(),
+    if let Some(s) = owner.session.clone() {
+        if !effective_can_create(&st, &s) {
+            return json_error(StatusCode::FORBIDDEN, "Du darfst keine Räume erstellen");
+        }
+        let res = st
+            .db
+            .call(move |c| {
+                let r = q::create_room(c, s.discord_id, &name, &random_token(), &cats)?;
+                q::set_owner_name(c, s.discord_id, &s.name)?;
+                Ok(q::room_by_id(c, r.id)?.unwrap_or(r))
+            })
+            .await;
+        return match res {
+            Ok(r) => (StatusCode::CREATED, Json(room_json(&st, &r, &owner).await)).into_response(),
+            Err(e) => internal(e),
+        };
+    }
+    if st.live.room_creation() != RoomCreation::Everyone {
+        return json_error(StatusCode::UNAUTHORIZED, "Melde dich an, um Räume zu erstellen");
+    }
+    let new_key = owner.guest.is_none();
+    let key = owner.guest.clone().unwrap_or_else(random_token);
+    let k = key.clone();
+    match st.db.call(move |c| q::rooms_by_guest(c, &k)).await {
+        Ok(r) if r.len() >= GUEST_ROOMS_MAX => {
+            return json_error(StatusCode::TOO_MANY_REQUESTS, "Du hast schon 10 Räume – lösch erst einen");
+        }
+        Ok(_) => {}
+        Err(e) => return internal(e),
+    }
+    if !st.ip_allowed("create", ip, GUEST_ROOMS_PER_HOUR, Duration::from_secs(3600)) {
+        return json_error(StatusCode::TOO_MANY_REQUESTS, "Zu viele neue Räume – versuch es später nochmal");
+    }
+    let k = key.clone();
+    match st.db.call(move |c| q::create_guest_room(c, &k, &name, &random_token(), &cats)).await {
+        Ok(r) => {
+            owner.guest = Some(key.clone());
+            let mut resp = (StatusCode::CREATED, Json(room_json(&st, &r, &owner).await)).into_response();
+            if new_key {
+                resp.headers_mut().append(header::SET_COOKIE, set_cookie(&st.cfg, GUEST_COOKIE, &key, "/", 400 * 86_400));
+            }
+            resp
+        }
         Err(e) => internal(e),
     }
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct UpdateRoom {
-    shared: bool,
+    shared: Option<bool>,
+    listed: Option<bool>,
+    /// New password; empty removes it.
+    password: Option<String>,
 }
 
-/// Room settings the owner changes from the start page or the room: for now whether it is shared.
-async fn update_room(
-    State(st): State<AppState>,
-    CurrentUser(s): CurrentUser,
-    Path(id): Path<i64>,
-    Json(body): Json<UpdateRoom>,
-) -> Response {
-    let owner = s.discord_id;
-    if let Err(r) = owned_room(&st, owner, id).await {
+/// Room settings the owner changes from the start page or the room: shared with WatchMasters, in the
+/// public list, password.
+async fn update_room(State(st): State<AppState>, owner: Owner, Path(id): Path<i64>, Json(body): Json<UpdateRoom>) -> Response {
+    if let Err(r) = owned_room(&st, &owner, id).await {
         return r;
     }
-    let shared = body.shared;
-    match st.db.call(move |c| q::set_shared(c, id, shared).and_then(|_| q::room_by_id(c, id))).await {
+    let hash = match body.password {
+        None => None,
+        Some(p) if p.is_empty() => Some(None),
+        Some(p) if !crate::password::valid(&p) => {
+            return json_error(StatusCode::BAD_REQUEST, "Das Passwort darf höchstens 100 Zeichen lang sein");
+        }
+        Some(p) => match crate::password::hash(p).await {
+            Ok(h) => Some(Some(h)),
+            Err(e) => return internal(e),
+        },
+    };
+    let (shared, listed) = (body.shared, body.listed);
+    let res = st
+        .db
+        .call(move |c| {
+            if let Some(v) = shared {
+                q::set_shared(c, id, v)?;
+            }
+            if let Some(v) = listed {
+                q::set_listed(c, id, v)?;
+            }
+            if let Some(h) = &hash {
+                q::set_password_hash(c, id, h.as_deref())?;
+            }
+            q::room_by_id(c, id)
+        })
+        .await;
+    match res {
         Ok(Some(r)) => {
-            st.rooms.shared_changed(id, shared).await;
-            Json(room_json(&st, &r, owner).await).into_response()
+            st.rooms.settings_changed(id).await;
+            Json(room_json(&st, &r, &owner).await).into_response()
         }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "Raum nicht gefunden"),
         Err(e) => internal(e),
     }
 }
 
-async fn owned_room(st: &AppState, owner: u64, id: i64) -> Result<RoomRow, Response> {
+/// A fresh join code; the old one stops working.
+async fn new_code(State(st): State<AppState>, owner: Owner, Path(id): Path<i64>) -> Response {
+    if let Err(r) = owned_room(&st, &owner, id).await {
+        return r;
+    }
+    let res = st
+        .db
+        .call(move |c| {
+            let mut rng = rand::rng();
+            loop {
+                let code = crate::db::new_join_code(&mut rng);
+                match q::set_join_code(c, id, &code) {
+                    Ok(()) => return Ok(code),
+                    Err(rusqlite::Error::SqliteFailure(e, _)) if e.code == rusqlite::ErrorCode::ConstraintViolation => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        })
+        .await;
+    match res {
+        Ok(code) => {
+            st.rooms.settings_changed(id).await;
+            Json(json!({ "join_code": code })).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
+async fn owned_room(st: &AppState, owner: &Owner, id: i64) -> Result<RoomRow, Response> {
     match st.db.call(move |c| q::room_by_id(c, id)).await {
-        Ok(Some(r)) if r.owner_id == owner => Ok(r),
+        Ok(Some(r)) if owner.owns(&r) => Ok(r),
         Ok(_) => Err(json_error(StatusCode::NOT_FOUND, "Raum nicht gefunden")),
         Err(e) => Err(internal(e)),
     }
 }
 
-async fn delete_room(State(st): State<AppState>, CurrentUser(s): CurrentUser, Path(id): Path<i64>) -> Response {
-    if let Err(r) = owned_room(&st, s.discord_id, id).await {
+async fn delete_room(State(st): State<AppState>, owner: Owner, Path(id): Path<i64>) -> Response {
+    if let Err(r) = owned_room(&st, &owner, id).await {
         return r;
     }
     st.rooms.delete(id).await;
@@ -327,19 +523,13 @@ async fn delete_room(State(st): State<AppState>, CurrentUser(s): CurrentUser, Pa
     }
 }
 
-async fn new_invite(State(st): State<AppState>, CurrentUser(s): CurrentUser, Path(id): Path<i64>) -> Response {
-    if let Err(r) = owned_room(&st, s.discord_id, id).await {
+async fn new_invite(State(st): State<AppState>, owner: Owner, Path(id): Path<i64>) -> Response {
+    if let Err(r) = owned_room(&st, &owner, id).await {
         return r;
     }
     let token = random_token();
     let t = token.clone();
-    let res = st
-        .db
-        .call(move |c| {
-            q::set_invite_token(c, id, &t)?;
-            q::set_banned(c, id, &[])
-        })
-        .await;
+    let res = st.db.call(move |c| q::set_invite_token(c, id, &t)).await;
     if let Err(e) = res {
         return internal(e);
     }
@@ -351,9 +541,20 @@ async fn random_name_handler() -> Response {
     Json(json!({ "name": random_name(&mut rand::rng()) })).into_response()
 }
 
-async fn join_info(State(st): State<AppState>, Path(token): Path<String>) -> Response {
+async fn join_info(State(st): State<AppState>, owner: Owner, Path(token): Path<String>) -> Response {
     match st.db.call(move |c| q::room_by_token(c, &token)).await {
-        Ok(Some(r)) => Json(json!({ "room_name": r.name })).into_response(),
+        Ok(Some(r)) => {
+            let key = st.live.text().klipy_key;
+            // only a hint for the name form; the socket checks again
+            let discord = owner.session.as_ref().map(|s| s.discord_id);
+            let skips = crate::room::ws::skips_password(&r, discord, owner.guest.as_deref());
+            Json(json!({
+                "room_name": r.name,
+                "password": r.password_hash.is_some() && !skips,
+                "klipy_key": if key.is_empty() { None } else { Some(key) },
+            }))
+            .into_response()
+        }
         Ok(None) => json_error(StatusCode::NOT_FOUND, "Diesen Raum gibt es nicht (mehr). Frag nach einem neuen Link."),
         Err(e) => internal(e),
     }

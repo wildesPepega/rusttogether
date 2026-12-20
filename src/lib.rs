@@ -7,6 +7,7 @@ pub mod emotes;
 pub mod logging;
 pub mod media;
 pub mod names;
+pub mod password;
 pub mod room;
 pub mod settings;
 pub mod sponsorblock;

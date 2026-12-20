@@ -10,6 +10,45 @@ use crate::db::{Db, q};
 
 pub const KEY_CACHE_TTL: &str = "cache_ttl_minutes";
 pub const KEY_ROOM_IDLE: &str = "room_idle_days";
+pub const KEY_ROOM_CREATION: &str = "room_creation";
+pub const KEY_KLIPY: &str = "klipy_key";
+pub const KEY_EMOTE_SETS: &str = "emote_sets";
+/// At most this many extra 7TV emote sets.
+pub const MAX_EMOTE_SETS: usize = 20;
+
+/// Who may create rooms, set on the admin page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RoomCreation {
+    /// Admin, configured and added WatchMasters, Discord role.
+    Watchmasters,
+    /// Everybody logged in with Discord.
+    Discord,
+    /// Everybody, also without login (the room then belongs to the browser).
+    Everyone,
+}
+
+impl RoomCreation {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RoomCreation::Watchmasters => "watchmasters",
+            RoomCreation::Discord => "discord",
+            RoomCreation::Everyone => "everyone",
+        }
+    }
+
+    fn parse(s: &str) -> Option<RoomCreation> {
+        serde_json::from_value(serde_json::Value::String(s.to_string())).ok()
+    }
+}
+
+/// Settings that are text: who creates rooms, the KLIPY key, extra 7TV emote sets.
+#[derive(Debug, Clone)]
+pub struct TextSettings {
+    pub room_creation: RoomCreation,
+    pub klipy_key: String,
+    pub emote_sets: Vec<crate::emotes::EmoteSource>,
+}
 /// Upper bounds the admin page accepts: one week for videos, one year for rooms.
 pub const MAX_CACHE_TTL_MINUTES: u64 = 7 * 24 * 60;
 pub const MAX_ROOM_IDLE_DAYS: u64 = 365;
@@ -18,6 +57,7 @@ pub struct LiveSettings {
     cache_ttl_secs: AtomicU64,
     room_idle_days: AtomicU64,
     watchmasters: RwLock<HashSet<u64>>,
+    text: RwLock<TextSettings>,
 }
 
 fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
@@ -30,15 +70,30 @@ fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
 impl LiveSettings {
     /// Database values where present, else the configured defaults.
     pub async fn load(cfg: &Config, db: &Db) -> anyhow::Result<LiveSettings> {
-        let (ttl, idle, wm) = db
-            .call(|c| Ok((q::setting(c, KEY_CACHE_TTL)?, q::setting(c, KEY_ROOM_IDLE)?, q::watchmasters(c)?)))
+        let (ttl, idle, wm, creation, klipy, sets) = db
+            .call(|c| {
+                Ok((
+                    q::setting(c, KEY_CACHE_TTL)?,
+                    q::setting(c, KEY_ROOM_IDLE)?,
+                    q::watchmasters(c)?,
+                    q::setting(c, KEY_ROOM_CREATION)?,
+                    q::setting(c, KEY_KLIPY)?,
+                    q::setting(c, KEY_EMOTE_SETS)?,
+                ))
+            })
             .await?;
+        let text = TextSettings {
+            room_creation: creation.as_deref().and_then(RoomCreation::parse).unwrap_or(RoomCreation::Watchmasters),
+            klipy_key: klipy.unwrap_or_default(),
+            emote_sets: sets.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
+        };
         let ttl_minutes = stored(ttl, cfg.cache_ttl_secs / 60, MAX_CACHE_TTL_MINUTES.max(cfg.cache_ttl_secs / 60));
         let idle_days = stored(idle, cfg.room_idle_days, MAX_ROOM_IDLE_DAYS.max(cfg.room_idle_days));
         Ok(LiveSettings {
             cache_ttl_secs: AtomicU64::new(ttl_minutes.saturating_mul(60)),
             room_idle_days: AtomicU64::new(idle_days),
             watchmasters: RwLock::new(wm.into_iter().map(|(id, _, _)| id).collect()),
+            text: RwLock::new(text),
         })
     }
 
@@ -58,6 +113,18 @@ impl LiveSettings {
 
     pub fn set_room_idle_days(&self, days: u64) {
         self.room_idle_days.store(days, Ordering::Relaxed);
+    }
+
+    pub fn text(&self) -> TextSettings {
+        self.text.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn room_creation(&self) -> RoomCreation {
+        self.text.read().unwrap_or_else(|e| e.into_inner()).room_creation
+    }
+
+    pub fn update_text(&self, f: impl FnOnce(&mut TextSettings)) {
+        f(&mut self.text.write().unwrap_or_else(|e| e.into_inner()));
     }
 
     /// Added on the admin page (not the configured allowlist).

@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rusttogether::config::Config;
 use rusttogether::media::Resolver;
-use rusttogether::youtube::ytdlp::{Chapter, PlaylistItem, SearchItem, Storyboard, VideoInfo, YtdlpError, parse_info_json};
+use rusttogether::youtube::ytdlp::{Chapter, PlaylistItem, SearchItem, Storyboard, Subtitle, VideoInfo, YtdlpError, parse_info_json};
 use rusttogether::youtube::{PlaylistId, VideoId};
 
 pub const FIXTURE_ID: &str = "jNQXAC9IVRw";
@@ -115,11 +115,21 @@ async fn storyboard_sheet(State(u): State<Arc<Upstream>>, axum::extract::Path(na
     ([("content-type", "image/jpeg")], format!("sheet-{name}")).into_response()
 }
 
+/// Subtitles: `de.vtt` is WebVTT, everything else an HTML error page; counted as hits on "subs".
+async fn subtitle(State(u): State<Arc<Upstream>>, axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    *u.stats.hits.lock().unwrap().entry("subs".into()).or_default() += 1;
+    match name.as_str() {
+        "de.vtt" => ([("content-type", "text/vtt")], "WEBVTT\n\n00:00.000 --> 00:01.000\nHallo").into_response(),
+        _ => ([("content-type", "text/html")], "<html>Sorry</html>").into_response(),
+    }
+}
+
 pub async fn fake_upstream(files: HashMap<String, Vec<u8>>) -> (SocketAddr, Arc<FakeStats>) {
     let stats = Arc::new(FakeStats::default());
     let app = axum::Router::new()
         .route("/videoplayback", get(videoplayback))
         .route("/sb/{name}", get(storyboard_sheet))
+        .route("/subs/{name}", get(subtitle))
         .with_state(Arc::new(Upstream { files, stats: stats.clone() }));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -194,6 +204,15 @@ impl Resolver for FakeResolver {
                 interval: 5.0,
                 sheets: (0..2).map(|n| format!("http://{}/sb/{n}.jpg", self.upstream)).collect(),
             });
+            info.subtitles = ["de", "en"]
+                .iter()
+                .map(|l| Subtitle {
+                    lang: l.to_string(),
+                    name: if *l == "de" { "Deutsch".into() } else { "English (Original)".into() },
+                    auto: *l == "en",
+                    url: format!("http://{}/subs/{l}.vtt", self.upstream),
+                })
+                .collect();
         }
         Ok(info)
     }

@@ -222,6 +222,30 @@ async fn chapters_and_preview_sheets() {
 }
 
 #[tokio::test]
+async fn subtitles_through_the_server() {
+    let e = env_with(fixture_files(), |r| r.storyboard = true).await;
+    let t = token(&e, 1, "s1");
+    let (_, _, body) = get(&e, &format!("/media/{FIXTURE_ID}/extras?t={t}"), None).await;
+    let x: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(
+        x["subtitles"],
+        serde_json::json!([{"lang": "de", "name": "Deutsch", "auto": false}, {"lang": "en", "name": "English (Original)", "auto": true}])
+    );
+    let uri = format!("/media/{FIXTURE_ID}/subs/de?t={t}");
+    let (st, h, body) = get(&e, &uri, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h["content-type"], "text/vtt; charset=utf-8");
+    assert!(body.starts_with(b"WEBVTT"));
+    get(&e, &uri, None).await;
+    assert_eq!(e.stats.hits("subs"), 1, "fetched once, then from disk");
+    // no WebVTT from upstream: not passed on
+    assert_eq!(get(&e, &format!("/media/{FIXTURE_ID}/subs/en?t={t}"), None).await.0, StatusCode::BAD_GATEWAY);
+    assert_eq!(get(&e, &format!("/media/{FIXTURE_ID}/subs/fr?t={t}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&e, &format!("/media/{FIXTURE_ID}/subs/..%2Fx?t={t}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&e, &format!("/media/{FIXTURE_ID}/subs/de"), None).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
 async fn extras_without_storyboard() {
     let e = env().await;
     let t = token(&e, 1, "s1");
