@@ -12,7 +12,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use rusttogether::config::Config;
 use rusttogether::media::Resolver;
-use rusttogether::youtube::ytdlp::{PlaylistItem, SearchItem, VideoInfo, YtdlpError, parse_info_json};
+use rusttogether::youtube::ytdlp::{Chapter, PlaylistItem, SearchItem, Storyboard, VideoInfo, YtdlpError, parse_info_json};
 use rusttogether::youtube::{PlaylistId, VideoId};
 
 pub const FIXTURE_ID: &str = "jNQXAC9IVRw";
@@ -109,10 +109,17 @@ async fn videoplayback(State(u): State<Arc<Upstream>>, Query(q): Query<HashMap<S
         .into_response()
 }
 
+/// Storyboard sheets: `sheet-<name>` as the image bytes, counted as hits on "sb".
+async fn storyboard_sheet(State(u): State<Arc<Upstream>>, axum::extract::Path(name): axum::extract::Path<String>) -> Response {
+    *u.stats.hits.lock().unwrap().entry("sb".into()).or_default() += 1;
+    ([("content-type", "image/jpeg")], format!("sheet-{name}")).into_response()
+}
+
 pub async fn fake_upstream(files: HashMap<String, Vec<u8>>) -> (SocketAddr, Arc<FakeStats>) {
     let stats = Arc::new(FakeStats::default());
     let app = axum::Router::new()
         .route("/videoplayback", get(videoplayback))
+        .route("/sb/{name}", get(storyboard_sheet))
         .with_state(Arc::new(Upstream { files, stats: stats.clone() }));
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -129,6 +136,8 @@ pub struct FakeResolver {
     pub duration: Option<f64>,
     pub available_at: Option<u64>,
     pub search_calls: AtomicUsize,
+    /// Give every video two chapters and a two-sheet storyboard served by the fake upstream.
+    pub storyboard: bool,
 }
 
 impl FakeResolver {
@@ -141,6 +150,7 @@ impl FakeResolver {
             duration: None,
             available_at: None,
             search_calls: AtomicUsize::new(0),
+            storyboard: false,
         }
     }
     pub fn calls(&self) -> usize {
@@ -171,6 +181,20 @@ impl Resolver for FakeResolver {
             f.available_at = self.available_at;
         }
         info.expires_at = rusttogether::util::now_unix() + 6 * 3600;
+        if self.storyboard {
+            info.chapters = vec![
+                Chapter { start: 0.0, end: 8.0, title: "Elefanten".into() },
+                Chapter { start: 8.0, end: 19.0, title: "Rüssel".into() },
+            ];
+            info.storyboard = Some(Storyboard {
+                width: 160,
+                height: 90,
+                rows: 5,
+                columns: 5,
+                interval: 5.0,
+                sheets: (0..2).map(|n| format!("http://{}/sb/{n}.jpg", self.upstream)).collect(),
+            });
+        }
         Ok(info)
     }
 

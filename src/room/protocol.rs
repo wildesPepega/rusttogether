@@ -30,6 +30,8 @@ pub enum ClientMsg {
     Status { state: MemberState, video: Option<String> },
     Ended { video: String },
     Chat { text: String },
+    /// An emote that flies over everyone's video for a moment.
+    React { emote: String },
     Rename { name: String },
     UndoSkip { uuid: String },
     Download { video: String },
@@ -44,6 +46,8 @@ pub struct RoomInfo {
     pub id: i64,
     pub name: String,
     pub categories: Vec<String>,
+    /// Listed for every WatchMaster on their start page.
+    pub shared: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -108,6 +112,7 @@ pub enum ServerMsg {
     Members { members: Vec<MemberInfo> },
     Chat { line: ChatLine },
     Log { line: ChatLine },
+    Reaction { from: String, emote: String },
     Segments { video: String, segments: Vec<Segment> },
     Media { video: String, status: MediaStatus },
     Skipped { uuid: String, category: String, from: f64, to: f64 },

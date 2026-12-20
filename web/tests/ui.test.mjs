@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isLink, formatViews, controlsHidden } from '../js/ui.js';
+import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText } from '../js/ui.js';
 
 test('isLink tells links from search words', () => {
   for (const s of ['https://youtu.be/jNQXAC9IVRw', 'youtube.com/watch?v=jNQXAC9IVRw', 'www.youtube.com/playlist?list=PL1', 'm.youtube.com/shorts/abc', 'http://example.com']) {
@@ -28,4 +28,39 @@ test('controls hide only while playing and idle', () => {
   assert.equal(controlsHidden({ ...base, menuOpen: true }), false);
   assert.equal(controlsHidden({ ...base, dragging: true }), false);
   assert.equal(controlsHidden({ ...base, pointerOverControls: true }), false);
+});
+
+test('storyboardTile finds sheet and tile for a time', () => {
+  const sb = { width: 160, height: 90, rows: 5, columns: 5, interval: 5, sheets: 2 };
+  assert.deepEqual(storyboardTile(sb, 0), { sheet: 0, x: 0, y: 0 });
+  assert.deepEqual(storyboardTile(sb, 12), { sheet: 0, x: 320, y: 0 });
+  assert.deepEqual(storyboardTile(sb, 31), { sheet: 0, x: 160, y: 90 });
+  assert.deepEqual(storyboardTile(sb, 125), { sheet: 1, x: 0, y: 0 });
+  // past the end: last tile of the last sheet
+  assert.deepEqual(storyboardTile(sb, 9999), { sheet: 1, x: 640, y: 360 });
+  assert.deepEqual(storyboardTile(sb, -3), { sheet: 0, x: 0, y: 0 });
+});
+
+test('chapterAt picks the chapter under the pointer', () => {
+  const ch = [{ start: 0, end: 8, title: 'A' }, { start: 8, end: 19, title: 'B' }];
+  assert.equal(chapterAt(ch, 0).title, 'A');
+  assert.equal(chapterAt(ch, 7.9).title, 'A');
+  assert.equal(chapterAt(ch, 8).title, 'B');
+  assert.equal(chapterAt(ch, 19).title, 'B');
+  assert.equal(chapterAt(ch, 25), null);
+  assert.equal(chapterAt([], 3), null);
+});
+
+test('waitingText names who holds everyone up', () => {
+  const m = (id, name, state) => ({ id, name, state });
+  const me = 1;
+  assert.equal(waitingText([m(1, 'Ich', 'loading')], me, false), '');
+  assert.equal(waitingText([m(1, 'Ich', 'ready'), m(2, 'Anna', 'loading')], me, false), 'Warte auf Anna…');
+  assert.equal(waitingText([m(2, 'Anna', 'loading'), m(3, 'Bob', 'buffering')], me, false), 'Warte auf Anna und Bob…');
+  const many = ['Anna', 'Bob', 'Cleo', 'Dan', 'Eva'].map((n, i) => m(i + 2, n, 'loading'));
+  assert.equal(waitingText(many, me, false), 'Warte auf Anna, Bob, Cleo und 2 weitere…');
+  // while playing only buffering counts; loading is someone who just joined
+  assert.equal(waitingText([m(2, 'Anna', 'loading'), m(3, 'Bob', 'buffering')], me, true), 'Bob puffert gerade');
+  assert.equal(waitingText([m(2, 'Anna', 'buffering'), m(3, 'Bob', 'buffering')], me, true), 'Anna und Bob puffern gerade');
+  assert.equal(waitingText([m(2, 'Anna', 'playing')], me, true), '');
 });

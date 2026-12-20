@@ -20,6 +20,8 @@ pub struct MediaQuery {
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/media/{video}/manifest.mpd", get(manifest))
+        .route("/media/{video}/extras", get(extras))
+        .route("/media/{video}/sb/{n}", get(storyboard_sheet))
         .route("/media/{video}/{itag}", get(media))
         .route("/thumb/{video}", get(thumb))
 }
@@ -123,6 +125,75 @@ async fn media(
             StatusCode::BAD_GATEWAY.into_response()
         }
     }
+}
+
+/// Chapters and the seek-bar preview layout. Sheet URLs stay on the server (they are signed);
+/// the browser asks for `sb/<n>` instead. A video yt-dlp cannot resolve simply has neither.
+async fn extras(State(st): State<AppState>, Path(video): Path<String>, Query(q): Query<MediaQuery>) -> Response {
+    let (vid, _) = match authorize(&st, &video, q.t.as_deref()) {
+        Ok(x) => x,
+        Err(s) => return s.into_response(),
+    };
+    let body = match st.media.resolve(&vid).await {
+        Ok(info) => serde_json::json!({
+            "chapters": info.chapters,
+            "storyboard": info.storyboard.as_ref().map(|b| serde_json::json!({
+                "width": b.width,
+                "height": b.height,
+                "rows": b.rows,
+                "columns": b.columns,
+                "interval": b.interval,
+                "sheets": b.sheets.len(),
+            })),
+        }),
+        Err(e) => {
+            tracing::debug!(video = %vid, "Kapitel/Vorschau nicht verfügbar: {e}");
+            serde_json::json!({ "chapters": [], "storyboard": null })
+        }
+    };
+    ([(header::CACHE_CONTROL, "private, max-age=600")], axum::Json(body)).into_response()
+}
+
+/// One storyboard sheet, fetched from YouTube once and then served from `cache/storyboards/`.
+async fn storyboard_sheet(
+    State(st): State<AppState>,
+    Path((video, n)): Path<(String, String)>,
+    Query(q): Query<MediaQuery>,
+) -> Response {
+    let (vid, _) = match authorize(&st, &video, q.t.as_deref()) {
+        Ok(x) => x,
+        Err(s) => return s.into_response(),
+    };
+    let Ok(n) = n.parse::<usize>() else { return StatusCode::NOT_FOUND.into_response() };
+    let path = st.cfg.cache_dir.join("storyboards").join(format!("{vid}-{n}.jpg"));
+    let bytes = match tokio::fs::read(&path).await {
+        Ok(b) => b,
+        Err(_) => {
+            let Some(url) = st.media.resolve(&vid).await.ok().and_then(|i| i.storyboard.as_ref()?.sheets.get(n).cloned()) else {
+                return StatusCode::NOT_FOUND.into_response();
+            };
+            let fetched = async {
+                let resp = st.http.get(&url).timeout(std::time::Duration::from_secs(15)).send().await?;
+                anyhow::ensure!(resp.status().is_success(), "Vorschaubild: {}", resp.status());
+                Ok::<_, anyhow::Error>(resp.bytes().await?.to_vec())
+            }
+            .await;
+            match fetched {
+                Ok(b) => {
+                    if let Some(dir) = path.parent() {
+                        let _ = tokio::fs::create_dir_all(dir).await;
+                    }
+                    let _ = tokio::fs::write(&path, &b).await;
+                    b
+                }
+                Err(e) => {
+                    tracing::debug!(video = %vid, "Vorschaubild {n}: {e:#}");
+                    return StatusCode::BAD_GATEWAY.into_response();
+                }
+            }
+        }
+    };
+    ([(header::CONTENT_TYPE, "image/jpeg"), (header::CACHE_CONTROL, "private, max-age=86400")], bytes).into_response()
 }
 
 /// Thumbnails for any video (search hits too) – a valid room token is enough.

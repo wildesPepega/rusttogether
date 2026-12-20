@@ -37,7 +37,32 @@ pub struct VideoInfo {
     pub is_live: bool,
     pub formats: Vec<StreamFormat>,
     pub expires_at: u64,
+    pub chapters: Vec<Chapter>,
+    pub storyboard: Option<Storyboard>,
 }
+
+/// A chapter from the video description, in seconds.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Chapter {
+    pub start: f64,
+    pub end: f64,
+    pub title: String,
+}
+
+/// YouTube's preview images for the seek bar: sprite sheets of `rows` × `columns` tiles,
+/// one tile every `interval` seconds, sheet after sheet.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Storyboard {
+    pub width: u32,
+    pub height: u32,
+    pub rows: u32,
+    pub columns: u32,
+    pub interval: f64,
+    pub sheets: Vec<String>,
+}
+
+/// Preview tiles wider than this are not worth their bytes in a hover tip.
+const STORYBOARD_MAX_WIDTH: u32 = 160;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaylistItem {
@@ -91,6 +116,20 @@ struct RawInfo {
     live_status: Option<String>,
     #[serde(default)]
     formats: Vec<RawFormat>,
+    chapters: Option<Vec<RawChapter>>,
+}
+
+#[derive(Deserialize)]
+struct RawChapter {
+    start_time: Option<f64>,
+    end_time: Option<f64>,
+    title: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawFragment {
+    url: Option<String>,
+    duration: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -111,6 +150,9 @@ struct RawFormat {
     #[serde(default)]
     http_headers: std::collections::BTreeMap<String, String>,
     available_at: Option<f64>,
+    rows: Option<u32>,
+    columns: Option<u32>,
+    fragments: Option<Vec<RawFragment>>,
 }
 
 fn present(c: &Option<String>) -> Option<&str> {
@@ -185,6 +227,48 @@ fn convert(f: &RawFormat, max_height: u32) -> Option<StreamFormat> {
     })
 }
 
+fn youtube_image(url: &str) -> bool {
+    url::Url::parse(url).is_ok_and(|u| {
+        u.scheme() == "https" && u.host_str().is_some_and(|h| h == "i.ytimg.com" || h.ends_with(".ytimg.com"))
+    })
+}
+
+fn storyboard(f: &RawFormat) -> Option<Storyboard> {
+    if f.protocol.as_deref() != Some("mhtml") {
+        return None;
+    }
+    let (width, height, rows, columns) = (f.width?, f.height?, f.rows?, f.columns?);
+    if width == 0 || height == 0 || rows == 0 || columns == 0 {
+        return None;
+    }
+    let frags = f.fragments.as_ref().filter(|v| !v.is_empty())?;
+    let sheets: Vec<String> = frags.iter().map(|fr| fr.url.clone().filter(|u| youtube_image(u))).collect::<Option<_>>()?;
+    let interval = match f.fps.map(f64::from) {
+        Some(fps) if fps > 0.0 => 1.0 / fps,
+        _ => frags[0].duration? / f64::from(rows * columns),
+    };
+    (interval.is_finite() && interval > 0.0).then_some(Storyboard { width, height, rows, columns, interval, sheets })
+}
+
+/// The largest storyboard up to [`STORYBOARD_MAX_WIDTH`], else the smallest one.
+fn pick_storyboard(formats: &[RawFormat]) -> Option<Storyboard> {
+    let all: Vec<Storyboard> = formats.iter().filter_map(storyboard).collect();
+    let fits = all.iter().filter(|b| b.width <= STORYBOARD_MAX_WIDTH).max_by_key(|b| b.width);
+    fits.or_else(|| all.iter().min_by_key(|b| b.width)).cloned()
+}
+
+fn chapters(raw: Option<&Vec<RawChapter>>) -> Vec<Chapter> {
+    raw.into_iter()
+        .flatten()
+        .filter_map(|c| {
+            let (start, end) = (c.start_time?, c.end_time?);
+            let title: String = c.title.as_deref().unwrap_or("").trim().chars().filter(|ch| !ch.is_control()).take(200).collect();
+            (start.is_finite() && end.is_finite() && start >= 0.0 && end > start).then_some(Chapter { start, end, title })
+        })
+        .take(500)
+        .collect()
+}
+
 /// Parses `yt-dlp -J` output and keeps only plain-HTTPS DASH tracks usable by the proxy.
 pub fn parse_info_json(json: &str, max_height: u32) -> Result<VideoInfo, YtdlpError> {
     let raw: RawInfo = serde_json::from_str(json).map_err(|e| YtdlpError::Failed(format!("ungültige Ausgabe: {e}")))?;
@@ -213,6 +297,8 @@ pub fn parse_info_json(json: &str, max_height: u32) -> Result<VideoInfo, YtdlpEr
         is_live: false,
         formats,
         expires_at,
+        chapters: chapters(raw.chapters.as_ref()),
+        storyboard: pick_storyboard(&raw.formats),
     })
 }
 
@@ -449,6 +535,46 @@ mod tests {
         assert_eq!(f("140").codecs, "mp4a.40.2");
         assert!(f("140").bandwidth > 120_000 && f("140").bandwidth < 140_000);
         assert_eq!(info.expires_at, 1797743330);
+    }
+
+    #[test]
+    fn chapters_and_storyboard_parsed() {
+        let sb = |id: &str, w: u32, h: u32, rows: u32, cols: u32, fps: f64, n: usize, host: &str| {
+            let frags: Vec<String> = (0..n)
+                .map(|i| format!(r#"{{"url": "https://{host}/sb/aaaaaaaaaaa/storyboard3_L1/M{i}.jpg?sqp=x&sigh=y", "duration": 124.0}}"#))
+                .collect();
+            format!(
+                r#"{{"format_id": "{id}", "format_note": "storyboard", "protocol": "mhtml", "ext": "mhtml", "width": {w}, "height": {h}, "rows": {rows}, "columns": {cols}, "fps": {fps}, "fragments": [{}]}}"#,
+                frags.join(",")
+            )
+        };
+        let json = format!(
+            r#"{{"id": "aaaaaaaaaaa", "title": "T", "duration": 635.0, "chapters": [
+                {{"start_time": 0.0, "end_time": 120.5, "title": "Intro"}},
+                {{"start_time": 120.5, "end_time": 635.0, "title": "Hauptteil"}}],
+              "formats": [{}, {}, {}, {}]}}"#,
+            sb("sb3", 48, 27, 10, 10, 0.157, 1, "i.ytimg.com"),
+            sb("sb2", 80, 45, 10, 10, 0.2016, 2, "i.ytimg.com"),
+            sb("sb1", 160, 90, 5, 5, 0.2016, 6, "i.ytimg.com"),
+            sb("sb0", 320, 180, 3, 3, 0.2016, 15, "i.ytimg.com"),
+        );
+        let info = parse_info_json(&json, 1080).unwrap();
+        assert_eq!(info.chapters, vec![
+            Chapter { start: 0.0, end: 120.5, title: "Intro".into() },
+            Chapter { start: 120.5, end: 635.0, title: "Hauptteil".into() },
+        ]);
+        let b = info.storyboard.expect("storyboard");
+        assert_eq!((b.width, b.height, b.rows, b.columns), (160, 90, 5, 5), "the 160 px board is the one for previews");
+        assert!((b.interval - 1.0 / 0.2016).abs() < 1e-6);
+        assert_eq!(b.sheets.len(), 6);
+        assert!(b.sheets[5].contains("/M5.jpg"));
+        assert!(info.formats.is_empty(), "storyboards are no playable tracks");
+
+        // only YouTube's image host is fetched; no chapters is fine
+        let json = format!(r#"{{"id": "aaaaaaaaaaa", "duration": 10.0, "formats": [{}]}}"#, sb("sb1", 160, 90, 5, 5, 0.5, 1, "evil.example"));
+        let info = parse_info_json(&json, 1080).unwrap();
+        assert!(info.storyboard.is_none());
+        assert!(info.chapters.is_empty());
     }
 
     #[test]

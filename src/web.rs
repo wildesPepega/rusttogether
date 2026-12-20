@@ -106,7 +106,7 @@ pub fn api_routes() -> Router<AppState> {
     Router::new()
         .route("/api/me", get(me))
         .route("/api/rooms", get(list_rooms).post(create_room))
-        .route("/api/rooms/{id}", delete(delete_room))
+        .route("/api/rooms/{id}", delete(delete_room).patch(update_room))
         .route("/api/rooms/{id}/invite", post(new_invite))
         .route("/api/random-name", get(random_name_handler))
         .route("/api/join/{token}", get(join_info))
@@ -193,22 +193,39 @@ async fn me(State(st): State<AppState>, MaybeUser(s): MaybeUser) -> Response {
     }
 }
 
-async fn room_json(st: &AppState, r: &RoomRow) -> serde_json::Value {
+async fn room_json(st: &AppState, r: &RoomRow, me: u64) -> serde_json::Value {
     json!({
         "id": r.id,
         "name": r.name,
         "invite_url": st.cfg.url(&format!("/r/{}", r.invite_token)),
         "online": st.rooms.online_count(r.id).await,
+        "mine": r.owner_id == me,
+        "shared": r.shared,
+        "owner": r.owner_name,
     })
 }
 
+/// The user's own rooms, then – for WatchMasters – the rooms other WatchMasters share.
 async fn list_rooms(State(st): State<AppState>, CurrentUser(s): CurrentUser) -> Response {
-    let owner = s.discord_id;
-    match st.db.call(move |c| q::rooms_by_owner(c, owner)).await {
+    let me = s.discord_id;
+    let name = s.name.clone();
+    let watch_master = effective_can_create(&st.cfg, &s);
+    let res = st
+        .db
+        .call(move |c| {
+            q::set_owner_name(c, me, &name)?;
+            let mut rooms = q::rooms_by_owner(c, me)?;
+            if watch_master {
+                rooms.extend(q::shared_rooms_except(c, me)?);
+            }
+            Ok(rooms)
+        })
+        .await;
+    match res {
         Ok(rooms) => {
             let mut out = Vec::with_capacity(rooms.len());
             for r in &rooms {
-                out.push(room_json(&st, r).await);
+                out.push(room_json(&st, r, me).await);
             }
             Json(out).into_response()
         }
@@ -241,9 +258,45 @@ async fn create_room(State(st): State<AppState>, CurrentUser(s): CurrentUser, Js
         return json_error(StatusCode::BAD_REQUEST, "Der Raumname muss 1 bis 60 Zeichen lang sein");
     };
     let owner = s.discord_id;
+    let owner_name = s.name.clone();
     let cats = st.cfg.default_categories.clone();
-    match st.db.call(move |c| q::create_room(c, owner, &name, &random_token(), &cats)).await {
-        Ok(r) => (StatusCode::CREATED, Json(room_json(&st, &r).await)).into_response(),
+    let res = st
+        .db
+        .call(move |c| {
+            let r = q::create_room(c, owner, &name, &random_token(), &cats)?;
+            q::set_owner_name(c, owner, &owner_name)?;
+            Ok(q::room_by_id(c, r.id)?.unwrap_or(r))
+        })
+        .await;
+    match res {
+        Ok(r) => (StatusCode::CREATED, Json(room_json(&st, &r, owner).await)).into_response(),
+        Err(e) => internal(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct UpdateRoom {
+    shared: bool,
+}
+
+/// Room settings the owner changes from the start page or the room: for now whether it is shared.
+async fn update_room(
+    State(st): State<AppState>,
+    CurrentUser(s): CurrentUser,
+    Path(id): Path<i64>,
+    Json(body): Json<UpdateRoom>,
+) -> Response {
+    let owner = s.discord_id;
+    if let Err(r) = owned_room(&st, owner, id).await {
+        return r;
+    }
+    let shared = body.shared;
+    match st.db.call(move |c| q::set_shared(c, id, shared).and_then(|_| q::room_by_id(c, id))).await {
+        Ok(Some(r)) => {
+            st.rooms.shared_changed(id, shared).await;
+            Json(room_json(&st, &r, owner).await).into_response()
+        }
+        Ok(None) => json_error(StatusCode::NOT_FOUND, "Raum nicht gefunden"),
         Err(e) => internal(e),
     }
 }

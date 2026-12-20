@@ -309,3 +309,61 @@ async fn role_rechecked_after_ten_minutes() {
     assert_eq!(calls.last().unwrap()["grant_type"], "refresh_token");
     assert_eq!(calls.last().unwrap()["refresh_token"], "rt");
 }
+
+#[tokio::test]
+async fn shared_rooms_visible_to_other_watchmasters() {
+    let e = env(&[("RT_ALLOWED_USER_IDS", "111,222")], "111").await;
+    let owner = login(&e).await;
+    let r = call(&e, "POST", "/api/rooms", Some(&owner), Some(ORIGIN), Some(json!({"name": "Filmabend"}))).await;
+    let room = r.json();
+    assert_eq!(room["mine"], true);
+    assert_eq!(room["shared"], false);
+    let id = room["id"].as_i64().unwrap();
+
+    *e.fd.user_id.lock().unwrap() = "222".into();
+    let other = login(&e).await;
+    *e.fd.user_id.lock().unwrap() = "999".into();
+    let guest = login(&e).await;
+
+    // private by default
+    let list = call(&e, "GET", "/api/rooms", Some(&other), None, None).await.json();
+    assert!(list.as_array().unwrap().is_empty());
+
+    // only the owner may share it
+    let patch = |cookie: String, body: Value| {
+        let e = &e;
+        async move { call(e, "PATCH", &format!("/api/rooms/{id}"), Some(&cookie), Some(ORIGIN), Some(body)).await }
+    };
+    assert_eq!(patch(other.clone(), json!({"shared": true})).await.status, StatusCode::NOT_FOUND);
+    assert!(patch(owner.clone(), json!({"shared": "ja"})).await.status.is_client_error());
+    let r = call(&e, "PATCH", &format!("/api/rooms/{id}"), Some(&owner), None, Some(json!({"shared": true}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "PATCH needs the same-origin check");
+    let r = patch(owner.clone(), json!({"shared": true})).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", String::from_utf8_lossy(&r.body));
+    assert_eq!(r.json()["shared"], true);
+
+    // other WatchMasters see it, with owner name and link, but not as theirs
+    let list = call(&e, "GET", "/api/rooms", Some(&other), None, None).await.json();
+    let list = list.as_array().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0]["mine"], false);
+    assert_eq!(list[0]["shared"], true);
+    assert_eq!(list[0]["owner"], "Paul");
+    assert!(list[0]["invite_url"].as_str().unwrap().starts_with("http://localhost:8080/r/"));
+    // ... but cannot manage it
+    let r = call(&e, "POST", &format!("/api/rooms/{id}/invite"), Some(&other), Some(ORIGIN), None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    let r = call(&e, "DELETE", &format!("/api/rooms/{id}"), Some(&other), Some(ORIGIN), None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+
+    // people who may not create rooms see nothing
+    let list = call(&e, "GET", "/api/rooms", Some(&guest), None, None).await.json();
+    assert!(list.as_array().unwrap().is_empty());
+
+    // the owner still sees it as theirs; unsharing hides it again
+    let list = call(&e, "GET", "/api/rooms", Some(&owner), None, None).await.json();
+    assert_eq!(list[0]["mine"], true);
+    assert_eq!(patch(owner.clone(), json!({"shared": false})).await.status, StatusCode::OK);
+    let list = call(&e, "GET", "/api/rooms", Some(&other), None, None).await.json();
+    assert!(list.as_array().unwrap().is_empty());
+}

@@ -1,5 +1,7 @@
 // Small helpers shared by the pages. All URLs are relative to <base href>.
 
+import { icon } from './icons.js';
+
 export async function api(path, { method = 'GET', body } = {}) {
   const opts = { method, credentials: 'same-origin', headers: {} };
   if (body !== undefined) {
@@ -72,6 +74,29 @@ export function toast(message, { actionLabel, onAction, timeout = 5000, kind = '
   box.append(t);
   setTimeout(() => t.remove(), timeout);
   return t;
+}
+
+/**
+ * A question in our own dialog instead of the browser's confirm(). Resolves true only for the
+ * confirm button; Escape, the cancel button and a click beside the box all mean no. The cancel
+ * button has the focus, so a stray Enter does not delete anything.
+ */
+export function confirmDialog({ title, text, confirm = 'OK', danger = false, iconName = null }) {
+  return new Promise((resolve) => {
+    let answer = false;
+    const yes = el('button', { class: danger ? 'danger' : 'primary', onclick: () => { answer = true; d.close(); } },
+      ...(iconName ? [icon(iconName)] : []), confirm);
+    const no = el('button', { class: 'ghost', onclick: () => d.close() }, 'Abbrechen');
+    const d = el('dialog', { class: 'confirm', 'aria-labelledby': 'confirm-title' },
+      el('h2', { id: 'confirm-title' }, title),
+      ...(text ? [el('p', {}, text)] : []),
+      el('div', { class: 'row end' }, no, yes));
+    d.addEventListener('click', (e) => { if (e.target === d) d.close(); });
+    d.addEventListener('close', () => { d.remove(); resolve(answer); });
+    document.body.append(d);
+    d.showModal();
+    no.focus();
+  });
 }
 
 /** The wordmark in the header. */

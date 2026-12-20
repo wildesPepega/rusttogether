@@ -539,3 +539,49 @@ async fn invite_change_reaches_members() {
     let inv = a.expect(1000, is("invite")).await;
     assert_eq!(inv["url"], "http://localhost:8080/r/neuertoken");
 }
+
+#[tokio::test]
+async fn sharing_reaches_open_rooms() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    let w = a.welcome().await;
+    assert_eq!(w["room"]["shared"], false);
+    e.state.rooms.shared_changed(e.room_id, true).await;
+    let m = a.expect(1000, is("room")).await;
+    assert_eq!(m["room"]["shared"], true);
+}
+
+#[tokio::test]
+async fn reactions_reach_everyone_but_stay_out_of_chat() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    b.welcome().await;
+    a.send(json!({"t": "react", "emote": "Pog"})).await;
+    let m = b.expect(1000, is("reaction")).await;
+    assert_eq!((m["from"].as_str(), m["emote"].as_str()), (Some("Anna"), Some("Pog")));
+    a.expect(1000, is("reaction")).await;
+    for bad in ["", "zwei Worte", &"x".repeat(101)] {
+        a.send(json!({"t": "react", "emote": bad})).await;
+    }
+    assert!(b.try_expect(300, |v| v["t"] == "reaction").await.is_none(), "bad names are dropped");
+    assert!(b.try_expect(100, |v| v["t"] == "chat").await.is_none(), "reactions are not chat");
+    let w = Client::connect(&e, &e.token, "Cleo", "cc").await.welcome().await;
+    assert!(w["chat"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn reactions_are_throttled() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    for _ in 0..20 {
+        a.send(json!({"t": "react", "emote": "Pog"})).await;
+    }
+    let mut got = 0;
+    while a.try_expect(300, |v| v["t"] == "reaction").await.is_some() {
+        got += 1;
+    }
+    assert!((1..=6).contains(&got), "{got} reactions got through");
+}

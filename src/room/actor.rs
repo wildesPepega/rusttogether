@@ -56,6 +56,7 @@ enum Cmd {
     Prepared { video: VideoId, status: MediaStatus },
     Segments { video: VideoId, segments: Vec<Segment> },
     InviteChanged { token: String },
+    SharedChanged { shared: bool },
     Delete,
 }
 
@@ -134,6 +135,12 @@ impl Rooms {
         }
     }
 
+    pub async fn shared_changed(&self, room_id: i64, shared: bool) {
+        if let Some(h) = self.handles.lock().await.get(&room_id) {
+            let _ = h.tx.send(Cmd::SharedChanged { shared }).await;
+        }
+    }
+
     pub async fn online_count(&self, room_id: i64) -> usize {
         self.handles.lock().await.get(&room_id).filter(|h| !h.is_closed()).map(|h| h.online()).unwrap_or(0)
     }
@@ -153,6 +160,7 @@ struct Member {
     out: mpsc::Sender<ServerMsg>,
     cmd_limit: RateLimiter,
     chat_limit: RateLimiter,
+    react_limit: RateLimiter,
 }
 
 impl Member {
@@ -352,7 +360,7 @@ impl Actor {
     }
 
     fn room_info(&self) -> RoomInfo {
-        RoomInfo { id: self.row.id, name: self.row.name.clone(), categories: self.row.categories.clone() }
+        RoomInfo { id: self.row.id, name: self.row.name.clone(), categories: self.row.categories.clone(), shared: self.row.shared }
     }
 
     fn invite_url(&self) -> String {
@@ -632,6 +640,10 @@ impl Actor {
                 // members who are inside keep their access across reconnects
                 self.broadcast(ServerMsg::Invite { url: self.invite_url() });
             }
+            Cmd::SharedChanged { shared } => {
+                self.row.shared = shared;
+                self.broadcast(ServerMsg::Room { room: self.room_info() });
+            }
             Cmd::Delete => {
                 for m in self.members.values() {
                     let _ = m.out.try_send(ServerMsg::Deleted);
@@ -674,6 +686,7 @@ impl Actor {
             out,
             cmd_limit: RateLimiter::new(10, Duration::from_secs(1)),
             chat_limit: RateLimiter::new(5, Duration::from_secs(5)),
+            react_limit: RateLimiter::new(5, Duration::from_secs(3)),
         };
         self.members.insert(id, member);
         self.online.store(self.members.len(), Ordering::SeqCst);
@@ -764,7 +777,12 @@ impl Actor {
         let now = now_secs();
         let is_control = !matches!(
             msg,
-            ClientMsg::Chat { .. } | ClientMsg::Status { .. } | ClientMsg::RefreshToken | ClientMsg::Ping { .. } | ClientMsg::Hello { .. }
+            ClientMsg::Chat { .. }
+                | ClientMsg::React { .. }
+                | ClientMsg::Status { .. }
+                | ClientMsg::RefreshToken
+                | ClientMsg::Ping { .. }
+                | ClientMsg::Hello { .. }
         );
         if is_control {
             let ok = self.members.get_mut(&id).is_some_and(|m| m.cmd_limit.check(Instant::now()));
@@ -870,6 +888,14 @@ impl Actor {
                 let matches = self.current.as_ref().is_some_and(|c| c.video.as_str() == video);
                 if matches && self.pb.duration > 0.0 && self.pb.position_at(now) >= self.pb.duration - 1.0 {
                     self.advance().await;
+                }
+            }
+            ClientMsg::React { emote } => {
+                // clients only draw names they know as emotes, so the server checks the shape only
+                let valid = !emote.is_empty() && emote.chars().count() <= 100 && !emote.chars().any(|c| c.is_whitespace() || c.is_control());
+                // too fast: dropped without a message, nobody needs an error toast for this
+                if valid && self.members.get_mut(&id).is_some_and(|m| m.react_limit.check(Instant::now())) {
+                    self.broadcast(ServerMsg::Reaction { from: name, emote });
                 }
             }
             ClientMsg::Chat { text } => {

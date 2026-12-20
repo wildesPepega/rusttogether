@@ -1,14 +1,16 @@
-import { api, el, clear, copyText, toast, initials, brand } from './api.js';
+import { api, el, clear, copyText, toast, initials, brand, confirmDialog } from './api.js';
 import { estimateOffset, expectedPosition, formatTime, decideSync } from './sync.js';
 import { Player, pickCodecs, CATEGORY_NAMES } from './player.js';
 import { icon } from './icons.js';
 import { tokenize, stackZeroWidth, completeEmote, nameColor } from './chat.js';
-import { isLink, formatViews } from './ui.js';
+import { isLink, formatViews, waitingText } from './ui.js';
 
 const BAN_MESSAGE = 'Du wurdest aus diesem Raum entfernt.';
 const RECONNECT_DELAYS = [1, 2, 5, 10];
 const ALL_CATEGORIES = Object.keys(CATEGORY_NAMES);
 const STATE_LABELS = { loading: 'lädt', ready: 'bereit', playing: 'schaut', buffering: 'puffert' };
+const STATE_ICONS = { loading: 'spinner', ready: 'check', playing: 'play', buffering: 'spinner' };
+const RECENT_REACTIONS = 'rt_recent_reactions';
 const CHAT_KEEP = 150;
 const LOG_KEEP = 200;
 
@@ -259,6 +261,11 @@ function handle(m) {
     case 'members': st.members = m.members; renderMembers(); renderNow(); return;
     case 'chat': addChat(m.line); return;
     case 'log': addLog(m.line); return;
+    case 'reaction': {
+      const e = st.emotes.get(m.emote);
+      if (e && st.player) st.player.react(`emote/${e.id}`, m.from);
+      return;
+    }
     case 'segments':
       st.segments = m.segments;
       st.segVideo = m.video;
@@ -582,6 +589,7 @@ async function loadEmotes() {
     st.emotes = new Map((res.emotes || []).map((e) => [e.name, e]));
     st.emoteNames = [...st.emotes.keys()];
     if (st.ui) renderChat();
+    if (st.player) st.player.btnReact.classList.toggle('hidden', !st.emotes.size);
   } catch { /* chat works without emotes */ }
 }
 
@@ -594,12 +602,11 @@ function buildUi() {
   ui.title = el('h1', { class: 'room-title' });
   ui.online = el('span', { class: 'badge online', title: 'Leute im Raum' });
   ui.settingsBtn = el('button', { class: 'round hidden', title: 'Raumeinstellungen', 'aria-label': 'Raumeinstellungen', onclick: openSettings }, icon('settings'));
-  ui.leaveBtn = el('button', { class: 'small leave', title: 'Raum verlassen', 'aria-label': 'Raum verlassen', onclick: leaveRoom },
-    icon('logout'), el('span', { class: 'label' }, 'Verlassen'));
+  ui.leaveBtn = el('button', { class: 'round leave', title: 'Raum verlassen', 'aria-label': 'Raum verlassen', onclick: leaveRoom },
+    icon('logout'));
   ui.conn = el('div', { class: 'conn hidden', role: 'status' }, icon('offline'), 'Verbindung verloren – verbinde neu…');
   ui.nowTitle = el('div', { class: 'now-title' });
   ui.nowMeta = el('div', { class: 'now-meta muted' });
-  ui.waiting = el('div', { class: 'waiting' });
   const search = buildSearch();
   ui.searchInput = search.input;
 
@@ -652,7 +659,7 @@ function buildUi() {
     el('div', { class: 'main' },
       el('section', { class: 'stage' },
         playerRoot,
-        el('div', { class: 'note mint now' }, el('span', { class: 'pin' }), ui.nowTitle, ui.nowMeta, ui.waiting)),
+        el('div', { class: 'note mint now' }, el('span', { class: 'pin' }), ui.nowTitle, ui.nowMeta)),
       el('aside', { class: 'side sheet' }, ui.tabs, ui.panels))),
   ui.dialog, ui.kickDialog);
   showTab('queue');
@@ -667,6 +674,8 @@ function buildUi() {
     return;
   }
   const p = st.player;
+  p.reactContent = buildReactions;
+  p.btnReact.classList.toggle('hidden', !st.emotes.size);
   p.on('play', () => send({ t: 'play' }));
   p.on('pause', () => send({ t: 'pause' }));
   p.on('next', () => send({ t: 'next' }));
@@ -781,9 +790,7 @@ function renderNow() {
     ui.nowTitle.textContent = st.current.title;
     ui.nowMeta.textContent = `${formatTime(st.current.duration)} · hinzugefügt von ${st.current.added_by}`;
   }
-  const loading = st.members.filter((m) => m.state === 'loading').length;
-  ui.waiting.textContent = st.current && !st.playback.playing && loading > 0
-    ? `${loading} ${loading === 1 ? 'lädt' : 'laden'} noch…` : '';
+  if (st.player) st.player.setNotice(st.current ? waitingText(st.members, st.you, st.playback.playing) : '');
   clear(ui.online).append(icon('users'), `${st.members.length} online`);
   if (st.player) {
     if (!st.current) {
@@ -858,7 +865,9 @@ function renderMembers() {
       av,
       el('span', { class: `member-name c${nameColor(m.name)}` }, m.name, m.id === st.you ? ' (du)' : ''),
       m.owner ? el('span', { class: 'crown', title: 'Raumbesitzer' }, icon('crown')) : null,
-      el('span', { class: `state state-${m.state}` }, STATE_LABELS[m.state] || m.state),
+      el('span', { class: `state state-${m.state}` },
+        STATE_ICONS[m.state] ? icon(STATE_ICONS[m.state], m.state === 'loading' || m.state === 'buffering' ? 'spin' : '') : null,
+        STATE_LABELS[m.state] || m.state),
       st.owner && m.id !== st.you
         ? el('button', { class: 'mini danger', title: 'Rauswerfen', 'aria-label': `${m.name} rauswerfen`, onclick: () => openKick(m) }, icon('kick')) : null));
   }
@@ -891,6 +900,24 @@ function openKick(m) {
   d.showModal();
 }
 
+function sharedToggle() {
+  const cb = el('input', { type: 'checkbox', checked: !!st.room.shared });
+  cb.addEventListener('change', async () => {
+    cb.disabled = true;
+    try {
+      await api(`api/rooms/${st.room.id}`, { method: 'PATCH', body: { shared: cb.checked } });
+    } catch (e) {
+      cb.checked = !cb.checked;
+      toast(e.message, { kind: 'error' });
+    } finally {
+      cb.disabled = false;
+    }
+  });
+  return el('label', { class: 'check top' }, cb,
+    el('span', {}, 'Für alle WatchMaster sichtbar',
+      el('small', { class: 'muted block' }, 'Andere WatchMaster sehen den Raum dann auf ihrer Startseite und können über den Link beitreten. Verwalten kannst nur du ihn.')));
+}
+
 function renderSettings() {
   if (!st.ui || !st.owner || !st.room) return;
   const d = st.ui.dialog;
@@ -913,12 +940,21 @@ function renderSettings() {
     el('p', {}, el('button', {
       class: 'small',
       onclick: async () => {
-        if (!confirm('Neuen Link erzeugen? Der alte Link funktioniert dann nicht mehr. Wer gerade im Raum ist, bleibt drin.')) return;
+        const ok = await confirmDialog({
+          title: 'Neuen Link erzeugen?',
+          text: 'Der alte Link funktioniert dann nicht mehr. Wer gerade im Raum ist, bleibt drin und bekommt den neuen Link.',
+          confirm: 'Link erneuern',
+          iconName: 'link',
+          danger: true,
+        });
+        if (!ok) return;
         try {
           await api(`api/rooms/${st.room.id}/invite`, { method: 'POST' });
         } catch (e) { toast(e.message, { kind: 'error' }); }
       },
     }, icon('link'), 'Link erneuern')),
+    el('h3', {}, 'Sichtbarkeit'),
+    sharedToggle(),
     el('h3', {}, 'SponsorBlock: automatisch überspringen'),
     el('div', { class: 'checks' }, boxes),
     el('div', { class: 'row end' }, el('button', { class: 'primary', onclick: () => d.close() }, icon('check'), 'Fertig')));
@@ -963,6 +999,46 @@ function tryPlay() {
 
 let loading = false;
 
+/** The reaction menu: recently used emotes, a filter and the full list (no zero-width overlays). */
+function buildReactions() {
+  let recent = JSON.parse(localStorage.getItem(RECENT_REACTIONS) || '[]').filter((n) => st.emotes.has(n));
+  const pick = (name) => {
+    send({ t: 'react', emote: name });
+    recent = [name, ...recent.filter((n) => n !== name)].slice(0, 8);
+    localStorage.setItem(RECENT_REACTIONS, JSON.stringify(recent));
+  };
+  const button = (name) => el('button', { class: 'react-btn', type: 'button', title: name, 'aria-label': name, onclick: () => pick(name) },
+    el('img', { src: `emote/${st.emotes.get(name).id}`, alt: '', loading: 'lazy' }));
+  const grid = el('div', { class: 'react-grid' });
+  const filter = el('input', { class: 'react-filter', placeholder: 'Emote suchen…', 'aria-label': 'Emote suchen', autocomplete: 'off' });
+  const fill = () => {
+    const q = filter.value.trim().toLowerCase();
+    const names = st.emoteNames.filter((n) => !st.emotes.get(n).zw && (!q || n.toLowerCase().includes(q))).slice(0, 120);
+    clear(grid).append(...names.map(button));
+    if (!names.length) grid.append(el('p', { class: 'muted small' }, 'Kein Emote gefunden'));
+  };
+  filter.addEventListener('input', fill);
+  filter.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const first = grid.querySelector('button');
+    if (first) first.click();
+  });
+  fill();
+  return el('div', { class: 'react-body' },
+    recent.length ? el('div', { class: 'react-recent' }, ...recent.map(button)) : null,
+    filter, grid);
+}
+
+/** Chapters and seek-bar previews; a video without them simply shows neither. */
+async function loadExtras(video) {
+  const q = () => `t=${encodeURIComponent(st.mediaToken)}`;
+  try {
+    const x = await api(`media/${video}/extras?${q()}`);
+    if (st.player) st.player.setExtras(video, x, (n) => `media/${video}/sb/${n}?${q()}`);
+  } catch { /* nothing to show */ }
+}
+
 async function ensureLoaded() {
   const p = st.player;
   const cur = st.current;
@@ -979,6 +1055,7 @@ async function ensureLoaded() {
     st.reported = null;
     const ok = await p.load(cur.video, st.mediaToken, st.codecs, start, cur.duration);
     if (ok && st.segVideo === cur.video) p.setSegments(st.segments, cur.duration);
+    if (ok) loadExtras(cur.video);
     reportState();
     return ok && st.current && st.current.video === cur.video;
   } catch (err) {

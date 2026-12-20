@@ -187,3 +187,48 @@ async fn waits_for_available_at() {
     assert!(t0.elapsed() >= std::time::Duration::from_millis(900), "{:?}", t0.elapsed());
     assert_eq!(e.resolver.calls(), 1, "no re-resolve loop");
 }
+
+#[tokio::test]
+async fn chapters_and_preview_sheets() {
+    let e = env_with(fixture_files(), |r| r.storyboard = true).await;
+    let t = token(&e, 1, "s1");
+    let (st, h, body) = get(&e, &format!("/media/{FIXTURE_ID}/extras?t={t}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h["content-type"].starts_with("application/json"));
+    let x: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(x["chapters"][1]["title"], "Rüssel");
+    assert_eq!(x["chapters"][1]["start"], 8.0);
+    let sb = &x["storyboard"];
+    assert_eq!((sb["width"].as_u64(), sb["rows"].as_u64(), sb["columns"].as_u64()), (Some(160), Some(5), Some(5)));
+    assert_eq!(sb["interval"], 5.0);
+    assert_eq!(sb["sheets"], 2, "only the count: YouTube's signed URLs stay on the server");
+    assert!(!String::from_utf8_lossy(&body).contains("http"));
+
+    // sheets come through the server and are fetched from YouTube once
+    let uri = format!("/media/{FIXTURE_ID}/sb/1?t={t}");
+    let (st, h, body) = get(&e, &uri, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h["content-type"], "image/jpeg");
+    assert_eq!(body, b"sheet-1.jpg");
+    assert_eq!(get(&e, &uri, None).await.2, b"sheet-1.jpg");
+    assert_eq!(e.stats.hits("sb"), 1);
+
+    assert_eq!(get(&e, &format!("/media/{FIXTURE_ID}/sb/2?t={t}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&e, &format!("/media/{FIXTURE_ID}/sb/x?t={t}"), None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get(&e, &format!("/media/{FIXTURE_ID}/sb/0"), None).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(get(&e, &format!("/media/{FIXTURE_ID}/extras"), None).await.0, StatusCode::FORBIDDEN);
+    // not in this room
+    assert_eq!(get(&e, &format!("/media/aaaaaaaaaaa/extras?t={t}"), None).await.0, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn extras_without_storyboard() {
+    let e = env().await;
+    let t = token(&e, 1, "s1");
+    let (st, _, body) = get(&e, &format!("/media/{FIXTURE_ID}/extras?t={t}"), None).await;
+    assert_eq!(st, StatusCode::OK);
+    let x: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(x["chapters"], serde_json::json!([]));
+    assert!(x["storyboard"].is_null());
+    assert_eq!(get(&e, &format!("/media/{FIXTURE_ID}/sb/0?t={t}"), None).await.0, StatusCode::NOT_FOUND);
+}

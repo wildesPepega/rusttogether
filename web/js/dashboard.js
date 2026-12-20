@@ -1,4 +1,4 @@
-import { api, el, clear, copyText, toast, brand } from './api.js';
+import { api, el, clear, copyText, toast, brand, confirmDialog } from './api.js';
 import { icon } from './icons.js';
 
 const app = document.getElementById('app');
@@ -61,27 +61,62 @@ function noPermissionView(me) {
   ];
 }
 
-function roomNote(room, i, reload) {
+function linkRow(room) {
   const link = el('input', { class: 'link-field', readonly: true, value: room.invite_url, 'aria-label': 'Einladungslink' });
   link.addEventListener('focus', () => link.select());
+  return el('div', { class: 'room-link' },
+    link,
+    el('button', {
+      class: 'round', title: 'Link kopieren', 'aria-label': 'Link kopieren',
+      onclick: async () => toast(await copyText(room.invite_url) ? 'Link kopiert' : 'Kopieren fehlgeschlagen'),
+    }, icon('copy')));
+}
+
+function roomHead(room, ...extra) {
+  return el('div', { class: 'room-head' },
+    el('a', { class: 'room-name', href: room.invite_url, text: room.name }),
+    el('span', { class: 'spacer' }),
+    ...extra,
+    el('span', { class: room.online > 0 ? 'badge live' : 'badge' }, icon('users'), `${room.online} online`));
+}
+
+function sharedSwitch(room, reload) {
+  const cb = el('input', { type: 'checkbox', checked: room.shared });
+  cb.addEventListener('change', async () => {
+    cb.disabled = true;
+    try {
+      await api(`api/rooms/${room.id}`, { method: 'PATCH', body: { shared: cb.checked } });
+      toast(cb.checked ? 'Andere WatchMaster sehen den Raum jetzt' : 'Der Raum ist wieder nur für dich sichtbar');
+      reload();
+    } catch (e) {
+      cb.checked = !cb.checked;
+      toast(e.message, { kind: 'error' });
+    } finally {
+      cb.disabled = false;
+    }
+  });
+  return el('label', { class: 'check' }, cb, 'Für alle WatchMaster sichtbar');
+}
+
+function roomNote(room, i, reload) {
   return el('li', { class: `note room ${NOTE_COLORS[i % NOTE_COLORS.length]} ${i % 2 ? 'tilt-r' : 'tilt-l'}` },
     el('span', { class: 'pin' }),
-    el('div', { class: 'room-head' },
-      el('a', { class: 'room-name', href: room.invite_url, text: room.name }),
-      el('span', { class: 'spacer' }),
-      el('span', { class: room.online > 0 ? 'badge live' : 'badge' }, icon('users'), `${room.online} online`)),
-    el('div', { class: 'room-link' },
-      link,
-      el('button', {
-        class: 'round', title: 'Link kopieren', 'aria-label': 'Link kopieren',
-        onclick: async () => toast(await copyText(room.invite_url) ? 'Link kopiert' : 'Kopieren fehlgeschlagen'),
-      }, icon('copy'))),
+    roomHead(room, room.shared ? el('span', { class: 'badge', title: 'Für alle WatchMaster sichtbar' }, icon('eye'), 'geteilt') : null),
+    linkRow(room),
+    sharedSwitch(room, reload),
     el('div', { class: 'room-actions' },
       el('a', { class: 'button primary small', href: room.invite_url }, icon('door'), 'Öffnen'),
       el('button', {
         class: 'small',
         onclick: async () => {
-          if (!confirm(`Neuen Link für „${room.name}“ erzeugen? Der alte Link funktioniert dann nicht mehr.`)) return;
+          const ok = await confirmDialog({
+            title: `Neuen Link für „${room.name}“?`,
+            text: 'Der alte Link funktioniert dann nicht mehr. Wer gerade im Raum ist, bleibt drin und bekommt den neuen Link.',
+            confirm: 'Link erneuern',
+            iconName: 'link',
+            danger: true,
+          });
+          if (!ok) return;
           try {
             await api(`api/rooms/${room.id}/invite`, { method: 'POST' });
             toast('Neuer Link erzeugt');
@@ -92,7 +127,14 @@ function roomNote(room, i, reload) {
       el('button', {
         class: 'small danger',
         onclick: async () => {
-          if (!confirm(`Raum „${room.name}“ wirklich löschen?`)) return;
+          const ok = await confirmDialog({
+            title: `Raum „${room.name}“ löschen?`,
+            text: 'Warteschlange und Verlauf gehen verloren, der Link funktioniert nicht mehr. Das lässt sich nicht rückgängig machen.',
+            confirm: 'Löschen',
+            iconName: 'trash',
+            danger: true,
+          });
+          if (!ok) return;
           try {
             await api(`api/rooms/${room.id}`, { method: 'DELETE' });
             reload();
@@ -101,14 +143,32 @@ function roomNote(room, i, reload) {
       }, icon('trash'), 'Löschen')));
 }
 
+/** A room another WatchMaster shares: join and pass the link on, nothing to manage. */
+function sharedNote(room, i) {
+  return el('li', { class: `note room ${NOTE_COLORS[(i + 2) % NOTE_COLORS.length]} ${i % 2 ? 'tilt-l' : 'tilt-r'}` },
+    el('span', { class: 'pin' }),
+    roomHead(room),
+    el('p', { class: 'muted small owner-line' }, icon('crown'), `von ${room.owner || 'einem anderen WatchMaster'}`),
+    linkRow(room),
+    el('div', { class: 'room-actions' },
+      el('a', { class: 'button primary small', href: room.invite_url }, icon('door'), 'Beitreten')));
+}
+
 async function roomsView(me) {
   const list = el('ul', { class: 'rooms' });
+  const sharedList = el('ul', { class: 'rooms' });
+  const sharedBox = el('div', { class: 'hidden' }, el('h2', {}, 'Räume anderer WatchMaster'), sharedList);
   const reload = async () => {
     try {
       const rooms = await api('api/rooms');
+      const mine = rooms.filter((r) => r.mine);
+      const others = rooms.filter((r) => !r.mine);
       clear(list);
-      if (!rooms.length) list.append(el('li', { class: 'muted center' }, 'Noch keine Räume – leg oben einen an.'));
-      rooms.forEach((r, i) => list.append(roomNote(r, i, reload)));
+      if (!mine.length) list.append(el('li', { class: 'muted center' }, 'Noch keine Räume – leg oben einen an.'));
+      mine.forEach((r, i) => list.append(roomNote(r, i, reload)));
+      clear(sharedList);
+      others.forEach((r, i) => sharedList.append(sharedNote(r, i)));
+      sharedBox.classList.toggle('hidden', !others.length);
     } catch (e) {
       toast(e.message, { kind: 'error' });
     }
@@ -131,7 +191,8 @@ async function roomsView(me) {
       note('peach', 'tilt-r',
         el('span', { class: 'doodle' }, icon('film')),
         el('h2', {}, 'Neuer Raum'), form),
-      el('div', {}, el('h2', {}, 'Deine Räume'), list)),
+      el('div', {}, el('h2', {}, 'Deine Räume'), list),
+      sharedBox),
   ];
 }
 

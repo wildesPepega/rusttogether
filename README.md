@@ -5,9 +5,11 @@ Gemeinsam YouTube schauen – synchron, werbefrei und mit SponsorBlock.
 - Der Server holt die Videos per **yt-dlp** und reicht sie als DASH-Stream an alle im Raum weiter. Jeder Browser wählt Codec und Qualität selbst; Daten, die einmal geladen wurden, liegen im gemeinsamen Cache und werden nicht noch einmal bei YouTube abgerufen.
 - **Alle im Raum steuern**: Abspielen, Pause, Spulen, Warteschlange (auch Playlists), Verlauf. **YouTube-Suche** oben in der Leiste – Begriff eingeben oder Link einfügen.
 - **Chat mit 7TV-Emotes** (globale Emotes plus beliebige Emote-Sets, z. B. das deines Twitch-Kanals). Ereignisse wie „X ist beigetreten“ stehen getrennt davon im Tab **Log**.
-- **Player** mit Zahnrad-Menü für die Auflösung; die Bedienelemente blenden sich beim Abspielen nach kurzer Zeit aus.
+- **Player** mit Zahnrad-Menü für die Auflösung; die Bedienelemente blenden sich beim Abspielen nach kurzer Zeit aus. Die Zeitleiste zeigt **Kapitel** und beim Überfahren ein **Vorschaubild**.
+- **Emote-Reaktionen**: Ein Klick auf den Smiley im Player lässt ein Emote bei allen kurz übers Bild fliegen – auch im Vollbild.
+- **Wer lädt noch?** Der Player zeigt „Warte auf Anna…“ bzw. „Anna puffert gerade“, im Tab „Leute“ steht der Zustand jeder Person.
 - **SponsorBlock** überspringt Sponsor-Abschnitte für alle gleichzeitig, mit „Rückgängig“. Kategorien stellt der Raumbesitzer ein.
-- **Räume erstellen** dürfen nur freigeschaltete Personen, die **WatchMaster** (Login mit Discord). **Gäste** kommen über den Einladungslink, geben einen Namen ein oder würfeln einen – ohne Login.
+- **Räume erstellen** dürfen nur freigeschaltete Personen, die **WatchMaster** (Login mit Discord). Ein Raum kann **für alle WatchMaster sichtbar** geschaltet werden; sie sehen ihn dann auf ihrer Startseite, verwalten kann ihn nur der Besitzer. **Gäste** kommen über den Einladungslink, geben einen Namen ein oder würfeln einen – ohne Login.
 - Lässt sich ein Video nicht streamen, gibt es einen Knopf **„Herunterladen“** mit Fortschrittsbalken; danach läuft es aus der lokalen Datei.
 - **Aufräumen**: Videos, die eine Stunde lang (einstellbar) niemand angesehen hat, werden aus dem Cache gelöscht.
 - **Konsole im Log4J-Stil** (`[12:00:00] [Room/INFO]: …`), zusätzlich in `logs/latest.log`; ältere Logs werden gepackt.
@@ -44,7 +46,7 @@ Ordner im Server:
 | `rusttogether` | das hochgeladene Binary |
 | `bin/` | yt-dlp, deno, ffmpeg (werden bei „Reinstall“ neu geladen) |
 | `data/` | Datenbank (Räume, Warteschlangen, Sitzungen) und `secret.key` – **sichern** |
-| `cache/` | Video-Cache, Downloads, Vorschaubilder und Emotes, begrenzt durch `RT_CACHE_MAX_GB` und `RT_CACHE_TTL_MINUTES` – darf gelöscht werden |
+| `cache/` | Video-Cache, Downloads, Vorschaubilder (`thumbs/`, `storyboards/`) und Emotes, begrenzt durch `RT_CACHE_MAX_GB` und `RT_CACHE_TTL_MINUTES` – darf gelöscht werden |
 | `logs/` | `latest.log` und gepackte ältere Logs (`2026-12-20-1.log.gz`) |
 
 Ein Update von rusttogether: Server stoppen, neues Binary hochladen, starten. Räume und Links bleiben erhalten.
@@ -104,7 +106,7 @@ Videos, die YouTube nur noch über sein eigenes Protokoll ausliefert, zeigen „
 
 **7TV-Emotes**: Die globalen 7TV-Emotes sind immer dabei. Weitere Sets trägst du in `RT_7TV_EMOTE_SETS` ein, durch Komma getrennt. Die ID eines Sets findest du auf <https://7tv.app>: Kanal oder Set öffnen, die Adresse lautet dann `https://7tv.app/emote-sets/<ID>`. Gibt es einen Namen in mehreren Sets, gewinnt das zuerst genannte Set, danach die globalen. Der Server lädt die Listen alle 6 Stunden neu und speichert die Bilder in `cache/emotes/`; die Browser laden Emotes nur über den Server, nicht direkt bei 7TV. Im Chat ergänzt die Tab-Taste Emote-Namen, der Smiley-Knopf öffnet die Auswahl. Twitch-eigene Emotes sind nicht dabei – dafür bräuchte es Twitch-API-Schlüssel.
 
-**Aufräumen**: Jede Minute löscht der Server Videos (gestreamte Abschnitte und Downloads) und Vorschaubilder, die länger als `RT_CACHE_TTL_MINUTES` (Standard 60) niemand angesehen hat. Das Video, das in einem Raum mit Leuten gerade läuft, bleibt. Wird ein gelöschtes Video wieder abgespielt, lädt der Server es neu von YouTube. `0` schaltet das Aufräumen ab; dann begrenzt nur `RT_CACHE_MAX_GB`.
+**Aufräumen**: Jede Minute löscht der Server Videos (gestreamte Abschnitte und Downloads) und Vorschaubilder (auch die der Zeitleiste), die länger als `RT_CACHE_TTL_MINUTES` (Standard 60) niemand angesehen hat. Das Video, das in einem Raum mit Leuten gerade läuft, bleibt. Wird ein gelöschtes Video wieder abgespielt, lädt der Server es neu von YouTube. `0` schaltet das Aufräumen ab; dann begrenzt nur `RT_CACHE_MAX_GB`.
 
 **Logs**: Die Konsole zeigt Zeilen wie
 
@@ -154,7 +156,7 @@ Alle Werte kommen aus Umgebungsvariablen (im Egg: Variablen). Optional zusätzli
 
 - **Startseite** (`/`): der **WatchMaster-Login** mit Discord – nur für Leute, die Räume erstellen dürfen. Wer freigeschaltet ist, sieht die eigenen Räume: erstellen, Link kopieren, Link erneuern (der alte wird ungültig), löschen. Zuschauer brauchen die Startseite nicht, nur den Einladungslink.
 - **Raum** (`/r/<link>`): oben suchen oder einen YouTube-Link bzw. eine Playlist einfügen, Treffer mit **Einreihen** in die Liste legen. Rechts die Tabs Liste, Chat, Log, Leute, Verlauf. Tastatur: Leertaste (Pause), ←/→ (±5 s), `f` (Vollbild), `m` (stumm), `/` (Suche). Lautstärke und Auflösung (Zahnrad im Player) gelten nur für dich.
-- **Raumbesitzer** (per Discord angemeldet): Einstellungen (Regler-Symbol: SponsorBlock-Kategorien, Einladungslink), Personen rauswerfen – wahlweise mit neuem Link. Wer im Raum bleibt, bekommt den neuen Link automatisch.
+- **Raumbesitzer** (per Discord angemeldet): Einstellungen (Regler-Symbol: Einladungslink, Sichtbarkeit für andere WatchMaster, SponsorBlock-Kategorien), Personen rauswerfen – wahlweise mit neuem Link. Wer im Raum bleibt, bekommt den neuen Link automatisch.
 - Für Admins ohne Weboberfläche: `./rusttogether create-room --owner <discord-id> --name "Filmabend"` gibt den Einladungslink aus.
 
 ## 8. Entwicklung

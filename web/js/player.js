@@ -3,7 +3,7 @@
 import { el, clear } from './api.js';
 import { formatTime } from './sync.js';
 import { icon } from './icons.js';
-import { controlsHidden } from './ui.js';
+import { controlsHidden, storyboardTile, chapterAt } from './ui.js';
 
 const shaka = window.shaka;
 
@@ -78,14 +78,19 @@ export class Player {
     this.dragging = null;
     this.lastActivity = Date.now();
     this.overControls = false;
+    this.extras = { chapters: [], storyboard: null, sheetUrl: null };
+    /** Set by the room: builds the content of the reaction menu. */
+    this.reactContent = null;
 
     this.video = el('video', { playsinline: true, preload: 'auto' });
     this.video.volume = Number(localStorage.getItem('rt_volume') ?? 1);
     this.video.muted = this.userMuted;
     this.overlay = el('div', { class: 'player-overlay hidden' });
     this.badges = el('div', { class: 'player-badges' });
+    this.notice = el('div', { class: 'player-notice hidden', role: 'status' });
+    this.reactions = el('div', { class: 'reactions', 'aria-hidden': 'true' });
     this.buildControls();
-    clear(root).append(this.video, this.badges, this.overlay, this.controls, this.menu);
+    clear(root).append(this.video, this.reactions, this.badges, this.notice, this.overlay, this.controls, this.menu, this.reactMenu);
 
     shaka.polyfill.installAll();
     this.supported = shaka.Player.isBrowserSupported();
@@ -132,9 +137,13 @@ export class Player {
     this.bufLayer = el('div', { class: 'seek-buffer' });
     this.fill = el('div', { class: 'seek-fill' });
     this.knob = el('div', { class: 'seek-knob' });
-    this.tip = el('div', { class: 'seek-tip hidden' });
+    this.chapLayer = el('div', { class: 'seek-chapters' });
+    this.tipImg = el('div', { class: 'tip-img hidden' });
+    this.tipChapter = el('div', { class: 'tip-chapter hidden' });
+    this.tipTime = el('div', { class: 'tip-time' });
+    this.tip = el('div', { class: 'seek-tip hidden' }, this.tipImg, this.tipChapter, this.tipTime);
     this.seek = el('div', { class: 'seek', role: 'slider', 'aria-label': 'Zeitleiste', tabindex: -1 },
-      this.bufLayer, this.segLayer, this.fill, this.knob, this.tip);
+      this.bufLayer, this.segLayer, this.fill, this.chapLayer, this.knob, this.tip);
     this.seek.addEventListener('pointerdown', (e) => this.onSeekPointer(e));
     this.seek.addEventListener('pointermove', (e) => this.showTip(e));
     this.seek.addEventListener('pointerleave', () => { if (this.dragging == null) this.tip.classList.add('hidden'); });
@@ -155,15 +164,17 @@ export class Player {
       localStorage.setItem('rt_volume', this.volume.value);
       if (this.video.volume > 0 && this.userMuted) this.toggleMute();
     });
+    this.btnReact = btn('hidden', 'Mit Emote reagieren', 'smiley', () => this.toggleReact());
     this.btnGear = btn('', 'Qualität und mehr', 'gear', () => this.toggleMenu());
     this.btnFull = btn('', 'Vollbild (f)', 'fullscreen', () => this.toggleFullscreen());
     this.menu = el('div', { class: 'menu hidden', role: 'menu' });
+    this.reactMenu = el('div', { class: 'menu react-menu hidden', role: 'dialog', 'aria-label': 'Reaktionen' });
     this.controls = el('div', { class: 'controls' },
       this.seek,
       el('div', { class: 'ctrl-row' },
         this.btnPlay, this.btnNext, el('div', { class: 'volume-wrap' }, this.btnMute, this.volume), this.time,
         el('span', { class: 'spacer' }),
-        this.btnGear, this.btnFull));
+        this.btnReact, this.btnGear, this.btnFull));
     this.root.addEventListener('dblclick', (e) => {
       if (e.target === this.video) this.toggleFullscreen();
     });
@@ -175,12 +186,13 @@ export class Player {
     this.controls.addEventListener('pointerenter', () => { this.overControls = true; });
     this.controls.addEventListener('pointerleave', () => { this.overControls = false; });
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Escape' && this.menuOpen) { this.closeMenu(); return; }
+      if (e.key === 'Escape' && (this.menuOpen || this.reactOpen)) { this.closeMenu(); this.closeReact(); return; }
       const t = e.target;
       if (!(t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA'))) wake();
     });
     document.addEventListener('pointerdown', (e) => {
       if (this.menuOpen && !this.menu.contains(e.target) && !this.btnGear.contains(e.target)) this.closeMenu();
+      if (this.reactOpen && !this.reactMenu.contains(e.target) && !this.btnReact.contains(e.target)) this.closeReact();
     });
     setInterval(() => this.updateIdle(), 300);
   }
@@ -189,11 +201,69 @@ export class Player {
     return !this.menu.classList.contains('hidden');
   }
 
+  get reactOpen() {
+    return !this.reactMenu.classList.contains('hidden');
+  }
+
+  toggleReact() {
+    if (this.reactOpen) {
+      this.closeReact();
+      return;
+    }
+    this.closeMenu();
+    clear(this.reactMenu).append(...(this.reactContent ? [this.reactContent()] : []));
+    this.reactMenu.classList.remove('hidden');
+    const first = this.reactMenu.querySelector('input, button');
+    if (first) first.focus({ preventScroll: true });
+  }
+
+  closeReact() {
+    this.reactMenu.classList.add('hidden');
+  }
+
+  /** An emote that floats up over the video for a few seconds, with the sender's name. */
+  react(src, label) {
+    while (this.reactions.childElementCount >= 24) this.reactions.firstElementChild.remove();
+    const item = el('div', { class: 'reaction' }, el('img', { src, alt: '' }), el('span', {}, label));
+    item.style.left = `${6 + Math.random() * 82}%`;
+    item.style.setProperty('--sway', `${Math.round((Math.random() * 2 - 1) * 28)}px`);
+    item.addEventListener('animationend', () => item.remove());
+    this.reactions.append(item);
+  }
+
+  /** "Warte auf …" in the corner; empty text hides it. */
+  setNotice(text) {
+    if (this.notice.dataset.text === text) return;
+    this.notice.dataset.text = text;
+    clear(this.notice).append(...(text ? [icon('spinner', 'spin'), el('span', {}, text)] : []));
+    this.notice.classList.toggle('hidden', !text);
+  }
+
+  /** Chapters and seek-bar previews of the loaded video; `sheetUrl(n)` gives the n-th sheet. */
+  setExtras(video, data, sheetUrl) {
+    if (video !== this.loaded) return;
+    this.extras = { chapters: data.chapters || [], storyboard: data.storyboard || null, sheetUrl };
+    this.renderChapters();
+  }
+
+  renderChapters() {
+    clear(this.chapLayer);
+    const d = this.totalDuration();
+    if (!d) return;
+    for (const c of this.extras.chapters) {
+      if (c.start <= 0 || c.start >= d) continue;
+      const mark = el('div', { class: 'chap' });
+      mark.style.left = `${(c.start / d) * 100}%`;
+      this.chapLayer.append(mark);
+    }
+  }
+
   toggleMenu() {
     if (this.menuOpen) {
       this.closeMenu();
       return;
     }
+    this.closeReact();
     this.renderMenu();
     this.menu.classList.remove('hidden');
     const first = this.menu.querySelector('button');
@@ -228,7 +298,7 @@ export class Player {
     const hidden = controlsHidden({
       playing: !this.video.paused,
       idleMs: Date.now() - this.lastActivity,
-      menuOpen: this.menuOpen,
+      menuOpen: this.menuOpen || this.reactOpen,
       dragging: this.dragging != null,
       pointerOverControls: this.overControls,
     });
@@ -239,8 +309,27 @@ export class Player {
     const d = this.totalDuration();
     if (!d) return;
     const f = this.seekFraction(e);
-    this.tip.textContent = formatTime(f * d);
-    this.tip.style.left = `${f * 100}%`;
+    const t = f * d;
+    this.tipTime.textContent = formatTime(t);
+    const ch = chapterAt(this.extras.chapters, t);
+    this.tipChapter.textContent = ch ? ch.title : '';
+    this.tipChapter.classList.toggle('hidden', !ch || !ch.title);
+    const sb = this.extras.storyboard;
+    if (sb && sb.sheets > 0) {
+      const tile = storyboardTile(sb, t);
+      Object.assign(this.tipImg.style, {
+        width: `${sb.width}px`,
+        height: `${sb.height}px`,
+        backgroundImage: `url("${this.extras.sheetUrl(tile.sheet)}")`,
+        backgroundPosition: `-${tile.x}px -${tile.y}px`,
+      });
+    }
+    this.tipImg.classList.toggle('hidden', !sb);
+    this.tip.classList.toggle('wide', !!(sb || ch));
+    // keep the tip inside the bar near both ends
+    const w = this.seek.getBoundingClientRect().width;
+    const half = sb ? sb.width / 2 + 8 : (ch ? 90 : 24);
+    this.tip.style.left = `${Math.min(w - half, Math.max(half, f * w))}px`;
     this.tip.classList.remove('hidden');
   }
 
@@ -355,6 +444,7 @@ export class Player {
       seg.style.background = CATEGORY_COLORS[s.category] || '#888';
       this.segLayer.append(seg);
     }
+    this.renderChapters();
   }
 
   showOverlay(...content) {
@@ -367,6 +457,8 @@ export class Player {
     this.token = token;
     this.duration = duration || 0;
     this.loaded = null;
+    this.extras = { chapters: [], storyboard: null, sheetUrl: null };
+    this.renderChapters();
     await this.ready;
     const q = new URLSearchParams({ t: token, v: codecs.v.join(','), a: codecs.a.join(',') });
     const url = new URL(`media/${videoId}/manifest.mpd?${q}`, document.baseURI).toString();
@@ -380,9 +472,12 @@ export class Player {
   async unload() {
     this.loadSeq++;
     this.loaded = null;
+    this.closeReact();
     this.trickRate = 1;
     this.duration = 0;
     this.setSegments([], 0);
+    this.extras = { chapters: [], storyboard: null, sheetUrl: null };
+    this.renderChapters();
     try { await this.shaka.unload(); } catch { /* ignore */ }
     this.updateUi();
   }

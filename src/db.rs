@@ -30,6 +30,10 @@ pub struct RoomRow {
     pub current: Option<StoredEntry>,
     pub position: f64,
     pub banned: Vec<String>,
+    /// Listed for every WatchMaster, not only the owner.
+    pub shared: bool,
+    /// The owner's Discord display name, as of their last visit to the room list.
+    pub owner_name: String,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -94,6 +98,11 @@ CREATE TABLE sponsor_cache (
 );
 ";
 
+const SCHEMA_V2: &str = "
+ALTER TABLE rooms ADD COLUMN shared INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE rooms ADD COLUMN owner_name TEXT NOT NULL DEFAULT '';
+";
+
 fn migrate(c: &mut Connection) -> rusqlite::Result<()> {
     c.execute_batch("PRAGMA foreign_keys=ON;")?;
     let v: i64 = c.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -101,6 +110,12 @@ fn migrate(c: &mut Connection) -> rusqlite::Result<()> {
         let tx = c.transaction()?;
         tx.execute_batch(SCHEMA_V1)?;
         tx.execute_batch("PRAGMA user_version = 1;")?;
+        tx.commit()?;
+    }
+    if v < 2 {
+        let tx = c.transaction()?;
+        tx.execute_batch(SCHEMA_V2)?;
+        tx.execute_batch("PRAGMA user_version = 2;")?;
         tx.commit()?;
     }
     Ok(())
@@ -151,7 +166,7 @@ pub mod q {
 
     const SESSION_COLS: &str = "id, discord_id, name, avatar, access_token, refresh_token, token_expires, can_create, role_checked_at, expires_at";
     const ROOM_COLS: &str =
-        "id, owner_id, name, invite_token, categories, current_video, current_title, current_duration, current_added_by, position, banned";
+        "id, owner_id, name, invite_token, categories, current_video, current_title, current_duration, current_added_by, position, banned, shared, owner_name";
 
     fn session_row(r: &rusqlite::Row) -> rusqlite::Result<SessionRow> {
         Ok(SessionRow {
@@ -186,6 +201,8 @@ pub mod q {
             },
             position: r.get(9)?,
             banned: parse_list(r.get(10)?),
+            shared: r.get(11)?,
+            owner_name: r.get(12)?,
         })
     }
 
@@ -269,6 +286,22 @@ pub mod q {
     pub fn rooms_by_owner(c: &Connection, owner: u64) -> rusqlite::Result<Vec<RoomRow>> {
         let mut st = c.prepare(&format!("SELECT {ROOM_COLS} FROM rooms WHERE owner_id = ?1 ORDER BY id"))?;
         st.query_map(params![owner as i64], room_row)?.collect()
+    }
+
+    /// Rooms other WatchMasters have shared, oldest first.
+    pub fn shared_rooms_except(c: &Connection, owner: u64) -> rusqlite::Result<Vec<RoomRow>> {
+        let mut st = c.prepare(&format!("SELECT {ROOM_COLS} FROM rooms WHERE shared = 1 AND owner_id != ?1 ORDER BY id"))?;
+        st.query_map(params![owner as i64], room_row)?.collect()
+    }
+
+    pub fn set_shared(c: &Connection, id: i64, shared: bool) -> rusqlite::Result<()> {
+        c.execute("UPDATE rooms SET shared = ?2 WHERE id = ?1", params![id, shared])?;
+        Ok(())
+    }
+
+    pub fn set_owner_name(c: &Connection, owner: u64, name: &str) -> rusqlite::Result<()> {
+        c.execute("UPDATE rooms SET owner_name = ?2 WHERE owner_id = ?1", params![owner as i64, name])?;
+        Ok(())
     }
 
     pub fn delete_room(c: &Connection, id: i64) -> rusqlite::Result<()> {
@@ -509,5 +542,28 @@ mod tests {
         let p = dir.path().join("x.db");
         Db::open(&p).unwrap();
         Db::open(&p).unwrap();
+    }
+
+    #[test]
+    fn v1_database_keeps_rooms_private_after_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("old.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch(SCHEMA_V1).unwrap();
+            c.execute_batch("PRAGMA user_version = 1;").unwrap();
+            c.execute("INSERT INTO rooms (owner_id, name, invite_token, categories) VALUES (7, 'Alt', 'tok', '[]')", []).unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        let c = db.0.lock().unwrap();
+        let r = q::room_by_token(&c, "tok").unwrap().unwrap();
+        assert_eq!(r.name, "Alt");
+        assert!(!r.shared);
+        assert_eq!(r.owner_name, "");
+        q::set_shared(&c, r.id, true).unwrap();
+        q::set_owner_name(&c, 7, "Anna").unwrap();
+        assert!(q::shared_rooms_except(&c, 7).unwrap().is_empty());
+        let shared = q::shared_rooms_except(&c, 8).unwrap();
+        assert_eq!((shared.len(), shared[0].owner_name.as_str()), (1, "Anna"));
     }
 }

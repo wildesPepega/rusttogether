@@ -91,7 +91,9 @@ impl AppState {
             return;
         }
         self.media.sweep(ttl);
-        crate::media::cache::prune_old_files(&self.cfg.cache_dir.join("thumbs"), Duration::from_secs(ttl));
+        for dir in ["thumbs", "storyboards"] {
+            crate::media::cache::prune_old_files(&self.cfg.cache_dir.join(dir), Duration::from_secs(ttl));
+        }
     }
 
     /// At most 10 searches per minute and media session.
