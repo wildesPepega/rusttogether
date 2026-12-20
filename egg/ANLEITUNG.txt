@@ -35,8 +35,10 @@ Inhalt dieser ZIP:
    In der Konsole erscheint
      [12:00:00] [Server/INFO]: rusttogether listening on 0.0.0.0:<Port>
    Dann die Öffentliche URL im Browser öffnen und mit Discord anmelden.
-   Die Konsole wird zusätzlich in logs/latest.log geschrieben; ältere Logs
-   liegen gepackt daneben (logs/<Datum>-<n>.log.gz).
+   In der Konsole erkennst du Servermeldungen an der türkisen Kennzeichnung,
+   Raumereignisse an der blauen und den Chat an der pinken. Warnungen sind
+   gelb, Fehler rot. In logs/latest.log stehen die Meldungen ohne Farbcodes.
+   Ältere Logs liegen gepackt daneben (logs/<Datum>-<n>.log.gz).
 
 6. Verwaltung
    Nur das Discord-Konto 479277901171392532 hat über den Knopf "Admin" Zugriff.

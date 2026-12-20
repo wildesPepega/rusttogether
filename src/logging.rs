@@ -46,19 +46,35 @@ pub fn component(target: &str) -> &str {
     }
 }
 
+const RESET: &str = "\x1b[0m";
+const GRAY: &str = "\x1b[90m";
+
+fn component_color(component: &str) -> &'static str {
+    match component {
+        "Server" => "\x1b[96m",                        // cyan
+        "Room" => "\x1b[94m",                          // blue
+        "Chat" => "\x1b[95m",                          // magenta
+        "Media" | "Download" | "yt-dlp" => "\x1b[36m", // teal
+        "Auth" | "Web" | "DB" => "\x1b[35m",           // purple
+        "Emotes" | "SponsorBlock" => "\x1b[32m",       // green
+        _ => RESET,
+    }
+}
+
 /// One finished log line without the trailing newline.
 pub fn render(time: &str, component: &str, level: &Level, text: &str, ansi: bool) -> String {
     if !ansi {
         return format!("[{time}] [{component}/{level}]: {text}");
     }
-    let color = match *level {
-        Level::ERROR => "\x1b[31m",
-        Level::WARN => "\x1b[33m",
-        Level::INFO => "",
-        Level::DEBUG => "\x1b[36m",
-        Level::TRACE => "\x1b[90m",
+    let source = component_color(component);
+    let (severity, message) = match *level {
+        Level::ERROR => ("\x1b[1;91m", "\x1b[91m"),
+        Level::WARN => ("\x1b[1;93m", "\x1b[93m"),
+        Level::INFO => ("\x1b[92m", ""),
+        Level::DEBUG => ("\x1b[36m", ""),
+        Level::TRACE => (GRAY, GRAY),
     };
-    format!("\x1b[90m[{time}]\x1b[0m {color}[{component}/{level}]: {text}\x1b[0m")
+    format!("{GRAY}[{time}]{RESET} [{source}{component}{RESET}/{severity}{level}{RESET}]: {message}{text}{RESET}")
 }
 
 /// Packs `latest.log` into `<date>-<n>.log.gz` and deletes archives older than `keep_days`
@@ -175,10 +191,23 @@ mod tests {
     fn plain_and_colored_lines() {
         assert_eq!(render("12:34:56", "Room", &Level::INFO, "Paul ist beigetreten", false), "[12:34:56] [Room/INFO]: Paul ist beigetreten");
         assert_eq!(render("01:02:03", "Media", &Level::WARN, "kaputt", false), "[01:02:03] [Media/WARN]: kaputt");
-        let c = render("01:02:03", "Media", &Level::ERROR, "kaputt", true);
-        assert!(c.contains("\x1b[31m"), "{c:?}");
-        assert!(c.ends_with("\x1b[0m"), "{c:?}");
-        assert!(c.contains("[Media/ERROR]: kaputt"), "{c:?}");
+        for (level, code) in [(Level::ERROR, "91"), (Level::WARN, "93")] {
+            let line = render("01:02:03", "Media", &level, "kaputt", true);
+            assert!(line.contains(&format!("\x1b[1;{code}m{level}{RESET}")));
+            assert!(line.ends_with(&format!("\x1b[{code}mkaputt{RESET}")));
+        }
+    }
+
+    #[test]
+    fn info_highlights_the_source_and_keeps_the_startup_marker_intact() {
+        let marker = "rusttogether listening on 0.0.0.0:25565";
+        for (source, code) in [("Server", "96"), ("Room", "94"), ("Chat", "95")] {
+            let line = render("12:34:56", source, &Level::INFO, marker, true);
+            assert!(line.contains(&format!("\x1b[{code}m{source}{RESET}")));
+            assert!(line.ends_with(&format!("\x1b[92mINFO{RESET}]: {marker}{RESET}")));
+            let plain = render("12:34:56", source, &Level::INFO, marker, false);
+            assert_eq!(plain, format!("[12:34:56] [{source}/INFO]: {marker}"));
+        }
     }
 
     #[test]

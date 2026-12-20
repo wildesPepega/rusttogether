@@ -98,6 +98,21 @@ export function guestAvatar(name) {
   return `data:image/svg+xml,${encodeURIComponent(svg)}`;
 }
 
+/** Keep outstanding lookups separate from videos confirmed in the room queue. */
+export class SearchQueue {
+  pending = new Set();
+  queued = new Set();
+
+  update(entries) {
+    this.queued = new Set(entries.map((entry) => entry.video));
+    for (const video of this.queued) this.pending.delete(video);
+  }
+
+  has(video) {
+    return this.pending.has(video) || this.queued.has(video);
+  }
+}
+
 /** Remembers keys, so only new list items get an entrance animation on re-render. */
 export class Seen {
   constructor() { this.keys = new Set(); }

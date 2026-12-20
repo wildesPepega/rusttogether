@@ -2,7 +2,7 @@ import { animateEscape, api, avatar, brand, clear, closeDialog, confirmDialog, e
 import { icon } from './icons.js';
 
 function card(color, symbol, title, ...content) {
-  return el('section', { class: `note ${color}` }, el('span', { class: 'pin' }),
+  return el('section', { class: `note ${color}` },
     el('h2', { class: 'row' }, icon(symbol), title), ...content);
 }
 
@@ -139,21 +139,21 @@ function cleanup({ settings, limits, rooms }) {
     form, el('p', { class: 'small muted' }, 'Der Server prüft Videos jede Minute und Räume stündlich sowie beim Start.'));
 }
 
-async function fill(container) {
+async function fill(container, read = api) {
   try {
-    const data = await api('api/admin');
+    const data = await read('api/admin');
     clear(container).append(watchmasters(data), cleanup(data));
   } catch (e) {
     clear(container).append(el('p', { class: 'error center' }, e.message));
   }
 }
 
-export function mount(app) {
+export function mount(app, { connection }) {
   const header = el('header', { class: 'topbar' }, brand(), el('span', { class: 'spacer' }),
     el('a', { class: 'button small', href: './' }, icon('arrow-left'), 'Räume'));
   const grid = el('main', { class: 'admin-grid' });
   clear(app).append(header, el('h1', {}, 'Verwaltung'), grid);
-  return fill(grid);
+  return fill(grid, connection.read);
 }
 
 /** Keep the room, playing video and current tab mounted while managing the server. */

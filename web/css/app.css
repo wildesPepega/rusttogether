@@ -122,6 +122,22 @@ p { margin: .4rem 0; }
   display: inline-block; font-size: .82em; margin: 0; padding: .08em .4em .14em;
   border-width: .1em; border-radius: .32em; line-height: 1.05; box-shadow: .1em .14em var(--ink);
 }
+html:has(.outage[open]) { overflow: hidden; }
+dialog.outage[open] {
+  margin: 0; padding: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  background: transparent; border: 0; border-radius: 0; box-shadow: none; animation: none;
+  touch-action: pan-y;
+}
+dialog.outage[open]::backdrop { background: transparent; animation: none; }
+.outage-content {
+  position: relative; width: 100%; max-height: 100%; padding: 2rem 1.5rem;
+  overflow: auto; overscroll-behavior: contain;
+}
+.outage .brand { font-size: min(8vw, 10vh, 3rem); }
+.outage .note { max-width: 29rem; margin: 2rem auto 0; padding: 1.8rem 1.3rem; }
+.outage h1 { font-size: clamp(1.45rem, 5vw, 2rem); text-wrap: balance; }
+.outage p { margin: .8rem auto 1.2rem; max-width: 33ch; text-wrap: balance; }
+.outage .badge { padding: .35rem .85rem; gap: .45rem; font-size: 1rem; }
 
 /* ---------- buttons & fields ---------- */
 
@@ -153,6 +169,29 @@ button.mini {
 }
 button.mini:active:not(:disabled) { transform: translateY(2px); }
 
+/* Preserve the rounded ends of the Three.js mesh when the label gets wider. */
+:is(button, .button):where(:not(.link, .menu *, .picker-grid *, .react-btn)) {
+  position: relative; isolation: isolate;
+  --surface: var(--cap-up);
+  &::before {
+    content: ''; position: absolute; inset: 0; z-index: -1; pointer-events: none;
+    border-radius: inherit; clip-path: inset(0 round var(--corner, 99px));
+    border-image: var(--surface) 0 20% fill / 0 var(--end, 18px);
+    box-shadow: inset 0 2px 0 #ffffff40, inset 0 -3px 0 #210c001f;
+  }
+  &:hover:not(:disabled) { --surface: var(--cap-hover); }
+  &:active:not(:disabled) { --surface: var(--cap-down); }
+  &:where(.pbtn:not(.play), .ghost, .tab:not(.active)):not(:hover, :active)::before { content: none; }
+}
+.small { --end: 14px; }
+.big { --end: 24px; }
+.mini { --end: 13px; }
+.pbtn.play { --end: 20px; }
+button.tab {
+  --corner: 10px; --end: 22px;
+  --cap-up: var(--tab-up); --cap-hover: var(--tab-hover); --cap-down: var(--tab-down);
+}
+
 input, select, textarea {
   min-height: 42px; min-width: 0; padding: .4rem .9rem;
   font: inherit; color: var(--ink);
@@ -164,7 +203,7 @@ input:focus-visible, select:focus-visible, textarea:focus-visible, button:focus-
 }
 input[type=checkbox] { min-height: 0; width: 1.15rem; height: 1.15rem; accent-color: var(--petrol); }
 
-/* ---------- paper, notes, pins, stickers ---------- */
+/* ---------- paper, notes, stickers ---------- */
 
 .sheet {
   background: var(--paper); border: var(--line); border-radius: 16px; box-shadow: var(--shadow);
@@ -184,11 +223,6 @@ input[type=checkbox] { min-height: 0; width: 1.15rem; height: 1.15rem; accent-co
 .note.green { --note-color: var(--note-green); }
 .tilt-l::before { transform: rotate(-.9deg); }
 .tilt-r::before { transform: rotate(.7deg); }
-.pin {
-  position: absolute; top: -11px; left: 50%; margin-left: -8px;
-  width: 16px; height: 16px; border-radius: 50%;
-  background: var(--pin); border: 3px solid var(--ink);
-}
 .doodle { position: absolute; top: -18px; right: -14px; font-size: 2.3rem; transform: rotate(12deg); color: var(--ink); }
 .doodle .ph { width: 1em; height: 1em; background: var(--paper); border-radius: 8px; }
 .sticker {
@@ -317,11 +351,6 @@ dialog.admin-modal {
 }
 .room-bar .search { width: 100%; max-width: none; margin: 0; }
 .center-row { justify-content: center; flex-wrap: wrap; }
-.conn {
-  align-self: center; display: flex; align-items: center; gap: .5rem;
-  padding: .35rem 1rem; font-weight: 600; color: var(--on-pin);
-  background: var(--pin); border: var(--line); border-radius: 99px; box-shadow: var(--shadow-s);
-}
 .main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 22px; min-height: 0; }
 .stage { overflow-y: auto; display: flex; flex-direction: column; gap: 22px; padding: 4px 8px 12px 4px; min-height: 0; }
 .side { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
@@ -499,6 +528,7 @@ dialog.confirm p { margin: 0 0 1.1rem; color: var(--soft); }
   color: #fff; flex: none;
 }
 .player video { width: 100%; height: 100%; display: block; background: #000; }
+.player:not(.idle) video { cursor: pointer; }
 .player.is-fullscreen { border: 0; border-radius: 0; max-height: none; box-shadow: none; }
 .player.idle { cursor: none; }
 .player-overlay {
@@ -628,14 +658,14 @@ dialog.confirm p { margin: 0 0 1.1rem; color: var(--soft); }
   dialog.leaving::backdrop { animation: shade .15s ease-in reverse forwards; }
   .leaving, dialog[open].leaving { pointer-events: none; animation: depart .15s ease-in forwards; }
   .rolled .ph { animation: roll .42s cubic-bezier(.2,.8,.25,1); }
-  .menu, .picker, .results, .player-notice, .conn {
+  .menu, .picker, .results, .player-notice {
     transition: opacity .16s, translate .18s, display .18s allow-discrete;
   }
-  .menu.hidden, .picker.hidden, .results.hidden, .player-notice.hidden, .conn.hidden {
+  .menu.hidden, .picker.hidden, .results.hidden, .player-notice.hidden {
     opacity: 0; translate: 0 5px; pointer-events: none;
   }
   @starting-style {
-    .menu, .picker, .results, .player-notice, .conn { opacity: 0; translate: 0 5px; }
+    .menu, .picker, .results, .player-notice { opacity: 0; translate: 0 5px; }
   }
 }
 

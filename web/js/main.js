@@ -1,4 +1,7 @@
 import { brand, el } from './api.js';
+import { lightButtons } from './buttons.js';
+import { monitorServer } from './connection.js';
+import { icon } from './icons.js';
 import { routeFor } from './ui.js';
 
 const base = new URL(document.baseURI);
@@ -22,6 +25,9 @@ function loadPage(route) {
 }
 
 const curtainTiming = { close: 450, hold: 250, open: 530 };
+const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const motion = () => !matchMedia('(prefers-reduced-motion: reduce)').matches && Element.prototype.animate;
+const panel = () => el('div', { class: 'curtain-panel' }, el('div', { class: 'curtain-edge' }));
 
 function drawCurtain(cover, opening) {
   const timing = {
@@ -39,7 +45,7 @@ function drawCurtain(cover, opening) {
     ], timing);
     return panel.animate({ clipPath: [inset('100%'), inset('calc(50% - 1px)')] }, timing).finished;
   });
-  const mark = cover.querySelector('.brand');
+  const mark = cover.lastElementChild;
   if (opening) {
     mark.animate({ opacity: [1, 0] }, { duration: 145, fill: 'forwards' });
   } else {
@@ -49,22 +55,61 @@ function drawCurtain(cover, opening) {
   return Promise.allSettled(panels);
 }
 
+// Keep the current view mounted behind the closed curtain, including any
+// open dialogs. A modal also blocks room shortcuts and restores input focus.
+function outageScreen(signal) {
+  let cover;
+  let closed;
+  function remove() {
+    cover?.close();
+    cover?.remove();
+    cover = null;
+  }
+  signal.addEventListener('abort', remove, { once: true });
+  return async (unavailable) => {
+    if (unavailable) {
+      remove();
+      cover = el('dialog', { class: 'curtain outage', closedby: 'none', 'aria-labelledby': 'outage-title',
+        onkeydown: (event) => { if (event.key === 'Escape') event.preventDefault(); },
+        oncancel: (event) => event.preventDefault() },
+        panel(), panel(),
+        el('div', { class: 'outage-content center' },
+          brand({ link: false }),
+          el('section', { class: 'note mint tilt-l' },
+            el('span', { class: 'doodle' }, icon('offline')),
+            el('h1', { id: 'outage-title' }, 'Server ist zurzeit nicht verfügbar'),
+            el('p', {}, 'Sobald der Server wieder da ist, geht es hier automatisch weiter.'),
+            el('span', { class: 'badge', role: 'status' }, icon('spinner', 'spin'), 'Verbinde erneut…'))));
+      document.body.append(cover);
+      cover.showModal();
+      closed = motion() ? Promise.all([drawCurtain(cover, false), wait(1200)]) : Promise.resolve();
+    } else {
+      const current = cover;
+      await closed;
+      if (current !== cover || !cover) return;
+      if (motion()) await drawCurtain(cover, true);
+      if (current === cover) remove();
+    }
+  };
+}
+
 // Browser back/forward can interrupt a transition. Only the latest one swaps views.
 async function changeScene(swap, animate = true) {
   const turn = ++scene;
   curtain?.remove();
-  if (!animate || matchMedia('(prefers-reduced-motion: reduce)').matches || !Element.prototype.animate) {
-    return swap();
+  const fade = page?.beforeLeave?.(curtainTiming.close);
+  if (!animate || !motion()) {
+    if (fade) await fade;
+    if (turn === scene) return swap();
+    return;
   }
-  const panel = () => el('div', { class: 'curtain-panel' }, el('div', { class: 'curtain-edge' }));
   const cover = el('div', { class: 'curtain', 'aria-hidden': 'true' }, panel(), panel(), brand({ link: false }));
   curtain = cover;
   document.body.append(cover);
   try {
-    await drawCurtain(cover, false);
+    await Promise.all([drawCurtain(cover, false), fade]);
     if (turn !== scene) return;
     // Let the mark settle while the new view loads, with a ceiling for slow connections.
-    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
     await Promise.all([wait(curtainTiming.hold), Promise.race([swap(), wait(900)])]);
     if (turn === scene) await drawCurtain(cover, true);
   } finally {
@@ -83,9 +128,11 @@ function navigate(url, { push = false, animate = true } = {}) {
   const loaded = loadPage(route).catch((error) => ({ error }));
   return changeScene(async () => {
     for (const dialog of document.querySelectorAll('dialog[open]')) dialog.close();
-    page?.abort();
-    page = new AbortController();
-    const { signal } = page;
+    page?.controller.abort();
+    page = { controller: new AbortController() };
+    const { signal } = page.controller;
+    const onLeave = (fn) => { if (!signal.aborted) page.beforeLeave = fn; };
+    const connection = monitorServer(signal, outageScreen(signal));
     if (push && url.href !== location.href) history.pushState(null, '', url.href);
     const app = el('div', { id: 'app', class: route === 'room' ? '' : 'shell', tabindex: -1 },
       el('p', { class: 'muted center', role: 'status' }, 'Lädt…'));
@@ -101,7 +148,7 @@ function navigate(url, { push = false, animate = true } = {}) {
     try {
       const { mount, error } = await loaded;
       if (error) throw error;
-      if (!signal.aborted) await mount(app, { signal, refresh, changeScene });
+      if (!signal.aborted) await mount(app, { signal, refresh, changeScene, connection, onLeave });
     } catch (error) {
       if (signal.aborted) return;
       console.error(error);
@@ -122,3 +169,4 @@ document.addEventListener('click', (event) => {
 });
 window.addEventListener('popstate', () => navigate(new URL(location.href)));
 navigate(new URL(location.href), { animate: false });
+lightButtons().catch((error) => console.warn('3D-Schaltflächen nicht verfügbar', error));

@@ -5,7 +5,7 @@ Gemeinsam YouTube schauen – synchron, werbefrei und mit SponsorBlock.
 - Der Server holt die Videos per **yt-dlp** und reicht sie als DASH-Stream an alle im Raum weiter. Jeder Browser wählt Codec und Qualität selbst; Daten, die einmal geladen wurden, liegen im gemeinsamen Cache und werden nicht noch einmal bei YouTube abgerufen.
 - **Alle im Raum steuern**: Abspielen, Pause, Spulen, Warteschlange (auch Playlists), Verlauf. **YouTube-Suche** oben in der Leiste – Begriff eingeben oder Link einfügen.
 - **Chat mit Profilbildern und 7TV-Emotes** (globale Emotes plus beliebige Emote-Sets, z. B. das deines Twitch-Kanals). Wie in der Gästeliste siehst du das Discord-Profilbild oder ein automatisch erzeugtes Gästebild. Ereignisse wie „X ist beigetreten“ stehen getrennt davon im Tab **Log**.
-- **Player** mit Zahnrad-Menü für die Auflösung; die Bedienelemente blenden sich beim Abspielen nach kurzer Zeit aus. Die Zeitleiste zeigt **Kapitel** und beim Überfahren ein **Vorschaubild**.
+- **Player** mit Zahnrad-Menü für die Auflösung. Ein Klick ins Bild startet oder pausiert das Video für alle. Ein Doppelklick wechselt ins Vollbild. Beim Verlassen des Raums oder beim Wechsel zur Startseite klingt dein Ton sanft aus. Die Bedienelemente blenden sich beim Abspielen nach kurzer Zeit aus. Die Zeitleiste zeigt **Kapitel** und beim Überfahren ein **Vorschaubild**.
 - **Emote-Reaktionen**: Ein Klick auf den Smiley im Player lässt ein Emote bei allen kurz übers Bild fliegen – auch im Vollbild.
 - **Wer lädt noch?** Der Player zeigt „Warte auf Anna…“ bzw. „Anna puffert gerade“, im Tab „Gäste“ steht der Zustand jeder Person.
 - **SponsorBlock** überspringt Sponsor-Abschnitte für alle gleichzeitig, mit „Rückgängig“. Kategorien stellt der Raumbesitzer ein.
@@ -123,7 +123,9 @@ Unter **Admin → Automatisch aufräumen** lassen sich die Fristen unabhängig v
 [20:17:10] [yt-dlp/WARN]: …
 ```
 
-In Pterodactyl und in einem Terminal sind Warnungen gelb und Fehler rot (aus mit `NO_COLOR=1`). Dieselben Zeilen landen ohne Farben in `logs/latest.log`. Beim Start wird die alte `latest.log` zu `logs/<Datum>-<n>.log.gz` gepackt; Archive älter als `RT_LOG_KEEP_DAYS` werden gelöscht. Chatnachrichten schreibt der Server nur mit, solange `RT_LOG_CHAT` an ist.
+In Pterodactyl und im Terminal sind die Uhrzeiten grau und die Quellen farblich markiert, etwa **Server** in Cyan, **Room** in Blau und **Chat** in Magenta. **INFO** erscheint grün. Bei Warnungen ist auch der Meldungstext gelb, bei Fehlern rot. Mit `NO_COLOR=1` schaltest du die Farben aus.
+
+Dieselben Zeilen landen ohne Farben in `logs/latest.log`. Beim Start wird die alte `latest.log` zu `logs/<Datum>-<n>.log.gz` gepackt. Archive älter als `RT_LOG_KEEP_DAYS` werden gelöscht. Chatnachrichten schreibt der Server nur mit, solange `RT_LOG_CHAT` an ist.
 
 ## 6. Alle Einstellungen
 
@@ -166,7 +168,9 @@ Beim Wechsel zwischen Startseite, Raum und Verwaltung schließt und öffnet sich
 - **Startseite** (`/`): der **WatchMaster-Login** mit Discord – nur für Leute, die Räume erstellen dürfen. Wer freigeschaltet ist, sieht die eigenen Räume: erstellen, Link kopieren, Link erneuern (der alte wird ungültig), löschen. Zuschauer brauchen die Startseite nicht, nur den Einladungslink.
 - **Admin** (`/admin`) – WatchMaster hinzufügen, Notizen bearbeiten und Freigaben entfernen. Wer eine Freigabe verliert, behält bestehende Räume. Rechte aus der Serverkonfiguration oder Discord-Rolle gelten unabhängig davon weiter. Im Raum öffnet der Schild-Knopf die Verwaltung als Dialog. Video und Chat bleiben verbunden. Unter **Gäste** markiert ein grünes Admin-Abzeichen das angemeldete Admin-Konto. Die Krone zeigt weiterhin den Raumbesitzer.
 - **Raum** (`/r/<link>`): oben suchen oder einen YouTube-Link bzw. eine Playlist einfügen, Treffer mit **Einreihen** in die Liste legen. Rechts die Tabs Liste, Chat, Log, Gäste, Verlauf. Tastatur: Leertaste (Pause), ←/→ (±5 s), `f` (Vollbild), `m` (stumm), `/` (Suche). Lautstärke und Auflösung (Zahnrad im Player) gelten nur für dich.
+- **Einreihen** ist wieder möglich, sobald der letzte Eintrag für das Video aus der Warteschlange in die Wiedergabe wechselt oder entfernt wird. Die Suchergebnisse bleiben dabei offen.
 - **Raumbesitzer** (per Discord angemeldet): Einstellungen (Regler-Symbol: Einladungslink, Sichtbarkeit für andere WatchMaster, SponsorBlock-Kategorien), Personen rauswerfen – wahlweise mit neuem Link. Wer im Raum bleibt, bekommt den neuen Link automatisch.
+- **Bei einem Serverneustart** schließt sich auf bereits geöffneten Seiten der Vorhang. Lass die Seite offen. Sobald der Server wieder erreichbar ist, kehrst du automatisch zur bisherigen Ansicht zurück. Im Raum bleiben Tab und Chatentwurf erhalten. Videos stehen nach einem Neustart an der zuletzt gespeicherten Position auf Pause.
 - Auf der Server-Konsole legt `./rusttogether create-room --owner <discord-id> --name "Filmabend"` einen Raum an und gibt den Einladungslink aus.
 
 ## 8. Entwicklung
@@ -186,4 +190,4 @@ python3 -I egg/build-egg.py   # Egg aus egg/install.sh neu erzeugen
 python3 -I scripts/build-icons.py <@phosphor-icons/core>/assets   # web/js/icons.js neu erzeugen
 ```
 
-Aufbau: `src/media/` (yt-dlp-Auflösung, Index-Probing, DASH-Manifest, Chunk-Cache, Download-Weg), `src/room/` (Raum-Actor, WebSocket-Protokoll, Sync- und Skip-Logik), `src/auth/` (Discord-OAuth, Sitzungen), `src/web.rs` (REST-API, Seiten), `src/emotes.rs` (7TV), `src/logging.rs` (Konsole und Logdateien), `web/` (Oberfläche). Fremdes in `web/vendor/`: shaka-player (Apache-2.0), Schrift Fredoka (OFL-1.1), Phosphor Icons (MIT, als `web/js/icons.js`).
+Aufbau: `src/media/` (yt-dlp-Auflösung, Index-Probing, DASH-Manifest, Chunk-Cache, Download-Weg), `src/room/` (Raum-Actor, WebSocket-Protokoll, Sync- und Skip-Logik), `src/auth/` (Discord-OAuth, Sitzungen), `src/web.rs` (REST-API, Seiten), `src/emotes.rs` (7TV), `src/logging.rs` (Konsole und Logdateien), `web/` (Oberfläche). Fremdes in `web/vendor/` umfasst shaka-player (Apache-2.0), Three.js (MIT), die Schrift Fredoka (OFL-1.1) und Phosphor Icons (MIT, als `web/js/icons.js`).

@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText, guestAvatar, Seen, routeFor } from '../js/ui.js';
+import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText, guestAvatar, SearchQueue, Seen, routeFor } from '../js/ui.js';
 
 test('isLink tells links from search words', () => {
   for (const s of ['https://youtu.be/jNQXAC9IVRw', 'youtube.com/watch?v=jNQXAC9IVRw', 'www.youtube.com/playlist?list=PL1', 'm.youtube.com/shorts/abc', 'http://example.com']) {
@@ -78,6 +78,24 @@ test('guestAvatar is a stable, name-dependent SVG picture', () => {
   assert.ok(variants.size >= 8, `only ${variants.size} different pictures`);
   const colors = new Set(names.map((n) => decodeURIComponent(guestAvatar(n)).match(/fill="(#[0-9a-f]{6})"/)[1]));
   assert.ok(colors.size >= 4, `only ${colors.size} colors`);
+});
+
+test('search hits become available when the last queued copy starts or is removed', () => {
+  const results = new SearchQueue();
+  results.pending.add('a');
+  results.pending.add('b');
+  results.update([{ video: 'a' }, { video: 'a' }]);
+  assert.ok(results.has('a'));
+  results.update([{ video: 'a' }]);
+  assert.ok(results.has('a'));
+  results.update([]);
+  assert.ok(!results.has('a'));
+  assert.ok(results.has('b'), 'an unrelated queue change does not cancel a pending lookup');
+  results.update([{ video: 'b' }, { video: 'c' }]);
+  assert.ok(results.has('c'), 'another guest can also enqueue a search hit');
+  results.update([]);
+  assert.ok(!results.has('b'));
+  assert.ok(!results.has('c'));
 });
 
 test('Seen reports each key once', () => {

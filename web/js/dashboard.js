@@ -26,7 +26,7 @@ async function logout(refresh) {
 }
 
 function note(color, tilt, ...children) {
-  return el('section', { class: `note ${color} ${tilt}` }, el('span', { class: 'pin' }), ...children);
+  return el('section', { class: `note ${color} ${tilt}` }, ...children);
 }
 
 function intro(title, text) {
@@ -101,7 +101,6 @@ function sharedSwitch(room, reload) {
 
 function roomNote(room, i, reload) {
   const item = el('li', { class: `note room ${NOTE_COLORS[i % NOTE_COLORS.length]} ${i % 2 ? 'tilt-r' : 'tilt-l'}` },
-    el('span', { class: 'pin' }),
     roomHead(room, room.shared ? el('span', { class: 'badge', title: 'Für alle WatchMaster sichtbar' }, icon('eye'), 'geteilt') : null),
     linkRow(room),
     sharedSwitch(room, reload),
@@ -148,7 +147,6 @@ function roomNote(room, i, reload) {
 /** A room another WatchMaster shares: join and pass the link on, nothing to manage. */
 function sharedNote(room, i) {
   return el('li', { class: `note room ${NOTE_COLORS[(i + 2) % NOTE_COLORS.length]} ${i % 2 ? 'tilt-l' : 'tilt-r'}` },
-    el('span', { class: 'pin' }),
     roomHead(room),
     el('p', { class: 'muted small owner-line' }, icon('crown'), `von ${room.owner || 'einem anderen WatchMaster'}`),
     linkRow(room),
@@ -156,14 +154,14 @@ function sharedNote(room, i) {
       el('a', { class: 'button primary small', href: room.invite_url }, icon('door'), 'Beitreten')));
 }
 
-async function roomsView(me, signal) {
+async function roomsView(me, signal, connection) {
   const list = el('ul', { class: 'rooms' });
   const sharedList = el('ul', { class: 'rooms' });
   const sharedBox = el('div', { class: 'hidden' }, el('h2', {}, 'Räume anderer WatchMaster'), sharedList);
   let previous = new Set();
-  const reload = async () => {
+  const reload = async (read = api) => {
     try {
-      const rooms = await api('api/rooms');
+      const rooms = await read('api/rooms');
       const mine = rooms.filter((r) => r.mine);
       const others = rooms.filter((r) => !r.mine);
       const append = (target, room, item) => {
@@ -178,7 +176,7 @@ async function roomsView(me, signal) {
       previous = new Set(rooms.map((r) => r.id));
       sharedBox.classList.toggle('hidden', !others.length);
     } catch (e) {
-      toast(e.message, { kind: 'error' });
+      if (!signal.aborted) toast(e.message, { kind: 'error' });
     }
   };
   const name = el('input', { name: 'name', maxlength: 60, placeholder: 'z. B. Filmabend', required: true, 'aria-label': 'Name des Raums' });
@@ -191,7 +189,7 @@ async function roomsView(me, signal) {
       reload();
     } catch (e) { toast(e.message, { kind: 'error' }); }
   });
-  await reload();
+  await reload(connection.read);
   if (!signal.aborted) {
     const timer = setInterval(reload, 30000);
     signal.addEventListener('abort', () => clearInterval(timer), { once: true });
@@ -215,10 +213,10 @@ function footer() {
     el('span', { class: 'sticker' }, 'BETA'));
 }
 
-export async function mount(app, { signal, refresh }) {
+export async function mount(app, { signal, refresh, connection }) {
   let me;
   try {
-    me = await api('api/me');
+    me = await connection.read('api/me');
   } catch (e) {
     clear(app).append(el('p', { class: 'error center' }, `Server nicht erreichbar: ${e.message}`));
     return;
@@ -227,7 +225,7 @@ export async function mount(app, { signal, refresh }) {
   const parts = [header(me, refresh)];
   if (!me.logged_in) parts.push(...loginView());
   else if (!me.can_create) parts.push(...noPermissionView(me));
-  else parts.push(...await roomsView(me, signal));
+  else parts.push(...await roomsView(me, signal, connection));
   parts.push(footer());
   clear(app).append(...parts);
 }

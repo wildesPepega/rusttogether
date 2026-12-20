@@ -1,3 +1,4 @@
 shaka-player 5.3.9 (npm registry), dist/shaka-player.dash.js, Apache-2.0
 Fredoka variable (latin, latin-ext) from @fontsource-variable/fredoka 5.3.1, OFL-1.1
 Phosphor Icons 2.1.1 (@phosphor-icons/core), MIT – embedded into js/icons.js by scripts/build-icons.py
+Three.js 0.180.0 (npm registry), build/three.core.min.js and build/three.module.min.js, MIT

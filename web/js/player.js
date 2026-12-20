@@ -126,12 +126,35 @@ export class Player {
 
   destroy() {
     this.events.abort();
+    clearTimeout(this.clickTimer);
     clearInterval(this.uiTimer);
     clearInterval(this.idleTimer);
     this.loadSeq++;
     this.handlers = {};
     this.video.pause();
     this.shaka.destroy().catch(() => {});
+  }
+
+  // Only fade the departing listener's audio. The volume slider and the
+  // room's shared playback state stay untouched.
+  fadeOut(duration) {
+    clearTimeout(this.clickTimer);
+    if (this.fade) return this.fade;
+    const video = this.video;
+    if (video.paused || video.muted || !video.volume) return;
+    const initial = video.volume;
+    const start = performance.now();
+    this.fade = new Promise((resolve) => {
+      const timer = setInterval(() => {
+        const t = Math.min(1, (performance.now() - start) / duration);
+        video.volume = initial * (1 - t) ** 2;
+        if (t === 1 || video.paused || this.events.signal.aborted) {
+          clearInterval(timer);
+          resolve();
+        }
+      }, 16);
+    });
+    return this.fade;
   }
 
   on(name, cb) {
@@ -163,7 +186,8 @@ export class Player {
       b.dataset.icon = name;
       return b;
     };
-    this.btnPlay = btn('play', 'Abspielen/Pause (Leertaste)', 'play', () => this.emit(this.video.paused ? 'play' : 'pause'));
+    const togglePlayback = () => this.emit(this.video.paused ? 'play' : 'pause');
+    this.btnPlay = btn('play', 'Abspielen/Pause (Leertaste)', 'play', togglePlayback);
     this.btnNext = btn('', 'Nächstes Video', 'next', () => this.emit('next'));
     this.time = el('span', { class: 'time' }, '0:00 / 0:00');
     this.btnMute = btn('', 'Stumm (m)', 'volume', () => this.toggleMute());
@@ -185,9 +209,7 @@ export class Player {
         this.btnPlay, this.btnNext, el('div', { class: 'volume-wrap' }, this.btnMute, this.volume), this.time,
         el('span', { class: 'spacer' }),
         this.btnReact, this.btnGear, this.btnFull));
-    this.root.addEventListener('dblclick', (e) => {
-      if (e.target === this.video) this.toggleFullscreen();
-    });
+    this.bindVideoClicks(togglePlayback);
 
     // controls fade out while playing; any movement brings them back
     const wake = () => { this.lastActivity = Date.now(); this.updateIdle(); };
@@ -205,6 +227,28 @@ export class Player {
       if (this.reactOpen && !this.reactMenu.contains(e.target) && !this.btnReact.contains(e.target)) this.closeReact();
     }, { signal: this.events.signal });
     this.idleTimer = setInterval(() => this.updateIdle(), 300);
+  }
+
+  bindVideoClicks(togglePlayback) {
+    // Let a second click enter fullscreen without pausing everyone else.
+    let dismissingMenu = false;
+    this.video.addEventListener('pointerdown', () => {
+      clearTimeout(this.clickTimer);
+      dismissingMenu = this.menuOpen || this.reactOpen;
+    });
+    this.video.addEventListener('click', (event) => {
+      clearTimeout(this.clickTimer);
+      if (this.fade || dismissingMenu || event.detail > 1 || !this.loaded) return;
+      const seq = this.loadSeq;
+      const paused = this.video.paused;
+      this.clickTimer = setTimeout(() => {
+        if (this.loadSeq === seq && this.video.paused === paused) togglePlayback();
+      }, 260);
+    });
+    this.video.addEventListener('dblclick', () => {
+      clearTimeout(this.clickTimer);
+      this.toggleFullscreen();
+    });
   }
 
   get menuOpen() {

@@ -3,11 +3,12 @@ import { estimateOffset, expectedPosition, formatTime, decideSync } from './sync
 import { Player, pickCodecs, CATEGORY_NAMES } from './player.js';
 import { icon } from './icons.js';
 import { openAdmin } from './admin.js';
+import { requestSignal } from './connection.js';
 import { tokenize, stackZeroWidth, completeEmote, nameColor } from './chat.js';
-import { isLink, formatViews, waitingText, guestAvatar, Seen } from './ui.js';
+import { isLink, formatViews, waitingText, guestAvatar, SearchQueue, Seen } from './ui.js';
 
 const BAN_MESSAGE = 'Du wurdest aus diesem Raum entfernt.';
-const RECONNECT_DELAYS = [1, 2, 5, 10];
+const RECONNECT_DELAYS = [1, 2, 4];
 const ALL_CATEGORIES = Object.keys(CATEGORY_NAMES);
 const STATE_LABELS = { loading: 'lädt', ready: 'bereit', playing: 'schaut', buffering: 'puffert' };
 const STATE_ICONS = { loading: 'spinner', ready: 'check', playing: 'play', buffering: 'spinner' };
@@ -16,13 +17,15 @@ const CHAT_KEEP = 150;
 const LOG_KEEP = 200;
 
 // Each visit owns its socket, timers and UI, including callbacks still awaiting a reply.
-export function mount(app, { signal, refresh, changeScene }) {
+export function mount(app, { signal, refresh, changeScene, connection, onLeave }) {
   /** Keys already shown, so re-renders animate only what is new. */
   const seen = { members: new Seen(), queue: new Seen(), history: new Seen() };
   const visit = new AbortController();
   let syncTimer;
   let pingBurst;
   let resyncTimer;
+  let reconnectTimer;
+  let socketTimeout;
   signal.addEventListener('abort', teardown, { once: true });
 
   const st = {
@@ -31,7 +34,6 @@ export function mount(app, { signal, refresh, changeScene }) {
     roomName: '',
     ws: null,
     welcomed: false,
-    everWelcomed: false,
     fatal: false,
     attempt: 0,
     you: null,
@@ -67,6 +69,7 @@ export function mount(app, { signal, refresh, changeScene }) {
     emoteNames: [],
     completion: null,
   };
+  onLeave((duration) => st.player?.fadeOut(duration));
 
   function randomId() {
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -117,6 +120,9 @@ export function mount(app, { signal, refresh, changeScene }) {
   function teardown() {
     st.fatal = true;
     visit.abort();
+    connection.socket(null);
+    clearTimeout(reconnectTimer);
+    clearTimeout(socketTimeout);
     clearInterval(syncTimer);
     clearInterval(pingBurst);
     clearTimeout(resyncTimer);
@@ -136,7 +142,6 @@ export function mount(app, { signal, refresh, changeScene }) {
     teardown();
     clear(app).append(pageShell(
       el('section', { class: 'note rose tilt-l center' },
-        el('span', { class: 'pin' }),
         el('h2', {}, title),
         text ? el('p', {}, text) : null,
         el('a', { class: 'button primary', href: './' }, 'Zur Startseite'))));
@@ -148,7 +153,6 @@ export function mount(app, { signal, refresh, changeScene }) {
     const watchMaster = st.me && st.me.can_create;
     clear(app).append(pageShell(
       el('section', { class: 'note mint tilt-l center' },
-        el('span', { class: 'pin' }),
         el('span', { class: 'doodle' }, icon('door')),
         el('h2', {}, 'Du hast den Raum verlassen'),
         el('p', {}, name ? `„${name}“ läuft ohne dich weiter. ` : '', 'Mit dem Einladungslink kommst du jederzeit zurück.'),
@@ -168,6 +172,7 @@ export function mount(app, { signal, refresh, changeScene }) {
   }
 
   function nameGate(error) {
+    connection.socket(null);
     const input = el('input', { name: 'name', maxlength: 32, autocomplete: 'nickname', placeholder: 'Dein Name', required: true });
     input.value = localStorage.getItem('rt_name') || '';
     const preview = el('img', { class: 'avatar big', alt: '' });
@@ -211,7 +216,6 @@ export function mount(app, { signal, refresh, changeScene }) {
     });
     clear(app).append(pageShell(
       el('section', { class: 'note mint tilt-l' },
-        el('span', { class: 'pin' }),
         el('span', { class: 'doodle' }, icon('popcorn')),
         form)));
     input.focus();
@@ -232,6 +236,7 @@ export function mount(app, { signal, refresh, changeScene }) {
     const firstFrame = new Promise((resolve) => { ready = resolve; });
     const ws = new WebSocket(wsUrl());
     st.ws = ws;
+    socketTimeout = setTimeout(() => ws.close(), 12000);
     ws.onopen = () => {
       ws.send(JSON.stringify({
         t: 'hello',
@@ -244,32 +249,49 @@ export function mount(app, { signal, refresh, changeScene }) {
       let msg;
       try { msg = JSON.parse(ev.data); } catch { return; }
       handle(msg);
-      if (st.welcomed || st.fatal || msg.t === 'error') ready();
+      if (st.fatal || (msg.t === 'error' && !st.welcomed)) {
+        clearTimeout(socketTimeout);
+        ready();
+      }
+      // The server normally answers every 10 s. A proxy may keep a dead socket open.
+      if (msg.t === 'welcome' || msg.t === 'pong') {
+        clearTimeout(socketTimeout);
+        socketTimeout = setTimeout(() => ws.close(), 25000);
+        if (msg.t === 'welcome') ready();
+      }
     };
     ws.onclose = () => {
       if (st.ws !== ws || st.fatal) return;
+      st.welcomed = false;
+      clearTimeout(socketTimeout);
       clearInterval(st.pingTimer);
-      if (st.ui) st.ui.conn.classList.remove('hidden');
-      else clear(app).append(el('p', { class: 'muted center', role: 'status' }, 'Verbinde erneut…'));
+      clearInterval(pingBurst);
+      clearTimeout(st.tokenTimer);
+      st.player?.video.pause();
+      connection.socket(false);
       ready();
       scheduleReconnect();
     };
     return firstFrame;
   }
 
-  async function scheduleReconnect() {
+  function scheduleReconnect() {
     const delay = RECONNECT_DELAYS[Math.min(st.attempt, RECONNECT_DELAYS.length - 1)];
     st.attempt++;
-    await new Promise((r) => setTimeout(r, delay * 1000));
-    if (st.fatal) return;
+    reconnectTimer = setTimeout(reconnect, delay * 1000);
+  }
+
+  async function reconnect() {
     try {
-      await api(`api/join/${encodeURIComponent(st.token)}`);
+      await api(`api/join/${encodeURIComponent(st.token)}`, {
+        signal: requestSignal(visit.signal, 4000),
+      });
     } catch (e) {
       if (st.fatal) return;
       if (e.status === 404) {
         fatal('Raum nicht gefunden', 'Diesen Raum gibt es nicht (mehr). Frag nach einem neuen Link.');
-        return;
-      }
+      } else scheduleReconnect();
+      return;
     }
     connect();
   }
@@ -303,12 +325,13 @@ export function mount(app, { signal, refresh, changeScene }) {
         return;
       }
       case 'playback':
+        if (m.current && m.current.id !== st.current?.id) st.ui.search.started(m.current.video);
         st.playback = m.playback;
         st.current = m.current;
         renderNow();
         syncPlayer(true);
         return;
-      case 'queue': st.queue = m.queue; renderQueue(); return;
+      case 'queue': st.queue = m.queue; st.ui.search.sync(); renderQueue(); return;
       case 'history': st.history = m.history; renderHistory(); return;
       case 'members': st.members = m.members; renderMembers(); renderNow(); return;
       case 'chat': addChat(m.line); return;
@@ -370,6 +393,7 @@ export function mount(app, { signal, refresh, changeScene }) {
           st.ws.close();
           return nameGate(m.message);
         }
+        st.ui.search.resetPending();
         toast(m.message, { kind: 'error' });
         return;
       default:
@@ -398,7 +422,7 @@ export function mount(app, { signal, refresh, changeScene }) {
     st.samples = [];
     st.reported = null;
     if (!st.ui) buildUi();
-    st.ui.conn.classList.add('hidden');
+    st.ui.search.resetPending();
     if (st.player) st.player.token = st.mediaToken;
     st.chatLines = m.chat.slice(-CHAT_KEEP);
     renderChat();
@@ -407,6 +431,7 @@ export function mount(app, { signal, refresh, changeScene }) {
     st.unread = 0;
     renderTitle();
     renderAll();
+    connection.socket(true);
     startPings();
     scheduleTokenRefresh();
     if (st.player && st.player.loaded) st.player.loaded = null; // reload with the new token/state
@@ -464,6 +489,18 @@ export function mount(app, { signal, refresh, changeScene }) {
     const form = el('form', { role: 'search' }, icon('search'), input, clearBtn);
     const wrap = el('div', { class: 'search' }, form, panel);
     let seq = 0;
+    const results = new SearchQueue();
+    // The current video has already left the queue and can be added again.
+    function sync() {
+      results.update(st.queue);
+      for (const button of panel.querySelectorAll('button[data-video]')) {
+        const video = button.dataset.video;
+        const disabled = results.has(video);
+        if (button.disabled === disabled) continue;
+        button.disabled = disabled;
+        clear(button).append(icon(disabled ? 'check' : 'plus'), disabled ? 'Eingereiht' : 'Einreihen');
+      }
+    }
 
     const close = () => panel.classList.add('hidden');
     const syncClear = () => clearBtn.classList.toggle('hidden', !input.value);
@@ -478,11 +515,11 @@ export function mount(app, { signal, refresh, changeScene }) {
       el('button', { type: 'button', class: 'ghost round small', title: 'Schließen', 'aria-label': 'Schließen', onclick: close }, icon('close')));
 
     const hitRow = (h) => {
-      const add = el('button', { type: 'button', class: 'small accent' }, icon('plus'), 'Einreihen');
+      const add = el('button', { type: 'button', class: 'small accent', dataset: { video: h.video } }, icon('plus'), 'Einreihen');
       add.addEventListener('click', () => {
+        results.pending.add(h.video);
+        sync();
         send({ t: 'add', url: watchUrl(h.video) });
-        add.disabled = true;
-        clear(add).append(icon('check'), 'Eingereiht');
       });
       const meta = [h.channel, h.duration ? formatTime(h.duration) : null, formatViews(h.views)].filter(Boolean).join(' · ');
       return el('li', { class: 'hit' },
@@ -511,12 +548,17 @@ export function mount(app, { signal, refresh, changeScene }) {
         const hits = res.results || [];
         show(head(`Ergebnisse für „${q}“`),
           hits.length ? el('ul', {}, hits.map(hitRow)) : el('div', { class: 'state muted' }, 'Nichts gefunden.'));
+        sync();
       } catch (e) {
         if (mine !== seq) return;
         show(head(`Suche nach „${q}“`), el('div', { class: 'state error' }, icon('warning'), e.message));
       }
     });
-    return { wrap, input };
+    return {
+      wrap, input, sync,
+      started(video) { if (results.pending.delete(video)) sync(); },
+      resetPending() { results.pending.clear(); sync(); },
+    };
   }
 
   // ---------- chat ----------
@@ -663,11 +705,9 @@ export function mount(app, { signal, refresh, changeScene }) {
     ui.settingsBtn = el('button', { class: 'round hidden', title: 'Raumeinstellungen', 'aria-label': 'Raumeinstellungen', onclick: openSettings }, icon('settings'));
     ui.leaveBtn = el('button', { class: 'round leave', title: 'Raum verlassen', 'aria-label': 'Raum verlassen', onclick: () => changeScene(leaveRoom) },
       icon('logout'));
-    ui.conn = el('div', { class: 'conn hidden', role: 'status' }, icon('offline'), 'Verbindung verloren – verbinde neu…');
     ui.nowTitle = el('div', { class: 'now-title' });
     ui.nowMeta = el('div', { class: 'now-meta muted' });
-    const search = buildSearch();
-    ui.searchInput = search.input;
+    ui.search = buildSearch();
 
     ui.queueList = el('ol', { class: 'queue' });
     ui.chatList = el('div', { class: 'chat-list', role: 'log', 'aria-live': 'polite' });
@@ -717,13 +757,12 @@ export function mount(app, { signal, refresh, changeScene }) {
     clear(app).append(el('div', { class: 'room-layout' },
       el('header', { class: 'topbar room-bar' },
         el('div', { class: 'bar-start' }, brand(), ui.title),
-        search.wrap,
+        ui.search.wrap,
         el('div', { class: 'bar-end' }, ui.online, ui.settingsBtn, ui.leaveBtn)),
-      ui.conn,
       el('div', { class: 'main' },
         el('section', { class: 'stage' },
           playerRoot,
-          el('div', { class: 'note mint now' }, el('span', { class: 'pin' }), ui.nowTitle, ui.nowMeta)),
+          el('div', { class: 'note mint now' }, ui.nowTitle, ui.nowMeta)),
         el('aside', { class: 'side sheet' }, ui.tabs, ui.panels))),
     ui.dialog, ui.kickDialog);
     showTab('queue');
@@ -1141,8 +1180,8 @@ export function mount(app, { signal, refresh, changeScene }) {
 
   async function syncPlayer(immediate, forceSeek) {
     const p = st.player;
-    if (!p || !st.playback) return;
-    if (!(await ensureLoaded()) || st.fatal) return;
+    if (!p || !st.playback || !st.welcomed) return;
+    if (!(await ensureLoaded()) || st.fatal || !st.welcomed) return;
     const pb = st.playback;
     const v = p.video;
     const exp = expectedPosition(pb, serverNow());
@@ -1178,7 +1217,7 @@ export function mount(app, { signal, refresh, changeScene }) {
     if (document.querySelector('dialog[open]')) return;
     if (ev.key === '/') {
       ev.preventDefault();
-      st.ui.searchInput.focus();
+      st.ui.search.input.focus();
       return;
     }
     const p = st.player;
@@ -1211,7 +1250,7 @@ export function mount(app, { signal, refresh, changeScene }) {
 
   async function main() {
     try {
-      const info = await api(`api/join/${encodeURIComponent(st.token)}`);
+      const info = await connection.read(`api/join/${encodeURIComponent(st.token)}`);
       if (signal.aborted) return;
       st.roomName = info.room_name;
     } catch (e) {
@@ -1223,7 +1262,7 @@ export function mount(app, { signal, refresh, changeScene }) {
       return;
     }
     try {
-      st.me = await api('api/me');
+      st.me = await connection.read('api/me');
     } catch {
       st.me = { logged_in: false };
     }
