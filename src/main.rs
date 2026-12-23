@@ -64,8 +64,15 @@ fn parse_cli() -> (Cli, HashMap<String, String>) {
     (cli, flags)
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let res = rt.block_on(run());
+    // database writes may finish, but nothing keeps a stopped server alive
+    rt.shutdown_timeout(Duration::from_secs(2));
+    res
+}
+
+async fn run() -> anyhow::Result<()> {
     let (cli, flags) = parse_cli();
     let cfg = Arc::new(Config::load(cli.config.as_deref(), cli.env_file.as_deref(), flags)?);
     match cli.cmd.unwrap_or(Cmd::Serve) {
@@ -185,9 +192,22 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     if !setup.done() {
         announce_setup(&cfg, &setup);
     }
-    axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let (stop, mut stopping) = tokio::sync::watch::channel(false);
+    let server = axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = stop.send(true);
+        });
+    tokio::select! {
+        r = server => r?,
+        // a slow or dead connection must not hold up the stop
+        _ = async {
+            if stopping.wait_for(|s| *s).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_secs(4)).await;
+        } => tracing::info!("Offene Verbindungen getrennt"),
+    }
     tracing::info!("rusttogether stopped");
     Ok(())
 }
@@ -201,10 +221,17 @@ fn announce_setup(cfg: &Config, setup: &rusttogether::setup::Setup) {
 
 /// Commands typed into the console (terminal or Pterodactyl): `reset-setup`, `setup`, `help`.
 fn spawn_console(state: AppState) {
-    use tokio::io::AsyncBufReadExt;
+    // A thread of its own: the runtime would wait for tokio's stdin at the end, and Pterodactyl never closes it.
+    let (tx, mut lines) = tokio::sync::mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lines().map_while(Result::ok) {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
     tokio::spawn(async move {
-        let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
-        while let Ok(Some(line)) = lines.next_line().await {
+        while let Some(line) = lines.recv().await {
             match line.trim() {
                 "" => {}
                 "reset-setup" => match state.reopen_setup().await {
