@@ -1,6 +1,7 @@
 import { appName, brand, el } from './api.js';
 import { lightButtons } from './buttons.js';
 import { monitorServer } from './connection.js';
+import { flappy } from './flappy.js';
 import { icon } from './icons.js';
 import { routeFor } from './ui.js';
 
@@ -61,7 +62,10 @@ function drawCurtain(cover, opening) {
 function outageScreen(signal) {
   let cover;
   let closed;
+  let game;
   function remove() {
+    game?.stop();
+    game = null;
     cover?.close();
     cover?.remove();
     cover = null;
@@ -70,6 +74,7 @@ function outageScreen(signal) {
   return async (unavailable) => {
     if (unavailable) {
       remove();
+      game = flappy();
       cover = el('dialog', { class: 'curtain outage', closedby: 'none', 'aria-labelledby': 'outage-title',
         onkeydown: (event) => { if (event.key === 'Escape') event.preventDefault(); },
         oncancel: (event) => event.preventDefault() },
@@ -80,7 +85,8 @@ function outageScreen(signal) {
             el('span', { class: 'doodle' }, icon('offline')),
             el('h1', { id: 'outage-title' }, 'Server ist zurzeit nicht verfügbar'),
             el('p', {}, 'Sobald der Server wieder da ist, geht es hier automatisch weiter.'),
-            el('span', { class: 'badge', role: 'status' }, icon('spinner', 'spin'), 'Verbinde erneut…'))));
+            el('span', { class: 'badge', role: 'status' }, icon('spinner', 'spin'), 'Verbinde erneut…'),
+            game.node)));
       document.body.append(cover);
       cover.showModal();
       closed = motion() ? Promise.all([drawCurtain(cover, false), wait(1200)]) : Promise.resolve();
@@ -88,6 +94,7 @@ function outageScreen(signal) {
       const current = cover;
       await closed;
       if (current !== cover || !cover) return;
+      game?.stop();
       if (motion()) await drawCurtain(cover, true);
       if (current === cover) remove();
     }

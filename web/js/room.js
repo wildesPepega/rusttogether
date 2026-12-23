@@ -584,7 +584,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       'aria-label': 'YouTube durchsuchen oder Link einfügen',
     });
     const clearBtn = el('button', { type: 'button', class: 'ghost round small clear-btn hidden', title: 'Leeren', 'aria-label': 'Leeren' }, icon('close'));
-    const panel = el('div', { class: 'results sheet hidden', role: 'region', 'aria-label': 'Suchergebnisse' });
+    const body = el('div');
     // admins search YouTube or the server's Jellyfin, once it is set up
     let jellyfinOn = false;
     let source = localStorage.getItem('rt_source') === 'jellyfin' ? 'jellyfin' : 'youtube';
@@ -594,9 +594,10 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     const toggle = el('div', { class: 'source-toggle hidden', role: 'radiogroup', 'aria-label': 'Quelle' },
       el('span', { class: 'thumb-slide', 'aria-hidden': 'true' }),
       sourceBtn('youtube', 'YouTube', 'play'), sourceBtn('jellyfin', 'Jellyfin', 'film'));
+    const panel = el('div', { class: 'results sheet hidden', role: 'region', 'aria-label': 'Suche' }, toggle, body);
     const jellyfinMode = () => jellyfinOn && source === 'jellyfin';
     const form = el('form', { role: 'search' }, icon('search'), input, clearBtn);
-    const wrap = el('div', { class: 'search' }, el('div', { class: 'search-row' }, toggle, form), panel);
+    const wrap = el('div', { class: 'search' }, form, panel);
     let seq = 0;
     const results = new SearchQueue();
     // The current video has already left the queue and can be added again.
@@ -615,12 +616,22 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     const close = () => panel.classList.add('hidden');
     const syncClear = () => clearBtn.classList.toggle('hidden', !input.value);
     input.addEventListener('input', syncClear);
-    clearBtn.addEventListener('click', () => { input.value = ''; syncClear(); close(); input.focus(); });
+    clearBtn.addEventListener('click', () => { input.value = ''; syncClear(); reset(); input.focus(); open(); });
     input.addEventListener('keydown', (ev) => { if (ev.key === 'Escape') { close(); input.blur(); } });
-    input.addEventListener('focus', () => { if (panel.childElementCount && input.value) panel.classList.remove('hidden'); });
+    /** Forgets the results, also those still on their way. */
+    const reset = () => { seq++; clear(body); close(); };
+    /** A click into the search shows the last results, or where to search. */
+    function open() {
+      if (!panel.classList.contains('hidden')) return;
+      if (body.childElementCount && input.value) panel.classList.remove('hidden');
+      else if (jellyfinMode()) jellyfin.browse();
+      else if (jellyfinOn) show(el('p', { class: 'muted small center' }, 'Suchbegriff oder Link eingeben.'));
+    }
+    input.addEventListener('focus', open);
+    input.addEventListener('click', open);
     document.addEventListener('pointerdown', (ev) => { if (!wrap.contains(ev.target)) close(); }, { signal: visit.signal });
 
-    const show = (...children) => { clear(panel).append(...children); panel.classList.remove('hidden'); };
+    const show = (...children) => { clear(body).append(...children); panel.classList.remove('hidden'); };
     const head = (text, ...before) => el('div', { class: 'results-head' }, ...before, el('span', {}, text), el('span', { class: 'spacer' }),
       el('button', { type: 'button', class: 'ghost round small', title: 'Schließen', 'aria-label': 'Schließen', onclick: close }, icon('close')));
 
@@ -648,7 +659,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       queued: (video) => results.has(video),
     });
 
-    function setSource(id, open) {
+    function setSource(id, chosen) {
       source = id;
       localStorage.setItem('rt_source', id);
       toggle.dataset.active = id;
@@ -659,15 +670,15 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       const jf = jellyfinMode();
       input.placeholder = jf ? 'Jellyfin durchsuchen' : 'Video suchen oder Link einfügen';
       input.setAttribute('aria-label', jf ? 'Jellyfin durchsuchen' : 'YouTube durchsuchen oder Link einfügen');
-      seq++;
-      close();
-      if (open && jf) jellyfin.browse();
+      reset();
+      if (!chosen) return;
+      // the words already typed are searched in the new place
+      const q = input.value.trim();
+      if (q && !isLink(q)) form.requestSubmit();
+      else open();
     }
     setSource(source, false);
 
-    input.addEventListener('focus', () => {
-      if (jellyfinMode() && !input.value && panel.classList.contains('hidden')) jellyfin.browse();
-    });
     // Jellyfin searches while typing
     let typing = null;
     input.addEventListener('input', () => {
