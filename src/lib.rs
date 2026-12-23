@@ -13,6 +13,7 @@ pub mod settings;
 pub mod setup;
 pub mod sponsorblock;
 pub mod tokens;
+pub mod update;
 pub mod util;
 pub mod web;
 pub mod youtube;

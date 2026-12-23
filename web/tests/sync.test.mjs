@@ -167,3 +167,21 @@ test('SyncController measures the lead only for visible, playing seeks and reset
   s.seeked(31000, { kind: 'seek', lead: 0, command: true }, true);
   assert.equal(s.catchUps, 0);
 });
+
+test('without rate corrections (Safari stutters on every rate change) small drift is left alone, larger drift seeks', () => {
+  const base = { playing: true, buffering: false, seeking: false, rate: 1, msSinceSettle: 10000, backoffMs: 3000, lead: 0.5, rateOk: false };
+  assert.deepEqual(decideSync({ ...base, drift: 0.3 }), { kind: 'rate', rate: 1 });
+  assert.deepEqual(decideSync({ ...base, drift: -0.45 }), { kind: 'rate', rate: 1 });
+  assert.deepEqual(decideSync({ ...base, drift: -0.7 }), { kind: 'seek', lead: 0.5 });
+  assert.deepEqual(decideSync({ ...base, drift: 0.7 }), { kind: 'seek', lead: 0.5 });
+  // during the backoff it waits instead of playing faster
+  assert.deepEqual(decideSync({ ...base, drift: -2, msSinceSettle: 1000 }), { kind: 'hold' });
+});
+
+test('SyncController without rate corrections never asks for another rate', () => {
+  const s = new SyncController({ rateOk: false });
+  for (const drift of [0.1, 0.3, -0.4, 0.45, -0.2]) {
+    const d = s.tick({ now: 20000, playing: true, paused: false, buffering: false, seeking: false, drift, rate: 1 });
+    assert.ok(d.kind !== 'rate' || d.rate === 1, JSON.stringify(d));
+  }
+});

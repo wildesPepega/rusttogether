@@ -57,25 +57,30 @@ export function nextLead(old, measured) {
  * What the drift loop should do now.
  * drift = local − expected (s); rate = current correction rate; lead = seconds to seek ahead (seek latency);
  * msSinceSettle = since the last seek finished; backoffMs = how long to wait before another catch-up seek;
- * targetBuffered = the seek target is already downloaded (cheap seek).
+ * targetBuffered = the seek target is already downloaded (cheap seek);
+ * rateOk = false where changing the speed is audible (Safari): no rate corrections, a wider tolerance instead.
  * Returns {kind:'hold'} (touch nothing), {kind:'rate', rate} or {kind:'seek', lead}.
  */
-export function decideSync({ playing, buffering, seeking, drift, rate, msSinceSettle, backoffMs = 3000, lead, targetBuffered = false }) {
+export function decideSync({ playing, buffering, seeking, drift, rate, msSinceSettle, backoffMs = 3000, lead, targetBuffered = false, rateOk = true }) {
   if (seeking) return { kind: 'hold' };
   if (!playing) return Math.abs(drift) > 0.25 ? { kind: 'seek', lead: 0 } : { kind: 'rate', rate: 1 };
   // a buffering player catches up by itself; seeking again would only restart the download
   if (buffering) return { kind: 'hold' };
-  const a = driftAction(drift);
+  const a = rateOk ? driftAction(drift) : Math.abs(drift) > SAFARI_TOLERANCE ? { kind: 'seek' } : { kind: 'none' };
   if (a.kind === 'seek') {
     if (targetBuffered || msSinceSettle >= backoffMs) return { kind: 'seek', lead };
     // too soon for another download: close moderate gaps by playing faster or slower
-    if (Math.abs(drift) <= 3) return { kind: 'rate', rate: drift > 0 ? 0.9 : 1.1 };
+    if (rateOk && Math.abs(drift) <= 3) return { kind: 'rate', rate: drift > 0 ? 0.9 : 1.1 };
     return { kind: 'hold' };
   }
+  if (!rateOk) return { kind: 'rate', rate: 1 };
   if (a.kind === 'rate') return rate !== 1 && Math.sign(1 - rate) === Math.sign(drift) ? { kind: 'rate', rate } : a;
   const correcting = rate !== 1 && Math.abs(drift) > 0.05 && Math.sign(drift) === (rate < 1 ? 1 : -1);
   return { kind: 'rate', rate: correcting ? rate : 1 };
 }
+
+/** Without rate corrections, drift up to this many seconds is tolerated. */
+const SAFARI_TOLERANCE = 0.5;
 
 /** Seeking to a position that is already downloaded takes this long (s). */
 const BUFFERED_LEAD = 0.2;
@@ -85,7 +90,9 @@ const BUFFERED_LEAD = 0.2;
  * took (only for visible, playing seeks that had to download), and backs off when catch-up seeks keep missing.
  */
 export class SyncController {
-  constructor() {
+  /** rateOk: false where speed changes are audible (Safari): only seeks, never another playback rate. */
+  constructor({ rateOk = true } = {}) {
+    this.rateOk = rateOk;
     this.lead = 0.5;
     this.pending = null;
     this.settledAt = -Infinity;
@@ -140,7 +147,7 @@ export class SyncController {
         return { kind: 'hold' };
       }
     }
-    const base = { playing: o.playing, buffering: o.buffering, seeking: o.seeking, drift: o.drift, rate: o.rate };
+    const base = { playing: o.playing, buffering: o.buffering, seeking: o.seeking, drift: o.drift, rate: o.rate, rateOk: this.rateOk };
     if (this.urgent) {
       // a room command moved the position: whatever is downloading now is no longer needed
       const d = decideSync({ ...base, buffering: false, seeking: false, msSinceSettle: Infinity, backoffMs: 0, lead: 0 });

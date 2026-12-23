@@ -50,6 +50,7 @@ pub const OPTIONS: &[ConfOption] = &[
     opt("RT_LOG_DIR", "log-dir", "DIR", "Ordner für logs/latest.log und Archive (Standard logs)"),
     opt("RT_LOG_KEEP_DAYS", "log-keep-days", "DAYS", "Log-Archive löschen nach so vielen Tagen, 0 = nie (Standard 14)"),
     opt("RT_LOG_CHAT", "log-chat", "BOOL", "Chatnachrichten ins Log schreiben (Standard true)"),
+    opt("RT_AUTO_UPDATE", "auto-update", "BOOL", "Beim Start neue Version von GitHub installieren (Standard: unter Pterodactyl true, sonst false)"),
     opt("RUST_LOG", "log-level", "FILTER", "Ausführlichkeit: error, warn, info, debug (Standard info)"),
     hidden("RT_DISCORD_API_BASE", "discord-api-base", "URL", "Discord-API (Standard https://discord.com/api/v10)"),
     hidden("RT_DISCORD_AUTHORIZE_URL", "discord-authorize-url", "URL", "Discord-Anmeldeseite (Standard https://discord.com/oauth2/authorize)"),
@@ -122,6 +123,8 @@ pub struct Config {
     pub log_dir: PathBuf,
     pub log_keep_days: u64,
     pub log_chat: bool,
+    /// Self-update at start; None = decided by the environment (see update::enabled).
+    pub auto_update: Option<bool>,
     pub emotes: EmoteConfig,
     /// Rooms nobody joined for this many days are deleted (0 = keep); the admin page can change it.
     pub room_idle_days: u64,
@@ -297,6 +300,10 @@ impl Config {
             log_dir: PathBuf::from(v.string("RT_LOG_DIR", "logs")),
             log_keep_days: v.parse("RT_LOG_KEEP_DAYS", 14)?,
             log_chat: v.flag("RT_LOG_CHAT", true)?,
+            auto_update: match v.get("RT_AUTO_UPDATE") {
+                None => None,
+                Some(_) => Some(v.flag("RT_AUTO_UPDATE", false)?),
+            },
             emotes: EmoteConfig {
                 enabled: v.flag("RT_EMOTES", true)?,
                 sets: emote_sets,

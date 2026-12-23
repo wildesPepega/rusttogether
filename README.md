@@ -206,6 +206,7 @@ At start the console says which helper programs it uses and warns about missing 
 | `RT_LOG_DIR` | `--log-dir` | `logs` | Folder for `latest.log` and archives |
 | `RT_LOG_KEEP_DAYS` | `--log-keep-days` | `14` | Keep packed logs this many days (`0` = forever) |
 | `RT_LOG_CHAT` | `--log-chat` | `true` | Write chat messages to the console and the log |
+| `RT_AUTO_UPDATE` | `--auto-update` | `true` under Pterodactyl, else `false` | At start, install a newer release from GitHub (checked against its `.sha256`) and restart |
 | `RUST_LOG` | `--log-level` | `info` | `error`, `warn`, `info`, `debug` or a filter like `info,rusttogether::room=debug` |
 
 `NO_COLOR=1` turns off console colors.
@@ -336,8 +337,9 @@ All commands accept the configuration flags and read `.env`. While the server ru
 
 Back up `data/` first. The database is migrated automatically.
 
-- **Pterodactyl:** with `AUTO_UPDATE=true` a restart is enough. With a pinned `RUSTTOGETHER_VERSION`, change it and restart.
-- **Native:** stop the server, replace the `rusttogether` binary with the one from the new release and start again.
+- **Pterodactyl:** a restart is enough. From v0.2.3 on, rusttogether updates itself at start (checked against the release's `.sha256`), whatever the server's startup command looks like. Turn it off with `AUTO_UPDATE=false` or `RT_AUTO_UPDATE=false`; a pinned `RUSTTOGETHER_VERSION` is never replaced.
+  Servers running an older version need the new binary once: *Reinstall Server* in the panel, or upload `rusttogether-linux-x86_64` from the release as `rusttogether`.
+- **Native:** set `RT_AUTO_UPDATE=true` to do the same (the program file must be writable), or stop the server, replace the `rusttogether` binary with the one from the new release and start again.
 
 **Updating the egg itself:** import the new `egg-rusttogether.json` over the old one (or use the panel's egg update). Pterodactyl keeps a copy of the startup command per server, so existing servers keep the old one: copy the startup command from the egg into Admin → Servers → *your server* → Startup. Servers that still use the old upload-the-binary egg need this once.
 

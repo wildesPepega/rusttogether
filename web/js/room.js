@@ -66,7 +66,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     ui: null,
     player: null,
     reported: null,
-    sync: new SyncController(),
+    // Safari (and every browser on iOS) stutters audibly on each playbackRate change: sync by seeking only
+    sync: new SyncController({ rateOk: !/Apple/.test(navigator.vendor || '') }),
     unread: 0,
     activeTab: 'queue',
     pingTimer: null,

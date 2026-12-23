@@ -248,12 +248,8 @@ export class Player {
         this.btnReact, this.btnGear, this.btnPip, this.btnFull));
     this.bindVideoClicks(togglePlayback);
 
-    // controls fade out while playing; any movement brings them back
-    const wake = () => { this.lastActivity = Date.now(); this.updateIdle(); };
-    for (const ev of ['pointermove', 'pointerdown', 'touchstart', 'focusin']) this.root.addEventListener(ev, wake, { passive: true });
-    this.root.addEventListener('pointerleave', () => { this.lastActivity = 0; this.updateIdle(); });
-    this.controls.addEventListener('pointerenter', () => { this.overControls = true; });
-    this.controls.addEventListener('pointerleave', () => { this.overControls = false; });
+    this.bindActivity();
+    const wake = () => this.wake();
     document.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && (this.menuOpen || this.reactOpen)) { this.closeMenu(); this.closeReact(); return; }
       const t = e.target;
@@ -266,15 +262,45 @@ export class Player {
     this.idleTimer = setInterval(() => this.updateIdle(), 300);
   }
 
+  wake() {
+    this.lastActivity = Date.now();
+    this.updateIdle();
+  }
+
+  /** Controls fade out while playing; any movement brings them back. Only a mouse can leave: a lifted finger does not. */
+  bindActivity() {
+    const wake = () => this.wake();
+    for (const ev of ['pointermove', 'pointerdown', 'touchstart', 'focusin']) this.root.addEventListener(ev, wake, { passive: true });
+    this.root.addEventListener('pointerleave', (e) => {
+      if (e.pointerType !== 'mouse') return;
+      this.lastActivity = 0;
+      this.updateIdle();
+    });
+    this.controls.addEventListener('pointerenter', (e) => { if (e.pointerType === 'mouse') this.overControls = true; });
+    this.controls.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse') this.overControls = false; });
+  }
+
   bindVideoClicks(togglePlayback) {
     // Let a second click enter fullscreen without pausing everyone else.
+    // On touch there is no hover: a tap shows the controls, a tap on visible controls hides them.
     let dismissingMenu = false;
-    this.video.addEventListener('pointerdown', () => {
+    let touch = false;
+    let wasHidden = false;
+    this.video.addEventListener('pointerdown', (e) => {
       clearTimeout(this.clickTimer);
       dismissingMenu = this.menuOpen || this.reactOpen;
+      touch = e.pointerType === 'touch' || e.pointerType === 'pen';
+      wasHidden = this.root.classList.contains('idle');
     });
     this.video.addEventListener('click', (event) => {
       clearTimeout(this.clickTimer);
+      if (touch) {
+        if (!wasHidden && !dismissingMenu && !this.video.paused) {
+          this.lastActivity = 0;
+          this.updateIdle();
+        }
+        return;
+      }
       if (this.fade || dismissingMenu || event.detail > 1 || !this.loaded) return;
       const seq = this.loadSeq;
       const paused = this.video.paused;

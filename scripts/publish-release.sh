@@ -19,9 +19,12 @@ fi
 
 scripts/build-release.sh
 test "$(dist/rusttogether --version)" = "rusttogether $VERSION"
+# the self-update only installs a binary whose checksum matches
+(cd dist && sha256sum rusttogether-linux-x86_64 > rusttogether-linux-x86_64.sha256)
 
 gh release create "$TAG" --target "$(git rev-parse HEAD)" --title "rusttogether $TAG" --generate-notes --latest \
   dist/rusttogether-linux-x86_64 \
+  dist/rusttogether-linux-x86_64.sha256 \
   rusttogether-linux-x86_64.tar.gz \
   rusttogether-pterodactyl.zip \
   dist/egg-rusttogether.json

@@ -140,6 +140,7 @@ fn check_tools(cfg: &Config) {
 
 async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     tracing::info!("Starte rusttogether {}", env!("CARGO_PKG_VERSION"));
+    rusttogether::update::at_start(cfg.auto_update).await;
     if cfg.public_url_defaulted {
         tracing::warn!("RT_PUBLIC_URL ist nicht gesetzt: nehme {}. Für Zugriff von anderen Geräten die Adresse aus der Browserzeile eintragen.", cfg.public_url);
     }
