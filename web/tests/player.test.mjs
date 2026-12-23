@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Player } from '../js/player.js';
+import { Player, orderCodecs } from '../js/player.js';
 
 function player() {
   const video = Object.assign(new EventTarget(), { paused: false, muted: false, volume: .6 });
@@ -67,4 +67,26 @@ test('leaving silent or paused videos needs no fade', () => {
     assert.equal(p.fadeOut(450), undefined);
     assert.equal(p.video.volume, volume);
   }
+});
+
+test('orderCodecs: hardware decoding first, phones never pick a software VP9 or AV1', () => {
+  const hw = { supported: true, smooth: true, powerEfficient: true };
+  const sw = { supported: true, smooth: true, powerEfficient: false };
+  const no = { supported: false, smooth: false, powerEfficient: false };
+  // desktop with everything in hardware
+  assert.deepEqual(orderCodecs({ av01: hw, vp09: hw, avc1: hw }, { mobile: false }).v, ['av01', 'vp09', 'avc1']);
+  // desktop without VP9 hardware keeps VP9 ahead of H.264 (YouTube has more than 1080p only in VP9), AV1 only in hardware
+  assert.deepEqual(orderCodecs({ av01: sw, vp09: sw, avc1: hw }, { mobile: false }).v, ['vp09', 'avc1']);
+  assert.deepEqual(orderCodecs({ av01: hw, vp09: sw, avc1: hw }, { mobile: false }).v, ['av01', 'vp09', 'avc1']);
+  assert.deepEqual(orderCodecs({ av01: sw, vp09: sw, avc1: sw }, { mobile: false }).v, ['vp09', 'avc1']);
+  // phone: software VP9 only as the last resort
+  assert.deepEqual(orderCodecs({ av01: sw, vp09: sw, avc1: hw }, { mobile: true }).v, ['avc1', 'vp09']);
+  assert.deepEqual(orderCodecs({ av01: no, vp09: hw, avc1: hw }, { mobile: true }).v, ['vp09', 'avc1']);
+  assert.deepEqual(orderCodecs({ av01: no, vp09: no, avc1: sw }, { mobile: true }).v, ['avc1']);
+  // nothing known: H.264 always offered
+  assert.deepEqual(orderCodecs({}, { mobile: true }).v, ['avc1']);
+  // Apple: AAC before Opus
+  assert.deepEqual(orderCodecs({}, { apple: true, opus: true }).a, ['mp4a', 'opus']);
+  assert.deepEqual(orderCodecs({}, { opus: true }).a, ['opus', 'mp4a']);
+  assert.deepEqual(orderCodecs({}, {}).a, ['mp4a']);
 });

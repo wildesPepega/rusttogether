@@ -366,6 +366,25 @@ async fn empty_room_pauses() {
     assert!((5.2..5.8).contains(&p), "{p}");
 }
 
+#[tokio::test]
+async fn quick_reconnect_of_the_last_viewer_keeps_playing() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    a.send(json!({"t": "seek", "pos": 5.0})).await;
+    a.expect(1000, |v| v["t"] == "playback" && (pos(v) - 5.0).abs() < 0.01).await;
+    a.ws.close(None).await.unwrap();
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    // the same browser comes back (phone switched networks): the room plays on from where it stopped
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    let w = a.welcome().await;
+    assert_eq!(w["playback"]["playing"], true);
+    let p = w["playback"]["position"].as_f64().unwrap();
+    assert!((5.0..5.6).contains(&p), "{p}");
+}
+
 /// Joins as the room owner directly through the actor; returns (member id, receiver).
 async fn join_owner(e: &Env) -> (rusttogether::room::actor::RoomHandle, u64, mpsc::Receiver<ServerMsg>) {
     let handle = e.state.rooms.handle(e.room_id).await.unwrap();

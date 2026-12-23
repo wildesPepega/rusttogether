@@ -1,5 +1,5 @@
 import { api, appName, el, clear, copyText, toast, brand, confirmDialog, closeDialog, animateEscape, avatar } from './api.js';
-import { estimateOffset, expectedPosition, formatTime, decideSync } from './sync.js';
+import { estimateOffset, expectedPosition, formatTime, SyncController } from './sync.js';
 import { Player, pickCodecs, CATEGORY_NAMES } from './player.js';
 import { icon } from './icons.js';
 import { openAdmin } from './admin.js';
@@ -28,6 +28,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   let resyncTimer;
   let reconnectTimer;
   let socketTimeout;
+  let lastPongAt = 0;
   signal.addEventListener('abort', teardown, { once: true });
 
   const st = {
@@ -65,9 +66,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     ui: null,
     player: null,
     reported: null,
-    lastSeekAt: 0,
-    seekLead: 0.5,
-    seekStartedAt: 0,
+    sync: new SyncController(),
     unread: 0,
     activeTab: 'queue',
     pingTimer: null,
@@ -300,13 +299,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       }
       // The server normally answers every 10 s. A proxy may keep a dead socket open.
       if (msg.t === 'welcome' || msg.t === 'pong') {
-        clearTimeout(socketTimeout);
-        socketTimeout = setTimeout(() => ws.close(), 25000);
+        lastPongAt = Date.now();
+        watchSocket(ws, 25000);
         if (msg.t === 'welcome') ready();
       }
     };
     ws.onclose = () => {
       if (st.ws !== ws || st.fatal) return;
+      st.sync.invalidate();
       st.welcomed = false;
       clearTimeout(socketTimeout);
       clearInterval(st.pingTimer);
@@ -318,6 +318,21 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       scheduleReconnect();
     };
     return firstFrame;
+  }
+
+  /**
+   * Closes a socket that stopped answering. A phone that unfreezes a background tab runs overdue timers
+   * before the messages that queued up meanwhile, so an overdue check first asks once more and waits.
+   */
+  function watchSocket(ws, ms) {
+    clearTimeout(socketTimeout);
+    socketTimeout = setTimeout(() => {
+      if (st.ws !== ws) return;
+      const quiet = Date.now() - lastPongAt;
+      if (quiet < 25000) return watchSocket(ws, 25000 - quiet);
+      send({ t: 'ping', c: Date.now() / 1000 });
+      socketTimeout = setTimeout(() => { if (st.ws === ws && Date.now() - lastPongAt >= 25000) ws.close(); }, 6000);
+    }, ms);
   }
 
   function scheduleReconnect() {
@@ -466,6 +481,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   }
 
   function onWelcome(m) {
+    st.sync.invalidate();
     st.welcomed = true;
     st.attempt = 0;
     st.you = m.you;
@@ -848,8 +864,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         el('section', { class: 'stage' },
           playerRoot,
           el('div', { class: 'note mint now' }, ui.nowTitle, ui.nowMeta)),
-        el('aside', { class: 'side sheet' }, ui.tabs, ui.panels)),
-      footer({ compact: true })),
+        el('div', { class: 'side-col' }, el('aside', { class: 'side sheet' }, ui.tabs, ui.panels), footer({ compact: true })))),
     ui.dialog, ui.kickDialog);
     showTab('queue');
 
@@ -871,20 +886,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     p.on('resync', () => {
       st.samples = [];
       startPings();
-      st.lastSeekAt = 0;
+      st.sync.catchUps = 0;
       clearTimeout(resyncTimer);
       resyncTimer = setTimeout(() => syncPlayer(true, true), 1200);
     });
     p.on('ended', () => { if (st.current) send({ t: 'ended', video: st.current.video }); });
     p.on('canplay', () => reportState());
     p.on('buffering', () => reportState());
-    p.video.addEventListener('playing', () => {
-      if (st.seekStartedAt) {
-        st.seekLead = Math.min(2, Math.max(0, (Date.now() - st.seekStartedAt) / 1000));
-        st.seekStartedAt = 0;
-      }
-      reportState();
-    });
+    p.video.addEventListener('playing', () => reportState());
     p.video.addEventListener('pause', () => reportState());
     p.on('error', (err) => {
       console.warn('Player-Fehler', err);
@@ -895,6 +904,24 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     });
     syncTimer = setInterval(() => syncPlayer(false), 500);
     document.addEventListener('keydown', onKey, { signal: visit.signal });
+    // Phones freeze background tabs: on return, check the socket, measure the clock again and catch up.
+    const onVisible = () => {
+      // a seek that spans hiding or freezing measures the pause, not the network
+      st.sync.invalidate();
+      if (document.visibilityState !== 'visible' || st.fatal) return;
+      if (st.ws && st.ws.readyState === WebSocket.OPEN && st.welcomed) {
+        // the socket may have died in the background: ask now; no answer within 6 s means reconnect
+        startPings();
+        lastPongAt = Math.min(lastPongAt, Date.now() - 25000);
+        watchSocket(st.ws, 0);
+      }
+      st.samples = [];
+      st.sync.catchUps = 0;
+      st.sync.settledAt = -Infinity;
+      syncPlayer(false);
+    };
+    document.addEventListener('visibilitychange', onVisible, { signal: visit.signal });
+    window.addEventListener('pageshow', onVisible, { signal: visit.signal });
   }
 
   function renderAll() {
@@ -1280,7 +1307,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         p.overlay.dataset.kind = 'play';
         p.showOverlay(el('button', {
           class: 'accent big',
-          onclick: () => { p.overlay.dataset.kind = ''; p.showOverlay(); syncPlayer(true); },
+          // play() inside the click itself: mobile browsers only allow it during the gesture
+          onclick: () => { p.overlay.dataset.kind = ''; p.showOverlay(); p.video.play().catch(() => {}); syncPlayer(true); },
         }, icon('play'), 'Zum Mitschauen klicken'));
       }
     });
@@ -1344,6 +1372,9 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       const start = expectedPosition(st.playback, serverNow());
       st.reported = null;
       const ok = await p.load(cur.video, st.mediaToken, st.codecs, start, cur.duration);
+      // a fresh video: earlier catch-up seeks say nothing about this one
+      st.sync.catchUps = 0;
+      st.sync.pending = null;
       if (ok && st.segVideo === cur.video) p.setSegments(st.segments, cur.duration);
       if (ok) loadExtras(cur.video);
       reportState();
@@ -1369,19 +1400,25 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     const now = Date.now();
     if (pb.playing && v.paused && !v.ended && p.overlay.dataset.kind !== 'play') tryPlay();
     if (!pb.playing && !v.paused) v.pause();
-    const d = forceSeek ? { kind: 'seek', lead: pb.playing ? st.seekLead : 0 } : decideSync({
+    const obs = {
+      now,
       playing: pb.playing,
+      paused: v.paused,
       buffering: p.shaka.isBuffering(),
       seeking: v.seeking,
       drift: v.currentTime - exp,
       rate: p.rate,
-      msSinceSeek: immediate ? Infinity : now - st.lastSeekAt,
-      // room commands (seek, skip) land on the exact position; only catch-up seeks aim ahead
-      lead: immediate ? 0 : st.seekLead,
-    });
+      position: v.currentTime,
+      hidden: document.visibilityState === 'hidden',
+      isBuffered: (t) => {
+        for (let i = 0; i < v.buffered.length; i++) if (t >= v.buffered.start(i) && t + 1 <= v.buffered.end(i)) return true;
+        return false;
+      },
+    };
+    // room commands (seek, skip) land on the exact position at once; the drift loop aims ahead and backs off
+    const d = forceSeek ? { kind: 'seek', lead: pb.playing ? st.sync.lead : 0, command: true } : st.sync.tick({ ...obs, immediate });
     if (d.kind === 'seek') {
-      st.lastSeekAt = now;
-      st.seekStartedAt = pb.playing ? now : 0;
+      st.sync.seeked(now, d, pb.playing);
       p.setRate(1);
       v.currentTime = Math.min(exp + d.lead, pb.duration || Infinity);
     } else if (d.kind === 'rate') {

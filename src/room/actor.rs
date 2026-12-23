@@ -35,6 +35,8 @@ const LOG_RING: usize = 200;
 const HISTORY_MAX: usize = 50;
 const QUEUE_MAX: usize = 500;
 const IDLE_SHUTDOWN: Duration = Duration::from_secs(60);
+/// The last viewer of a playing room who comes back this fast (a phone switching networks) finds it still playing.
+const RESUME_GRACE: Duration = Duration::from_secs(15);
 const PERSIST_EVERY: Duration = Duration::from_secs(5);
 const END_GRACE: f64 = 1.0;
 
@@ -262,6 +264,8 @@ struct Actor {
     start_deadline: Option<Instant>,
     last_persist: Instant,
     empty_since: Option<Instant>,
+    /// Set when the room paused because its last viewer left: that viewer's client id and when.
+    resume_for: Option<(String, Instant)>,
     exit: bool,
     bans: Vec<BanRow>,
 }
@@ -299,6 +303,7 @@ impl Actor {
             start_deadline: None,
             last_persist: Instant::now(),
             empty_since: Some(Instant::now()),
+            resume_for: None,
             exit: false,
             row,
             bans,
@@ -762,6 +767,14 @@ impl Actor {
         {
             return Err(if b.reason.is_empty() { BANNED.into() } else { format!("{BANNED} Grund: {}", b.reason) });
         }
+        if let Some((client, since)) = self.resume_for.take()
+            && client == info.client_id
+            && since.elapsed() < RESUME_GRACE
+            && self.current.is_some()
+            && !self.pb.playing
+        {
+            self.pb.play(now_secs());
+        }
         let taken: Vec<&str> = self.members.values().map(|m| m.name.as_str()).collect();
         let name = dedupe_name(&info.name, &taken);
         self.next_member += 1;
@@ -831,6 +844,7 @@ impl Actor {
         if self.members.is_empty() {
             if self.pb.playing {
                 self.pb.pause(now_secs());
+                self.resume_for = Some((m.client_id.clone(), Instant::now()));
             }
             self.empty_since = Some(Instant::now());
             self.persist_playback().await;

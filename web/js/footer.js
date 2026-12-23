@@ -5,10 +5,10 @@ import { openPrivacy } from './privacy.js';
 
 export const REPO_URL = 'https://github.com/wildesPepega/rusttogether';
 
-/** `compact`: one slim line, for the room where the player needs the height. */
+/** `compact`: one slim line without the tagline, under the room's side panel. */
 export function footer({ compact = false } = {}) {
   return el('footer', { class: compact ? 'footer compact' : 'footer' },
-    el('p', {}, el('span', { class: 'app-name' }, appName()), ' · YouTube zusammen schauen'),
+    compact ? null : el('p', {}, el('span', { class: 'app-name' }, appName()), ' · YouTube zusammen schauen'),
     el('span', { class: 'sticker' }, 'BETA'),
     el('p', { class: 'row footer-links' },
       el('button', { class: 'link', type: 'button', onclick: openPrivacy }, 'Datenschutz'),

@@ -27,28 +27,56 @@ export const CATEGORY_NAMES = {
   music_offtopic: 'Nicht-Musik-Teil',
 };
 
-/** Codec order for the manifest: AV1 only with hardware decoding, then VP9, then H.264. */
-export async function pickCodecs() {
-  const v = [];
+const VIDEO_TYPES = {
+  av01: 'video/mp4; codecs="av01.0.08M.08"',
+  vp09: 'video/webm; codecs="vp09.00.40.08"',
+  avc1: 'video/mp4; codecs="avc1.640028"',
+};
+
+/**
+ * Codec order for the manifest (the server takes the first family it has).
+ * info: per family {supported, smooth, powerEfficient} from MediaCapabilities.
+ * AV1 only ever in hardware. Desktops: then VP9 whenever supported (YouTube has more than 1080p only in VP9
+ * and AV1), then H.264. Phones: hardware-decoded codecs first, software VP9 only after H.264, because it makes
+ * phones stutter. Apple's WebKit gets AAC before Opus.
+ */
+export function orderCodecs(info, { mobile = false, apple = false, opus = false } = {}) {
+  const ok = (f) => !!(info[f] && info[f].supported);
+  const fast = (f) => ok(f) && info[f].powerEfficient && info[f].smooth !== false;
+  const v = mobile ? ['av01', 'vp09', 'avc1'].filter(fast) : fast('av01') ? ['av01'] : [];
+  for (const f of mobile ? ['avc1', 'vp09'] : ['vp09', 'avc1']) if (ok(f) && !v.includes(f)) v.push(f);
+  if (!v.includes('avc1')) v.push('avc1');
+  const a = opus ? (apple ? ['mp4a', 'opus'] : ['opus', 'mp4a']) : ['mp4a'];
+  return { v, a };
+}
+
+function isMobile() {
+  return navigator.userAgentData?.mobile ?? matchMedia('(pointer: coarse)').matches;
+}
+
+async function decodeInfo(contentType, ms) {
   try {
     if (navigator.mediaCapabilities && navigator.mediaCapabilities.decodingInfo) {
       const r = await navigator.mediaCapabilities.decodingInfo({
         type: 'media-source',
-        video: {
-          contentType: 'video/mp4; codecs="av01.0.08M.08"',
-          width: 1920, height: 1080, bitrate: 2500000, framerate: 30,
-        },
+        video: { contentType, width: 1920, height: 1080, bitrate: 2500000, framerate: 30 },
       });
-      if (r.supported && r.powerEfficient) v.push('av01');
+      return { supported: r.supported, smooth: r.smooth, powerEfficient: r.powerEfficient };
     }
-  } catch { /* no AV1 */ }
+  } catch { /* fall back to isTypeSupported */ }
+  const supported = !!(ms && ms.isTypeSupported(contentType));
+  return { supported, smooth: supported, powerEfficient: false };
+}
+
+export async function pickCodecs() {
   const ms = window.MediaSource || window.ManagedMediaSource;
-  if (ms && ms.isTypeSupported('video/webm; codecs="vp9"')) v.push('vp09');
-  v.push('avc1');
-  const a = [];
-  if (ms && ms.isTypeSupported('audio/webm; codecs="opus"')) a.push('opus');
-  a.push('mp4a');
-  return { v, a };
+  const info = {};
+  for (const [family, type] of Object.entries(VIDEO_TYPES)) info[family] = await decodeInfo(type, ms);
+  return orderCodecs(info, {
+    mobile: isMobile(),
+    apple: /Apple/.test(navigator.vendor || ''),
+    opus: !!(ms && ms.isTypeSupported('audio/webm; codecs="opus"')),
+  });
 }
 
 function withToken(uri, token) {
@@ -105,8 +133,10 @@ export class Player {
       abr: { enabled: true, restrictToElementSize: true },
       streaming: {
         bufferingGoal: 30,
-        rebufferingGoal: 1,
-        bufferBehind: 30,
+        // resume after a stall only with 2 s in the buffer, so a slow connection does not stall every second
+        rebufferingGoal: 2,
+        // phones have little memory for media buffers
+        bufferBehind: isMobile() ? 10 : 30,
         retryParameters: { maxAttempts: 5, baseDelay: 500, backoffFactor: 2, timeout: 30000 },
       },
     });
