@@ -9,6 +9,11 @@ import { buildGifPicker } from './gifs.js';
 import { footer } from './footer.js';
 import { isLink, formatViews, waitingText, guestAvatar, SearchQueue, Seen } from './ui.js';
 import { jellyfinBrowser, baseVideo, isJellyfin } from './jellyfin.js';
+import { updatePage } from './update.js';
+
+/** Same limit as the server. */
+const MAX_NAME = 20;
+const savedName = () => [...(localStorage.getItem('rt_name') || '')].slice(0, MAX_NAME).join('').trim();
 
 const BAN_MESSAGE = 'Du wurdest aus diesem Raum gebannt.';
 const RECONNECT_DELAYS = [1, 2, 4];
@@ -186,8 +191,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
 
   function nameGate(error) {
     connection.socket(null);
-    const input = el('input', { name: 'name', maxlength: 32, autocomplete: 'nickname', placeholder: 'Dein Name', required: true });
-    input.value = localStorage.getItem('rt_name') || '';
+    const input = el('input', { name: 'name', maxlength: MAX_NAME, autocomplete: 'nickname', placeholder: 'Dein Name', required: true });
+    input.value = savedName();
     const preview = el('img', { class: 'avatar big', alt: '' });
     const dice = el('button', {
       type: 'button', class: 'round accent', title: 'Zufälligen Namen erzeugen', 'aria-label': 'Zufälligen Namen erzeugen',
@@ -285,7 +290,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     ws.onopen = () => {
       ws.send(JSON.stringify({
         t: 'hello',
-        name: st.me && st.me.logged_in ? null : localStorage.getItem('rt_name'),
+        name: st.me && st.me.logged_in ? null : savedName(),
         client_id: clientId(),
         tab_id: tabId(),
         password: sessionStorage.getItem(passwordKey()),
@@ -486,6 +491,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   }
 
   function onWelcome(m) {
+    // the server came back with a new version: this page is outdated
+    if (updatePage(m.build)) return;
     st.sync.invalidate();
     st.welcomed = true;
     st.attempt = 0;
@@ -907,7 +914,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     });
     ui.logList = el('ol', { class: 'log-list' });
     ui.memberList = el('ul', { class: 'members' });
-    ui.renameInput = el('input', { name: 'rename', maxlength: 32, autocomplete: 'nickname', 'aria-label': 'Dein Name' });
+    ui.renameInput = el('input', { name: 'rename', maxlength: MAX_NAME, autocomplete: 'nickname', 'aria-label': 'Dein Name' });
     const renameForm = el('form', { class: 'rename' },
       el('label', {}, 'Dein Name'), ui.renameInput,
       el('button', { type: 'submit', class: 'round', title: 'Namen ändern', 'aria-label': 'Namen ändern' }, icon('pencil')));
@@ -1171,12 +1178,15 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       list.append(el('li', { class: seen.members.fresh(m.id) ? 'member enter' : 'member' },
         avatar(m),
         el('div', { class: 'member-identity' },
-          el('span', { class: `member-name c${nameColor(m.name)}`, title: m.name }, m.name, m.id === st.you ? ' (du)' : ''),
-          m.admin ? el('span', { class: 'badge admin-badge' }, icon('shield'), 'Admin') : null),
-        m.owner ? el('span', { class: 'crown', title: 'Raumbesitzer' }, icon('crown')) : null,
-        st.current && m.state ? el('span', { class: `state state-${m.state}` },
-          STATE_ICONS[m.state] ? icon(STATE_ICONS[m.state], m.state === 'loading' || m.state === 'buffering' ? 'spin' : '') : null,
-          STATE_LABELS[m.state] || m.state) : null,
+          el('div', { class: 'member-line' },
+            el('span', { class: `member-name c${nameColor(m.name)}`, title: m.name }, m.name),
+            m.id === st.you ? el('span', { class: 'muted small' }, '(du)') : null),
+          el('div', { class: 'member-tags' },
+            m.owner ? el('span', { class: 'badge owner-badge', title: 'Raumbesitzer' }, icon('crown'), 'Besitzer') : null,
+            m.admin ? el('span', { class: 'badge admin-badge' }, icon('shield'), 'Admin') : null,
+            st.current && m.state ? el('span', { class: `state state-${m.state}` },
+              STATE_ICONS[m.state] ? icon(STATE_ICONS[m.state], m.state === 'loading' || m.state === 'buffering' ? 'spin' : '') : null,
+              STATE_LABELS[m.state] || m.state) : null)),
         st.moderator && m.id !== st.you && !m.owner && !m.admin
           ? el('button', { class: 'mini danger', title: 'Rauswerfen oder bannen', 'aria-label': `${m.name} rauswerfen`, onclick: () => openKick(m) }, icon('kick')) : null));
     }

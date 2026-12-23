@@ -200,7 +200,7 @@ impl AppState {
 
 pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
-        .route("/healthz", get(|| async { "ok" }))
+        .route("/healthz", get(crate::web::healthz))
         .merge(crate::media::http::routes())
         .merge(crate::jellyfin::http::routes())
         .merge(crate::room::ws::routes())

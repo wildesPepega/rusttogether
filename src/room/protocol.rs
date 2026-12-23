@@ -147,6 +147,8 @@ pub struct MediaEntry {
 #[allow(clippy::large_enum_variant)]
 pub enum ServerMsg {
     Welcome {
+        /// The server's build: a page from another one reloads itself.
+        build: String,
         you: u64,
         owner: bool,
         name: String,

@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { updatePage } from './update.js';
 
 export function requestSignal(signal, ms) {
   if (!AbortSignal.timeout) return signal;
@@ -11,7 +12,9 @@ export function requestSignal(signal, ms) {
 async function serverAvailable(signal) {
   try {
     const response = await fetch('healthz', { cache: 'no-store', signal });
-    return response.ok && (await response.text()).trim() === 'ok';
+    if (!response.ok || (await response.text()).trim() !== 'ok') return false;
+    updatePage(response.headers.get('x-app-build'));
+    return true;
   } catch {
     return false;
   }

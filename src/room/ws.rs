@@ -14,7 +14,7 @@ use super::actor::{CLOSED, JoinInfo};
 use super::protocol::{ClientMsg, ServerMsg};
 use crate::app::AppState;
 use crate::db::{RoomRow, q};
-use crate::names::validate_name;
+use crate::names::{shorten_name, validate_name};
 use crate::util::now_secs;
 
 pub fn routes() -> Router<AppState> {
@@ -121,7 +121,7 @@ async fn run_socket(
         }
     }
     let (name, discord_info) = match discord {
-        Some((uid, dname, avatar)) => (validate_name(&dname).unwrap_or_else(|_| "Discord-Nutzer".into()), Some((uid, avatar))),
+        Some((uid, dname, avatar)) => (shorten_name(&dname).unwrap_or_else(|_| "Discord-Nutzer".into()), Some((uid, avatar))),
         None => match validate_name(name.as_deref().unwrap_or("")) {
             Ok(n) => (n, None),
             Err(e) => return send_and_close(socket, ServerMsg::Error { message: e.to_string() }).await,

@@ -3,13 +3,15 @@
 <head>
 <meta charset="utf-8">
 <meta name="app-name" content="%APP_NAME%">
+<meta name="app-version" content="%VERSION%">
+<meta name="app-build" content="%BUILD%">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <base href="%BASE%">
 <title>%APP_NAME%</title>
-<link rel="icon" href="static/favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="static/css/app.css">
-<link rel="modulepreload" href="static/js/dashboard.js">
-<script type="module" src="static/js/main.js"></script>
+<link rel="icon" href="static/%BUILD%/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="static/%BUILD%/css/app.css">
+<link rel="modulepreload" href="static/%BUILD%/js/dashboard.js">
+<script type="module" src="static/%BUILD%/js/main.js"></script>
 </head>
 <body class="page-dashboard">
 <div id="app" class="shell"><p class="muted center">Lädt…</p></div>

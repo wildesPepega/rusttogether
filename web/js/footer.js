@@ -1,5 +1,5 @@
 // Page footer: name of the site, privacy notice and a link to the source code.
-import { appName, el } from './api.js';
+import { appName, appVersion, el } from './api.js';
 import { icon } from './icons.js';
 import { openPrivacy } from './privacy.js';
 
@@ -13,5 +13,6 @@ export function footer({ compact = false } = {}) {
     el('p', { class: 'row footer-links' },
       el('button', { class: 'link', type: 'button', onclick: openPrivacy }, 'Datenschutz'),
       el('a', { class: 'footer-icon', href: REPO_URL, target: '_blank', rel: 'noopener', title: 'Quellcode auf GitHub',
-        'aria-label': 'Quellcode auf GitHub' }, icon('github'))));
+        'aria-label': 'Quellcode auf GitHub' }, icon('github')),
+      el('span', { class: 'version', title: 'Version' }, `v${appVersion()}`)));
 }

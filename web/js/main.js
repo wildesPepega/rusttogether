@@ -18,7 +18,7 @@ function loadPage(route) {
   // A direct room visit already includes the player. Load it once on a soft visit.
   if (!window.shaka && !shakaScript) {
     shakaScript = new Promise((resolve) => {
-      const script = el('script', { src: 'static/vendor/shaka-player.dash.js', onload: resolve, onerror: resolve });
+      const script = el('script', { src: new URL('../vendor/shaka-player.dash.js', import.meta.url).href, onload: resolve, onerror: resolve });
       document.head.append(script);
     });
   }

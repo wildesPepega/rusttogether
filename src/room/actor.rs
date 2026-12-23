@@ -857,6 +857,7 @@ impl Actor {
         self.empty_since = None;
         self.touch().await;
         let welcome = ServerMsg::Welcome {
+            build: crate::web::build_id().to_string(),
             you: id,
             owner,
             name: name.clone(),

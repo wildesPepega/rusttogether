@@ -144,6 +144,10 @@ export function appName() {
   return document.querySelector('meta[name="app-name"]')?.content || 'rusttogether';
 }
 
+export function appVersion() {
+  return document.querySelector('meta[name="app-version"]')?.content || '';
+}
+
 function brandName() {
   const [a, b] = brandParts(appName());
   return el('span', { class: 'brand-name' }, el('span', { class: 'a' }, a), el('span', { class: 'b' }, b));

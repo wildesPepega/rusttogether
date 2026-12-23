@@ -34,6 +34,30 @@ pub fn page_routes() -> Router<AppState> {
         .route("/static/{*path}", get(static_file))
 }
 
+/// Identifies the pages and scripts in this binary: any change to them gives another value. Pages carry
+/// it, and an open page that hears another one from the server reloads itself.
+pub fn build_id() -> &'static str {
+    static ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        use sha2::Digest;
+        let mut files: Vec<_> = Assets::iter().collect();
+        files.sort();
+        let mut h = sha2::Sha256::new();
+        h.update(env!("CARGO_PKG_VERSION"));
+        for f in files {
+            h.update(f.as_bytes());
+            if let Some(a) = Assets::get(&f) {
+                h.update(a.metadata.sha256_hash());
+            }
+        }
+        hex::encode(h.finalize())[..16].to_string()
+    })
+}
+
+pub async fn healthz() -> Response {
+    ([("x-app-build", build_id()), ("cache-control", "no-store")], "ok").into_response()
+}
+
 fn mime_for(path: &str) -> &'static str {
     match path.rsplit_once('.').map(|(_, e)| e) {
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
@@ -79,7 +103,9 @@ fn page(st: &AppState, file: &str) -> Response {
     };
     let html = String::from_utf8_lossy(&f.data)
         .replace("%BASE%", &format!("{}/", st.cfg.base_path()))
-        .replace("%APP_NAME%", &escape_html(&st.live.app_name()));
+        .replace("%APP_NAME%", &escape_html(&st.live.app_name()))
+        .replace("%VERSION%", env!("CARGO_PKG_VERSION"))
+        .replace("%BUILD%", build_id());
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8".to_string()),
@@ -109,15 +135,22 @@ async fn admin_page(State(st): State<AppState>, _admin: crate::admin::AdminUser)
     page(&st, "admin.html")
 }
 
-async fn static_file(Path(path): Path<String>) -> Response {
+/// `static/<build>/…` (what pages use) may be cached for good: after an update the address is another one.
+async fn static_file(Path(full): Path<String>) -> Response {
+    let (path, cache) = match full.split_once('/') {
+        // debug builds read the files from disk, where they change without a new build
+        Some((b, rest)) if b == build_id() && !cfg!(debug_assertions) => (rest, "public, max-age=31536000, immutable"),
+        Some((b, rest)) if b.len() == 16 && b.bytes().all(|c| c.is_ascii_hexdigit()) => (rest, "no-store"),
+        _ => (full.as_str(), "no-cache"),
+    };
     if path.ends_with(".html") || path.split('/').any(|p| p == ".." || p.is_empty()) {
         return StatusCode::NOT_FOUND.into_response();
     }
-    match Assets::get(&path) {
+    match Assets::get(path) {
         Some(f) => (
             [
-                (header::CONTENT_TYPE, mime_for(&path)),
-                (header::CACHE_CONTROL, "no-cache"),
+                (header::CONTENT_TYPE, mime_for(path)),
+                (header::CACHE_CONTROL, cache),
                 (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
             ],
             Body::from(f.data.into_owned()),

@@ -301,6 +301,7 @@ input[type=checkbox] { min-height: 0; width: 1.15rem; height: 1.15rem; accent-co
 .footer.compact p { margin: 0; }
 .footer.compact .sticker { font-size: .68rem; padding: .05rem .4rem; }
 .footer.compact .footer-icon svg { width: 1.5rem; height: 1.5rem; }
+.footer .version { font-size: .82em; font-variant-numeric: tabular-nums; margin-left: -.6rem; }
 .footer-icon { display: inline-grid; place-items: center; color: var(--ink); border-radius: 50%; padding: .2rem; }
 .footer-icon:hover, .footer-icon:focus-visible { color: var(--petrol); }
 .footer .footer-icon svg { width: 2rem; height: 2rem; }
@@ -572,12 +573,17 @@ dialog.privacy .row { margin-top: 1.2rem; }
 .rename { display: flex; gap: .4rem; align-items: center; margin-bottom: .9rem; }
 .rename input { flex: 1; }
 .rename label { font-weight: 600; white-space: nowrap; }
-.member { display: flex; align-items: center; gap: .55rem; padding: .35rem .4rem; border-radius: 12px; }
+/* every row is equally high, with or without badges */
+.member { display: flex; align-items: center; gap: .6rem; min-height: 3.5rem; padding: .3rem .4rem; border-radius: 12px; }
 .member:hover { background: var(--ray); }
-.member-identity { display: flex; align-items: center; flex-wrap: wrap; flex: 1; min-width: 0; gap: .2rem .4rem; }
-.admin-badge { background: var(--lime); font-size: .73rem; padding: 0 .4rem; gap: .2rem; }
+.member-identity { flex: 1; min-width: 0; display: grid; gap: .15rem; }
+.member-line { display: flex; align-items: baseline; gap: .35rem; min-width: 0; line-height: 1.3; }
+.member-tags { display: flex; align-items: center; gap: .3rem; min-width: 0; white-space: nowrap; }
+.member-tags:empty { display: none; }
+.admin-badge, .owner-badge { font-size: .73rem; padding: 0 .4rem; gap: .2rem; }
+.admin-badge { background: var(--lime); }
+.owner-badge { background: var(--note-peach); }
 .member-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-.member .crown { color: #d4a017; }
 .state {
   display: inline-flex; align-items: center; gap: .25rem;
   font-size: .75rem; font-weight: 600; padding: 0 .5rem; border: var(--line-thin); border-radius: 99px; background: var(--paper);

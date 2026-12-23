@@ -96,3 +96,30 @@ async fn static_rejects_tests_and_traversal() {
     assert_eq!(get("http://localhost:8080", "/static/index.html").await.0, StatusCode::NOT_FOUND);
     assert_eq!(get("http://localhost:8080", "/static/nope.js").await.0, StatusCode::NOT_FOUND);
 }
+
+fn meta(body: &str, name: &str) -> String {
+    let start = body.split(&format!(r#"<meta name="{name}" content=""#)).nth(1).unwrap_or_else(|| panic!("no {name} in {body}"));
+    start.split('"').next().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn pages_name_their_version_and_load_files_of_their_build() {
+    let (_, _, body) = get("http://localhost:8080", "/").await;
+    assert_eq!(meta(&body, "app-version"), env!("CARGO_PKG_VERSION"));
+    let build = meta(&body, "app-build");
+    assert!(build.len() == 16 && build.bytes().all(|b| b.is_ascii_hexdigit()), "{build}");
+    assert!(body.contains(&format!(r#"src="static/{build}/js/main.js""#)), "{body}");
+    assert!(!body.contains(r#""static/js/"#) && !body.contains(r#""static/css/"#), "{body}");
+    // the running server says which build it has, so open pages notice an update
+    let (_, h, body) = get("http://localhost:8080", "/healthz").await;
+    assert_eq!((h["x-app-build"].to_str().unwrap(), body.as_str()), (build.as_str(), "ok"));
+
+    let (s, _, js) = get("http://localhost:8080", &format!("/static/{build}/js/sync.js")).await;
+    assert_eq!((s, js), (StatusCode::OK, get("http://localhost:8080", "/static/js/sync.js").await.2));
+    // a page from before an update still gets files, but must not keep them under the old address
+    let (s, h, _) = get("http://localhost:8080", "/static/0123456789abcdef/js/sync.js").await;
+    assert_eq!((s, h["cache-control"].to_str().unwrap()), (StatusCode::OK, "no-store"));
+    for bad in ["/static/0123456789abcdef/index.html", "/static/0123456789abcdef/tests/sync.test.mjs", "/static/0123456789abcdef"] {
+        assert_eq!(get("http://localhost:8080", bad).await.0, StatusCode::NOT_FOUND, "{bad}");
+    }
+}
