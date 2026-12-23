@@ -299,6 +299,9 @@ impl Downloads {
 
     /// Starts a download unless one is already running for this video.
     pub fn start(self: &Arc<Self>, id: &VideoId, on: mpsc::UnboundedSender<DownloadEvent>) -> Result<(), String> {
+        if !id.is_youtube() {
+            return Err("Jellyfin-Videos werden nicht heruntergeladen".into());
+        }
         if let Some(v) = self.local(id) {
             let _ = on.send(DownloadEvent::Done(v.tracks));
             return Ok(());

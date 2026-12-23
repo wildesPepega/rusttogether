@@ -322,6 +322,7 @@ dialog.admin-modal {
 .admin-form label .muted { font-weight: 400; }
 .admin-form input { width: 100%; font-weight: 400; }
 .admin-form input[type=number] { width: 8rem; }
+.admin-form select { min-width: 0; flex: 1; font-weight: 400; }
 .admin-form label.check { display: flex; }
 .admin-form label.check > input { width: auto; }
 .admin-grid summary { color: var(--petrol); cursor: pointer; font-weight: 600; margin-top: .8rem; }
@@ -409,6 +410,22 @@ dialog.admin-modal {
 .hit .thumb { width: 128px; }
 .hit-title { font-weight: 600; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
 .results .state { display: flex; align-items: center; gap: .5rem; padding: .8rem; }
+/* Jellyfin (admins): source switch next to the search, folders, audio track choice */
+.search-row { display: flex; align-items: center; gap: .5rem; }
+.search-row form { flex: 1; min-width: 0; position: relative; }
+.source-toggle { display: flex; flex-shrink: 0; border: var(--line-thin); border-radius: 99px; overflow: hidden; background: var(--paper); }
+.source-toggle.hidden { display: none; }
+.source-toggle button {
+  border: 0; border-radius: 0; box-shadow: none; background: transparent; padding: .35rem .7rem; font-size: .82rem; font-weight: 600;
+}
+.source-toggle button:hover:not(:disabled), .source-toggle button:active:not(:disabled) { transform: none; box-shadow: none; background: var(--ray); }
+.source-toggle button.active { background: var(--note-mint); }
+.hit.folder { width: 100%; text-align: left; font: inherit; color: inherit; cursor: pointer; box-shadow: none; }
+.hit.folder:hover:not(:disabled), .hit.folder:active:not(:disabled) { transform: none; box-shadow: none; }
+.hit .chev { font-size: 1.4rem; color: var(--soft); padding-right: .3rem; }
+.thumb.poster { object-fit: contain; }
+.track-pick { gap: .4rem; flex-wrap: wrap; justify-content: flex-end; }
+.track-select { max-width: 12rem; padding: .3rem .5rem; font-size: .85rem; }
 
 /* tabs */
 .tabs { display: flex; gap: .3rem; padding: .55rem; border-bottom: var(--line); }
@@ -770,6 +787,8 @@ dialog.confirm p { margin: 0 0 1.1rem; color: var(--soft); }
   .hit { grid-template-columns: 96px minmax(0, 1fr); }
   .hit .thumb { width: 96px; }
   .hit > .row { grid-column: 1 / -1; justify-content: flex-end; }
+  .hit.folder { grid-template-columns: 96px minmax(0, 1fr) auto; }
+  .source-toggle button { padding: .3rem .5rem; font-size: .75rem; }
 }
 @media (max-width: 460px) {
   .room-bar, .bar-end { gap: .4rem; }

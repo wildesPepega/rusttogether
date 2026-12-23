@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::auth::session::{CurrentUser, json_error};
 use crate::db::q;
+use crate::settings::{KEY_JF_AUDIO, KEY_JF_BITRATE, KEY_JF_KEY, KEY_JF_URL, KEY_JF_USER, MAX_JF_BITRATE};
 use crate::settings::{KEY_APP_NAME, KEY_EMOTE_SETS, KEY_KLIPY, KEY_ROOM_CREATION, MAX_EMOTE_SETS, RoomCreation, KEY_CACHE_TTL, KEY_ROOM_IDLE, MAX_CACHE_TTL_MINUTES, MAX_ROOM_IDLE_DAYS};
 use crate::util::now_unix;
 
@@ -73,6 +74,7 @@ fn internal(e: anyhow::Error) -> Response {
 /// Everything the admin page shows.
 async fn payload(st: &AppState) -> anyhow::Result<Value> {
     let text = st.live.text();
+    let jf = st.live.jellyfin_settings();
     let (known, listed, rooms) = st
         .db
         .call(|c| Ok((q::known_users(c, now_unix() as i64, 500)?, q::watchmasters(c)?, q::count_rooms(c)?)))
@@ -115,6 +117,13 @@ async fn payload(st: &AppState) -> anyhow::Result<Value> {
             "room_creation": text.room_creation,
             "klipy_key": text.klipy_key,
             "app_name": text.app_name,
+            "jellyfin": {
+                "url": jf.url,
+                "key_set": !jf.key.is_empty(),
+                "user": jf.user,
+                "audio": if jf.audio_per_viewer { "viewer" } else { "room" },
+                "bitrate": jf.bitrate,
+            },
         },
         "emote_sets": text.emote_sets,
         "limits": { "cache_ttl_minutes": MAX_CACHE_TTL_MINUTES, "room_idle_days": MAX_ROOM_IDLE_DAYS },
@@ -198,6 +207,98 @@ struct UpdateSettings {
     klipy_key: Option<String>,
     /// Empty: "rusttogether".
     app_name: Option<String>,
+    /// Empty disconnects.
+    jellyfin_url: Option<String>,
+    /// Empty keeps the stored key, "-" deletes it.
+    jellyfin_key: Option<String>,
+    jellyfin_user: Option<String>,
+    /// "room" or "viewer".
+    jellyfin_audio: Option<String>,
+    /// Mbit/s.
+    jellyfin_bitrate: Option<u64>,
+}
+
+/// Jellyfin address: http(s) with a host, stored without a trailing slash; empty = not set.
+pub(crate) fn clean_jellyfin_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Some(String::new());
+    }
+    let u = url::Url::parse(raw).ok()?;
+    let ok = matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()) && u.query().is_none() && u.fragment().is_none() && u.username().is_empty();
+    ok.then(|| u.as_str().trim_end_matches('/').to_string())
+}
+
+fn jellyfin_token(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Applies the Jellyfin fields of a settings update; `Err` carries the message for the admin.
+async fn update_jellyfin(st: &AppState, body: &UpdateSettings) -> Result<bool, Response> {
+    let bad = |m: &str| Err(json_error(StatusCode::BAD_REQUEST, m));
+    if body.jellyfin_url.is_none() && body.jellyfin_key.is_none() && body.jellyfin_user.is_none() && body.jellyfin_audio.is_none() && body.jellyfin_bitrate.is_none() {
+        return Ok(false);
+    }
+    let mut s = st.live.jellyfin_settings();
+    if let Some(u) = &body.jellyfin_url {
+        match clean_jellyfin_url(u) {
+            // the stored key only ever goes to the address it was entered for
+            Some(u) if !u.is_empty() && u != s.url && !s.key.is_empty() && body.jellyfin_key.as_deref().is_none_or(|k| k.trim().is_empty()) => {
+                return bad("Für eine neue Jellyfin-Adresse bitte den API-Schlüssel neu eingeben");
+            }
+            Some(u) => s.url = u,
+            None => return bad("Jellyfin-Adresse ungültig (http:// oder https:// mit Rechnername)"),
+        }
+    }
+    match body.jellyfin_key.as_deref().map(str::trim) {
+        None | Some("") => {}
+        Some("-") => s.key.clear(),
+        Some(k) if jellyfin_token(k) => s.key = k.to_string(),
+        Some(_) => return bad("Der Jellyfin-API-Schlüssel enthält ungültige Zeichen"),
+    }
+    if let Some(u) = body.jellyfin_user.as_deref().map(str::trim) {
+        if !u.is_empty() && !(u.len() <= 64 && jellyfin_token(u)) {
+            return bad("Jellyfin-Benutzer ungültig");
+        }
+        s.user = u.to_string();
+    }
+    match body.jellyfin_audio.as_deref() {
+        None => {}
+        Some("room") => s.audio_per_viewer = false,
+        Some("viewer") => s.audio_per_viewer = true,
+        Some(_) => return bad("Tonspur-Modus muss room oder viewer sein"),
+    }
+    if let Some(b) = body.jellyfin_bitrate {
+        if !(1..=MAX_JF_BITRATE).contains(&b) {
+            return bad("Die Bitrate muss zwischen 1 und 200 Mbit/s liegen");
+        }
+        s.bitrate = b;
+    }
+    let stored = s.clone();
+    let res = st
+        .db
+        .call(move |c| {
+            let tx = c.unchecked_transaction()?;
+            for (k, v) in [(KEY_JF_URL, &stored.url), (KEY_JF_KEY, &stored.key), (KEY_JF_USER, &stored.user)] {
+                if v.is_empty() {
+                    q::delete_setting(&tx, k)?;
+                } else {
+                    q::set_setting(&tx, k, v)?;
+                }
+            }
+            q::set_setting(&tx, KEY_JF_AUDIO, if stored.audio_per_viewer { "viewer" } else { "room" })?;
+            q::set_setting(&tx, KEY_JF_BITRATE, &stored.bitrate.to_string())?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await;
+    if let Err(e) = res {
+        return Err(internal(e));
+    }
+    let connected = !s.url.is_empty() && !s.key.is_empty();
+    tracing::info!("Jellyfin {}", if connected { format!("eingerichtet: {}", s.url) } else { "getrennt".to_string() });
+    st.live.set_jellyfin(s);
+    Ok(true)
 }
 
 /// KLIPY app keys: letters, digits, `-` and `_`, at most 100 characters (they end up in the page).
@@ -276,6 +377,10 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
         Some(Some(n)) => Some(n),
         None => None,
     };
+    // checked last among the inputs, so a rejected request changes nothing
+    if let Err(r) = update_jellyfin(&st, &body).await {
+        return r;
+    }
     if body.room_creation.is_some() || key.is_some() || name.is_some() {
         let (creation, key) = (body.room_creation, key.map(str::to_string));
         if let Some(n) = &name {

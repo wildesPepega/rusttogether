@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { Player, orderCodecs } from '../js/player.js';
+import { Player, orderCodecs, showQuality } from '../js/player.js';
 
 function classes() {
   const set = new Set();
@@ -132,4 +132,11 @@ test('a mouse leaving the player still hides the controls at once', (t) => {
   assert.equal(p.root.classList.contains('idle'), false);
   p.root.dispatchEvent(pointer('pointerleave', 'mouse'));
   assert.equal(p.root.classList.contains('idle'), true);
+});
+
+test('the quality list only shows when there is a choice', () => {
+  assert.equal(showQuality([], false), true, 'before loading: the note says so');
+  assert.equal(showQuality([1080, 720], true), true);
+  assert.equal(showQuality([720], true), false, 'Jellyfin: one variant');
+  assert.equal(showQuality([], true), false);
 });

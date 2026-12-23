@@ -3,6 +3,7 @@
 import { el, clear } from './api.js';
 import { formatTime } from './sync.js';
 import { icon } from './icons.js';
+import { mediaUrl } from './jellyfin.js';
 import { controlsHidden, storyboardTile, chapterAt } from './ui.js';
 
 export const CATEGORY_COLORS = {
@@ -77,6 +78,11 @@ export async function pickCodecs() {
     apple: /Apple/.test(navigator.vendor || ''),
     opus: !!(ms && ms.isTypeSupported('audio/webm; codecs="opus"')),
   });
+}
+
+/** Quality choices only make sense with more than one height (Jellyfin streams have one). */
+export function showQuality(heights, loaded) {
+  return !loaded || heights.length > 1;
 }
 
 function withToken(uri, token) {
@@ -359,7 +365,10 @@ export class Player {
   /** Chapters and seek-bar previews of the loaded video; `sheetUrl(n)` gives the n-th sheet. */
   setExtras(video, data, sheetUrl, subUrl) {
     if (video !== this.loaded) return;
-    this.extras = { chapters: data.chapters || [], storyboard: data.storyboard || null, sheetUrl, subtitles: data.subtitles || [], subUrl };
+    this.extras = {
+      chapters: data.chapters || [], storyboard: data.storyboard || null, sheetUrl, subtitles: data.subtitles || [], subUrl,
+      audio: data.audio || [], defaultAudio: data.default_audio ?? null,
+    };
     this.renderChapters();
     this.applySubtitles();
     if (this.menuOpen) this.renderMenu();
@@ -435,16 +444,34 @@ export class Player {
       { role: 'menuitemradio', 'aria-checked': selected ? 'true' : 'false', onclick },
       label, selected ? icon('check') : null);
     const autoLabel = abr && active && active.height ? `Automatisch (${active.height}p)` : 'Automatisch';
-    clear(this.menu).append(...[
+    const quality = showQuality(heights, !!this.loaded) ? [
       el('h4', {}, 'Qualität'),
       item(autoLabel, abr, () => { this.selectQuality('auto'); this.closeMenu(); }),
       ...heights.map((h) => item(`${h}p${h >= 1080 ? ' HD' : ''}`, !abr && !!active && active.height === h,
         () => { this.selectQuality(String(h)); this.closeMenu(); })),
       heights.length ? null : el('p', { class: 'small muted menu-note' }, 'Noch kein Video geladen'),
+    ] : [];
+    clear(this.menu).append(...[
+      ...quality,
+      ...this.audioItems(item),
       ...this.subtitleItems(item),
       el('hr'),
       el('button', { role: 'menuitem', onclick: () => { this.closeMenu(); this.emit('resync'); } }, icon('sync'), 'Neu synchronisieren'),
     ].filter(Boolean));
+  }
+
+  /** Jellyfin, when every viewer picks: the audio tracks. */
+  audioItems(item) {
+    const tracks = this.extras.audio || [];
+    if (tracks.length < 2) return [];
+    const current = this.audioTrack ?? this.extras.defaultAudio;
+    return [
+      el('h4', {}, 'Tonspur'),
+      ...tracks.map((t) => item(t.name || t.lang || `Spur ${t.index}`, current === t.index, () => {
+        this.closeMenu();
+        if (current !== t.index) this.emit('audiotrack', t.index);
+      })),
+    ];
   }
 
   subtitleItems(item) {
@@ -618,7 +645,8 @@ export class Player {
     this.overlay.classList.toggle('hidden', content.length === 0);
   }
 
-  async load(videoId, token, codecs, start, duration) {
+  /** `track`: the viewer's Jellyfin audio track, if they picked one. */
+  async load(videoId, token, codecs, start, duration, track = null) {
     const seq = ++this.loadSeq;
     this.token = token;
     this.duration = duration || 0;
@@ -628,8 +656,8 @@ export class Player {
     this.applySubtitles();
     await this.ready;
     if (seq !== this.loadSeq) return false;
-    const q = new URLSearchParams({ t: token, v: codecs.v.join(','), a: codecs.a.join(',') });
-    const url = new URL(`media/${videoId}/manifest.mpd?${q}`, document.baseURI).toString();
+    this.audioTrack = track;
+    const url = new URL(mediaUrl(videoId, { token, codecs, track }), document.baseURI).toString();
     await this.shaka.load(url, start || 0);
     if (seq !== this.loadSeq) return false;
     this.loaded = videoId;

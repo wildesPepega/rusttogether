@@ -32,6 +32,39 @@ pub const KEY_SETUP_DONE: &str = "setup_done";
 /// The Discord app, when it was entered during the setup instead of the configuration.
 pub const KEY_DISCORD_ID: &str = "discord_client_id";
 pub const KEY_DISCORD_SECRET: &str = "discord_client_secret";
+/// The Jellyfin server (admin page). The key never leaves the server.
+pub const KEY_JF_URL: &str = "jellyfin_url";
+pub const KEY_JF_KEY: &str = "jellyfin_key";
+pub const KEY_JF_USER: &str = "jellyfin_user";
+/// `room` (one audio track for everybody, chosen when adding) or `viewer` (everybody picks).
+pub const KEY_JF_AUDIO: &str = "jellyfin_audio";
+/// Mbit/s.
+pub const KEY_JF_BITRATE: &str = "jellyfin_bitrate";
+pub const DEFAULT_JF_BITRATE: u64 = 8;
+pub const MAX_JF_BITRATE: u64 = 200;
+
+/// Jellyfin as stored; empty strings mean "not set".
+#[derive(Debug, Clone, Default)]
+pub struct JellyfinSettings {
+    pub url: String,
+    pub key: String,
+    pub user: String,
+    pub audio_per_viewer: bool,
+    /// Mbit/s.
+    pub bitrate: u64,
+}
+
+/// A usable Jellyfin connection.
+#[derive(Debug, Clone)]
+pub struct JellyfinConn {
+    pub url: url::Url,
+    pub key: String,
+    pub user: String,
+    pub audio_per_viewer: bool,
+    /// bit/s.
+    pub max_bitrate: u64,
+}
+
 /// At most this many extra 7TV emote sets.
 pub const MAX_EMOTE_SETS: usize = 20;
 
@@ -82,6 +115,7 @@ pub struct LiveSettings {
     admins: RwLock<Vec<u64>>,
     /// Discord client id and secret from the setup (used only when the configuration has none).
     discord_app: RwLock<(String, String)>,
+    jellyfin: RwLock<JellyfinSettings>,
 }
 
 pub fn parse_ids(s: &str) -> Vec<u64> {
@@ -98,7 +132,7 @@ fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
 impl LiveSettings {
     /// Database values where present, else the configured defaults.
     pub async fn load(cfg: &Config, db: &Db) -> anyhow::Result<LiveSettings> {
-        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret, app_name)) = db
+        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret, app_name), jf) = db
             .call(|c| {
                 Ok((
                     (
@@ -114,6 +148,13 @@ impl LiveSettings {
                         q::setting(c, KEY_DISCORD_ID)?,
                         q::setting(c, KEY_DISCORD_SECRET)?,
                         q::setting(c, KEY_APP_NAME)?,
+                    ),
+                    (
+                        q::setting(c, KEY_JF_URL)?,
+                        q::setting(c, KEY_JF_KEY)?,
+                        q::setting(c, KEY_JF_USER)?,
+                        q::setting(c, KEY_JF_AUDIO)?,
+                        q::setting(c, KEY_JF_BITRATE)?,
                     ),
                 ))
             })
@@ -133,7 +174,32 @@ impl LiveSettings {
             text: RwLock::new(text),
             admins: RwLock::new(admins.as_deref().map(parse_ids).unwrap_or_default()),
             discord_app: RwLock::new((app_id.unwrap_or_default(), app_secret.unwrap_or_default())),
+            jellyfin: RwLock::new(JellyfinSettings {
+                url: jf.0.unwrap_or_default(),
+                key: jf.1.unwrap_or_default(),
+                user: jf.2.unwrap_or_default(),
+                audio_per_viewer: jf.3.as_deref() == Some("viewer"),
+                bitrate: stored(jf.4, DEFAULT_JF_BITRATE, MAX_JF_BITRATE).max(1),
+            }),
         })
+    }
+
+    pub fn jellyfin_settings(&self) -> JellyfinSettings {
+        self.jellyfin.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_jellyfin(&self, s: JellyfinSettings) {
+        *self.jellyfin.write().unwrap_or_else(|e| e.into_inner()) = s;
+    }
+
+    /// The Jellyfin connection, when address, key and user are all set.
+    pub fn jellyfin(&self) -> Option<JellyfinConn> {
+        let s = self.jellyfin_settings();
+        if s.key.is_empty() || s.user.is_empty() {
+            return None;
+        }
+        let url = url::Url::parse(&s.url).ok()?;
+        Some(JellyfinConn { url, key: s.key, user: s.user, audio_per_viewer: s.audio_per_viewer, max_bitrate: s.bitrate * 1_000_000 })
     }
 
     pub fn is_admin(&self, id: u64) -> bool {

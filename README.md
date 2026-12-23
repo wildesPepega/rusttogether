@@ -19,12 +19,13 @@ It is a single Linux binary with the web interface and SQLite built in. It runs 
 9. [Reverse proxy (HTTPS)](#reverse-proxy-https)
 10. [When YouTube blocks the server](#when-youtube-blocks-the-server)
 11. [Emotes, GIFs and subtitles](#emotes-gifs-and-subtitles)
-12. [Housekeeping and logs](#housekeeping-and-logs)
-13. [Files and folders](#files-and-folders)
-14. [Commands](#commands)
-15. [Updating](#updating)
-16. [Privacy and third-party services](#privacy-and-third-party-services)
-17. [Development](#development)
+12. [Jellyfin](#jellyfin)
+13. [Housekeeping and logs](#housekeeping-and-logs)
+14. [Files and folders](#files-and-folders)
+15. [Commands](#commands)
+16. [Updating](#updating)
+17. [Privacy and third-party services](#privacy-and-third-party-services)
+18. [Development](#development)
 
 ## Features
 
@@ -38,6 +39,7 @@ It is a single Linux binary with the web interface and SQLite built in. It runs 
 - **Guests need no account.** They type or roll a name. Creating rooms needs a Discord login by default; the admin can change that.
 - **Admin page** (`/admin`). Manage who may create rooms, emote sets, GIFs, cleanup times and the site name without a restart.
 - **Your own name.** Optionally replace "rusttogether" in the logo, the window title and the footer with a name of your choice.
+- **Jellyfin (admins).** Connect a Jellyfin server on the admin page. Admins then browse and search its movies and series in the room and add them to the queue; everyone in the room watches.
 - **Fallback download.** If a video cannot be streamed, a download button fetches it to the server first.
 - **Console in Log4j style** (`[12:00:00] [Room/INFO]: …`), also written to `logs/latest.log`.
 
@@ -302,6 +304,21 @@ Videos that YouTube only serves through its own protocol show "Dieses Video kann
 - **GIFs (KLIPY).** Enter an app key from the KLIPY partner area during the setup or on the admin page; empty turns GIFs off. KLIPY's terms forbid proxying, so the **browser** calls KLIPY directly (`api.klipy.com`, images from `*.klipy.com`). The key is visible in the page, and the Content-Security-Policy allows these hosts only while a key is set. The chat accepts GIF URLs from `https://…klipy.com` only.
 - **Subtitles** come from YouTube through the server and are cached in `cache/subs/`.
 
+## Jellyfin
+
+Admins can add movies and episodes from a [Jellyfin](https://jellyfin.org) server to a room. Everyone in the room watches them, like YouTube videos.
+
+1. In Jellyfin, open **Dashboard → API Keys** and create a key for rusttogether.
+2. On the admin page, open the **Jellyfin** card. Enter the address (for example `https://jellyfin.example.com`) and the key, then click **Benutzer laden** and pick the Jellyfin user whose libraries should be shown.
+3. Pick the audio mode and the highest bitrate, then save.
+
+In a room, admins see a **YouTube | Jellyfin** switch next to the search. Jellyfin shows the libraries, series, seasons and episodes, and searches the whole server. Other people never see the switch and cannot add Jellyfin videos.
+
+- **Audio tracks.** *Eine Tonspur für alle* (default): the admin picks the language when adding a video (German is preselected when there is one). *Jeder wählt selbst*: every viewer picks a track in the player's gear menu. Each picked track is its own transcoding, so this costs Jellyfin and the server more.
+- **Streaming.** Jellyfin transcodes to HLS (H.264 and AAC, up to the bitrate you set; it copies streams the browsers can play anyway). The video goes **through rusttogether**: browsers never talk to Jellyfin, never see its address or the key, and can only load files of videos in their room. Plan the server's bandwidth accordingly.
+- Text subtitles from Jellyfin show up in the subtitle menu. Picture subtitles (PGS, VobSub) are not offered, because browsers cannot show them without burning them into the video.
+- No SponsorBlock, chapters or timeline previews for Jellyfin videos. When a video is done, the server ends its transcoding in Jellyfin.
+
 ## Housekeeping and logs
 
 - **Videos.** Every minute the server deletes cached videos, downloads, thumbnails and subtitles that nobody watched for the cache time (default 60 minutes). The video currently playing in an occupied room stays. With `0`, only the size limit `RT_CACHE_MAX_GB` applies.
@@ -350,6 +367,7 @@ Servers from before the setup wizard existed show the setup once after the updat
 - **YouTube** (videos, search, subtitles) and **SponsorBlock** are contacted by the server only, never by the browsers.
 - **Discord** handles the login. Profile pictures are loaded through the server (`/avatar/…`).
 - **7TV** is contacted by the server only.
+- **Jellyfin**, when an admin connected one, is contacted by the server only. Its address and key stay on the server.
 - **KLIPY** is contacted by the browsers directly, and only when a KLIPY key is set. KLIPY then sees IP addresses and search terms. The **Datenschutz** (privacy) button in the footer and in the GIF picker explains this to visitors.
 - Cookies: `rt_session` (login), `rt_oauth` (during the login only), `rt_guest` (rooms created without login). No tracking, no analytics.
 

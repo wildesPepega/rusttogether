@@ -78,4 +78,6 @@ pub trait MediaService: Send + Sync {
     fn subscribe(&self) -> broadcast::Receiver<(VideoId, MediaStatus)>;
     async fn start_download(&self, id: &VideoId) -> Result<(), String>;
     fn cancel_download(&self, id: &VideoId);
+    /// The room is done with this video (Jellyfin stops transcoding it).
+    fn released(&self, _room: i64, _id: &VideoId) {}
 }

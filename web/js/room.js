@@ -8,6 +8,7 @@ import { tokenize, stackZeroWidth, completeEmote, nameColor, splitTimes } from '
 import { buildGifPicker } from './gifs.js';
 import { footer } from './footer.js';
 import { isLink, formatViews, waitingText, guestAvatar, SearchQueue, Seen } from './ui.js';
+import { jellyfinBrowser, baseVideo } from './jellyfin.js';
 
 const BAN_MESSAGE = 'Du wurdest aus diesem Raum gebannt.';
 const RECONNECT_DELAYS = [1, 2, 4];
@@ -556,10 +557,13 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   }
 
   function thumb(video) {
-    return el('img', {
+    const img = el('img', {
       class: 'thumb', loading: 'lazy', alt: '',
       src: `thumb/${video}?t=${encodeURIComponent(st.mediaToken)}`,
     });
+    // Jellyfin videos may have no picture: keep an empty frame
+    img.addEventListener('error', () => img.replaceWith(el('div', { class: 'thumb' })), { once: true });
+    return img;
   }
 
   // ---------- search (top bar) ----------
@@ -571,13 +575,21 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     });
     const clearBtn = el('button', { type: 'button', class: 'ghost round small clear-btn hidden', title: 'Leeren', 'aria-label': 'Leeren' }, icon('close'));
     const panel = el('div', { class: 'results sheet hidden', role: 'region', 'aria-label': 'Suchergebnisse' });
+    // admins search YouTube or the server's Jellyfin
+    let admin = false;
+    let source = localStorage.getItem('rt_source') === 'jellyfin' ? 'jellyfin' : 'youtube';
+    const sourceBtn = (id, label) => el('button', { type: 'button', dataset: { source: id }, onclick: () => setSource(id, true) }, label);
+    const toggle = el('div', { class: 'source-toggle hidden', role: 'group', 'aria-label': 'Quelle' },
+      sourceBtn('youtube', 'YouTube'), sourceBtn('jellyfin', 'Jellyfin'));
+    const jellyfinMode = () => admin && source === 'jellyfin';
     const form = el('form', { role: 'search' }, icon('search'), input, clearBtn);
-    const wrap = el('div', { class: 'search' }, form, panel);
+    const wrap = el('div', { class: 'search' }, el('div', { class: 'search-row' }, toggle, form), panel);
     let seq = 0;
     const results = new SearchQueue();
     // The current video has already left the queue and can be added again.
+    // Jellyfin entries count without their audio track.
     function sync() {
-      results.update(st.queue);
+      results.update([...st.queue, ...st.queue.map((e) => ({ video: baseVideo(e.video) }))]);
       for (const button of panel.querySelectorAll('button[data-video]')) {
         const video = button.dataset.video;
         const disabled = results.has(video);
@@ -596,7 +608,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     document.addEventListener('pointerdown', (ev) => { if (!wrap.contains(ev.target)) close(); }, { signal: visit.signal });
 
     const show = (...children) => { clear(panel).append(...children); panel.classList.remove('hidden'); };
-    const head = (text) => el('div', { class: 'results-head' }, el('span', {}, text), el('span', { class: 'spacer' }),
+    const head = (text, ...before) => el('div', { class: 'results-head' }, ...before, el('span', {}, text), el('span', { class: 'spacer' }),
       el('button', { type: 'button', class: 'ghost round small', title: 'Schließen', 'aria-label': 'Schließen', onclick: close }, icon('close')));
 
     const hitRow = (h) => {
@@ -613,10 +625,45 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         el('div', { class: 'row' }, add));
     };
 
+    const jellyfin = jellyfinBrowser({
+      show, head,
+      add(video) {
+        results.pending.add(baseVideo(video));
+        sync();
+        send({ t: 'add', url: video });
+      },
+      queued: (video) => results.has(video),
+    });
+
+    function setSource(id, open) {
+      source = id;
+      localStorage.setItem('rt_source', id);
+      for (const b of toggle.children) b.classList.toggle('active', b.dataset.source === id);
+      const jf = jellyfinMode();
+      input.placeholder = jf ? 'Jellyfin durchsuchen' : 'Video suchen oder Link einfügen';
+      input.setAttribute('aria-label', jf ? 'Jellyfin durchsuchen' : 'YouTube durchsuchen oder Link einfügen');
+      seq++;
+      close();
+      if (open && jf) jellyfin.browse();
+    }
+    setSource(source, false);
+
+    input.addEventListener('focus', () => {
+      if (jellyfinMode() && !input.value && panel.classList.contains('hidden')) jellyfin.browse();
+    });
+
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       const q = input.value.trim();
-      if (!q) return;
+      if (!q) {
+        if (jellyfinMode()) jellyfin.browse();
+        return;
+      }
+      if (jellyfinMode() && !isLink(q)) {
+        seq++;
+        jellyfin.search(q);
+        return;
+      }
       if (isLink(q)) {
         send({ t: 'add', url: q });
         input.value = '';
@@ -641,7 +688,13 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     });
     return {
       wrap, input, sync,
-      started(video) { if (results.pending.delete(video)) sync(); },
+      started(video) { if (results.pending.delete(baseVideo(video))) sync(); },
+      setAdmin(on) {
+        if (admin === on) return;
+        admin = on;
+        toggle.classList.toggle('hidden', !on);
+        setSource(source, false);
+      },
       resetPending() { results.pending.clear(); sync(); },
     };
   }
@@ -891,6 +944,13 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       clearTimeout(resyncTimer);
       resyncTimer = setTimeout(() => syncPlayer(true, true), 1200);
     });
+    // Jellyfin, every viewer picks the audio: only this player reloads, at the room's position
+    p.on('audiotrack', (index) => {
+      if (!st.current) return;
+      st.audioTrack = { video: st.current.video, index };
+      p.loaded = null;
+      syncPlayer(true);
+    });
     p.on('ended', () => { if (st.current) send({ t: 'ended', video: st.current.video }); });
     p.on('canplay', () => reportState());
     p.on('buffering', () => reportState());
@@ -1074,6 +1134,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     if (!st.ui) return;
     const list = clear(st.ui.memberList);
     const admin = st.members.some((m) => m.id === st.you && m.admin);
+    st.ui.search.setAdmin(admin);
     if (admin && !st.ui.adminBtn.isConnected) st.ui.online.after(st.ui.adminBtn);
     if (!admin) {
       st.ui.adminBtn.remove();
@@ -1372,7 +1433,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       if (st.fatal) return false;
       const start = expectedPosition(st.playback, serverNow());
       st.reported = null;
-      const ok = await p.load(cur.video, st.mediaToken, st.codecs, start, cur.duration);
+      const track = st.audioTrack && st.audioTrack.video === cur.video ? st.audioTrack.index : null;
+      const ok = await p.load(cur.video, st.mediaToken, st.codecs, start, cur.duration, track);
       // a fresh video: earlier catch-up seeks say nothing about this one
       st.sync.catchUps = 0;
       st.sync.pending = null;

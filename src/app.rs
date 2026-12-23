@@ -35,6 +35,8 @@ pub struct AppState {
     pub emotes: Arc<crate::emotes::Emotes>,
     pub live: Arc<crate::settings::LiveSettings>,
     pub setup: Arc<crate::setup::Setup>,
+    pub jellyfin: Arc<crate::jellyfin::Jellyfin>,
+    pub jf_media: Arc<crate::jellyfin::media::JellyfinMedia>,
 }
 
 /// Test seams; production passes `Overrides::default()`.
@@ -72,21 +74,25 @@ impl AppState {
             Some(s) => s,
             None => Arc::new(SponsorBlock { http: http.clone(), base: cfg.sponsorblock_api.clone(), db: db.clone() }),
         };
+        let live = Arc::new(crate::settings::LiveSettings::load(&cfg, &db).await?);
+        let jellyfin = Arc::new(crate::jellyfin::Jellyfin::new(http.clone()));
+        let jf_media = Arc::new(crate::jellyfin::media::JellyfinMedia::new(jellyfin.clone(), live.clone()));
+        let routed = crate::jellyfin::media::RoutedMedia { youtube: ov.media.unwrap_or_else(|| media.clone()), jellyfin: jf_media.clone() };
         let rooms = Rooms::new(RoomDeps {
             db: db.clone(),
-            media: ov.media.unwrap_or_else(|| media.clone()),
+            live: live.clone(),
+            media: Arc::new(routed),
             segments,
             access: access.clone(),
             tokens: tokens.clone(),
             cfg: cfg.clone(),
             ready_timeout: ov.ready_timeout.unwrap_or(Duration::from_secs(5)),
         });
-        let live = Arc::new(crate::settings::LiveSettings::load(&cfg, &db).await?);
         let emote_sources = live.text().emote_sets;
         let emotes = Arc::new(crate::emotes::Emotes::new(http.clone(), cfg.emotes.clone(), cfg.cache_dir.join("emotes")));
         emotes.set_sources(emote_sources);
         let setup = Arc::new(crate::setup::Setup::load(&db).await?);
-        Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms, emotes, live, setup,
+        Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms, emotes, live, setup, jellyfin, jf_media,
             join_limits: Arc::new(Mutex::new(HashMap::new())),
             search_limits: Arc::new(Mutex::new(HashMap::new())),
             password_limits: Arc::new(Mutex::new(HashMap::new())),
@@ -196,6 +202,7 @@ pub fn build_router(state: AppState) -> Router {
     let router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .merge(crate::media::http::routes())
+        .merge(crate::jellyfin::http::routes())
         .merge(crate::room::ws::routes())
         .merge(crate::auth::http::routes())
         .merge(crate::web::api_routes())

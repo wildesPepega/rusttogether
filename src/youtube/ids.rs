@@ -18,10 +18,50 @@ fn id_chars(s: &str) -> bool {
     s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// A Jellyfin item inside a `VideoId`: the item GUID (32 lowercase hex) and, in room-audio mode, the audio stream index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JellyfinRef<'a> {
+    pub item: &'a str,
+    pub audio: Option<u32>,
+}
+
+fn guid(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+fn split_jellyfin(s: &str) -> Option<JellyfinRef<'_>> {
+    let rest = s.strip_prefix("jf-")?;
+    let (item, audio) = match rest.split_once("-a") {
+        Some((item, n)) if (1..=3).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()) => (item, Some(n.parse().ok()?)),
+        Some(_) => return None,
+        None => (rest, None),
+    };
+    guid(item).then_some(JellyfinRef { item, audio })
+}
+
 impl VideoId {
-    /// Exactly 11 characters of `[A-Za-z0-9_-]`.
+    /// A YouTube id (exactly 11 characters of `[A-Za-z0-9_-]`) or a Jellyfin id (`jf-<32 hex>[-a<N>]`).
     pub fn parse(s: &str) -> Option<Self> {
+        Self::youtube(s).or_else(|| split_jellyfin(s).map(|_| VideoId(s.to_string())))
+    }
+    /// Only a YouTube id.
+    pub fn youtube(s: &str) -> Option<Self> {
         (s.len() == 11 && id_chars(s)).then(|| VideoId(s.to_string()))
+    }
+    /// The Jellyfin id for an item GUID (any case) and an optional audio stream index.
+    pub fn jellyfin_id(item: &str, audio: Option<u32>) -> Option<Self> {
+        let item = item.to_ascii_lowercase();
+        let s = match audio {
+            Some(n) => format!("jf-{item}-a{n}"),
+            None => format!("jf-{item}"),
+        };
+        split_jellyfin(&s).map(|_| VideoId(s.clone()))
+    }
+    pub fn jellyfin(&self) -> Option<JellyfinRef<'_>> {
+        split_jellyfin(&self.0)
+    }
+    pub fn is_youtube(&self) -> bool {
+        self.0.len() == 11
     }
     pub fn as_str(&self) -> &str {
         &self.0
@@ -72,7 +112,7 @@ const HOSTS: &[&str] = &[
 /// Extracts a video or playlist reference from a YouTube URL (or a bare 11-character video id).
 pub fn parse_youtube_url(input: &str) -> Option<YtRef> {
     let input = input.trim();
-    if let Some(id) = VideoId::parse(input) {
+    if let Some(id) = VideoId::youtube(input) {
         return Some(YtRef::Video(id));
     }
     let with_scheme = if input.contains("://") { input.to_string() } else { format!("https://{input}") };
@@ -86,7 +126,7 @@ pub fn parse_youtube_url(input: &str) -> Option<YtRef> {
 
     if host == "youtu.be" || host == "www.youtu.be" {
         return match segs.as_slice() {
-            [id] => VideoId::parse(id).map(YtRef::Video),
+            [id] => VideoId::youtube(id).map(YtRef::Video),
             _ => None,
         };
     }
@@ -95,11 +135,11 @@ pub fn parse_youtube_url(input: &str) -> Option<YtRef> {
     }
     match segs.as_slice() {
         ["watch"] => match query("v") {
-            Some(v) => VideoId::parse(&v).map(YtRef::Video),
+            Some(v) => VideoId::youtube(&v).map(YtRef::Video),
             None => query("list").and_then(|l| PlaylistId::parse(&l)).map(YtRef::Playlist),
         },
         ["playlist"] => query("list").and_then(|l| PlaylistId::parse(&l)).map(YtRef::Playlist),
-        ["shorts" | "embed" | "live" | "v", id] => VideoId::parse(id).map(YtRef::Video),
+        ["shorts" | "embed" | "live" | "v", id] => VideoId::youtube(id).map(YtRef::Video),
         _ => None,
     }
 }
@@ -151,6 +191,49 @@ mod tests {
             "",
             "https://www.youtube.com/playlist?list=a;b",
             "https://www.youtube.com/",
+        ] {
+            assert_eq!(parse_youtube_url(c), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn jellyfin_ids() {
+        let id = VideoId::parse("jf-0123456789abcdef0123456789abcdef").unwrap();
+        assert_eq!(id.jellyfin().unwrap().item, "0123456789abcdef0123456789abcdef");
+        assert_eq!(id.jellyfin().unwrap().audio, None);
+        assert!(!id.is_youtube());
+        let a = VideoId::parse("jf-0123456789abcdef0123456789abcdef-a2").unwrap();
+        assert_eq!(a.jellyfin().unwrap().audio, Some(2));
+        assert_eq!(VideoId::jellyfin_id("0123456789ABCDEF0123456789ABCDEF", Some(2)).unwrap(), a);
+        assert_eq!(VideoId::jellyfin_id("0123456789abcdef0123456789abcdef", None).unwrap(), id);
+        assert!(VideoId::jellyfin_id("../x", None).is_none());
+        for bad in [
+            "jf-0123",
+            "jf-0123456789abcdef0123456789abcdeg",
+            "jf-0123456789ABCDEF0123456789ABCDEF",
+            "jf-0123456789abcdef0123456789abcdef-a",
+            "jf-0123456789abcdef0123456789abcdef-a1234",
+            "jf-0123456789abcdef0123456789abcdef-b1",
+            "jf-../etc/passwd",
+        ] {
+            assert!(VideoId::parse(bad).is_none(), "{bad}");
+        }
+        // a YouTube id may start with "jf-" too
+        let odd = VideoId::parse("jf-Ab12cdEF").unwrap();
+        assert!(odd.is_youtube());
+        assert!(odd.jellyfin().is_none());
+        assert_eq!(parse_youtube_url("https://youtu.be/jf-Ab12cdEF"), Some(YtRef::Video(odd)));
+        let yt = VideoId::parse("dQw4w9WgXcQ").unwrap();
+        assert!(yt.is_youtube());
+        assert!(yt.jellyfin().is_none());
+    }
+
+    #[test]
+    fn youtube_links_never_yield_jellyfin_ids() {
+        for c in [
+            "jf-0123456789abcdef0123456789abcdef",
+            "https://www.youtube.com/watch?v=jf-0123456789abcdef0123456789abcdef",
+            "https://youtu.be/jf-0123456789abcdef0123456789abcdef",
         ] {
             assert_eq!(parse_youtube_url(c), None, "{c}");
         }

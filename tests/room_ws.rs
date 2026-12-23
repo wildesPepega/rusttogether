@@ -116,6 +116,17 @@ impl Client {
         c.send(json!({"t": "hello", "name": name, "client_id": client_id, "tab_id": "tab", "password": password})).await;
         c
     }
+    /// Joins with a login cookie from our own page.
+    async fn connect_logged_in(e: &Env, name: &str, client_id: &str, cookie: &str) -> Client {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut req = format!("ws://{}/ws/{}", e.addr, e.token).into_client_request().unwrap();
+        req.headers_mut().insert("cookie", cookie.parse().unwrap());
+        req.headers_mut().insert("origin", "http://localhost:8080".parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let mut c = Client { ws, seen: Vec::new() };
+        c.send(json!({"t": "hello", "name": name, "client_id": client_id, "tab_id": "tab"})).await;
+        c
+    }
     async fn send(&mut self, v: Value) {
         self.ws.send(Message::Text(v.to_string().into())).await.unwrap();
     }
@@ -798,4 +809,138 @@ async fn gifs_in_chat_only_from_klipy() {
     a.send(json!({"t": "chat", "text": "hi"})).await;
     let m = a.expect(1000, |v| v["t"] == "chat" && v["line"]["text"] == "hi").await;
     assert!(m["line"].get("gif").is_none());
+}
+
+mod jellyfin_rooms {
+    use super::*;
+    use support::jellyfin::{EPISODE, MOVIE, fake_jellyfin, session_cookie, store};
+
+    fn playback_of(video: String) -> impl Fn(&Value) -> bool {
+        move |v: &Value| v["t"] == "playback" && v["playback"]["video"] == video.as_str()
+    }
+
+    async fn admin_and_guest(e: &Env) -> (Client, Client) {
+        let cookie = session_cookie(&e.state.db, TEST_ADMIN);
+        let mut admin = Client::connect_logged_in(e, "Admin", "cadmin", &cookie).await;
+        admin.welcome().await;
+        let mut guest = Client::connect(e, &e.token, "Gast", "cguest").await;
+        guest.welcome().await;
+        (admin, guest)
+    }
+
+    #[tokio::test]
+    async fn only_admins_add_jellyfin_videos() {
+        let e = env().await;
+        let (base, fake) = fake_jellyfin().await;
+        store(&e.state, &base, false);
+        let (mut admin, mut guest) = admin_and_guest(&e).await;
+        guest.send(json!({"t": "add", "url": format!("jf-{MOVIE}")})).await;
+        let err = guest.expect(2000, |v| v["t"] == "error").await;
+        assert_eq!(err["message"], "Nur Admins können Jellyfin-Videos hinzufügen");
+        assert!(fake.seen().is_empty(), "Jellyfin must not be asked");
+
+        // room mode: the German track is stored with the entry
+        admin.send(json!({"t": "add", "url": format!("jf-{MOVIE}")})).await;
+        let pb = admin.expect(3000, playback_of(format!("jf-{MOVIE}-a1"))).await;
+        assert_eq!(pb["current"]["title"], "Testfilm");
+        assert_eq!(pb["current"]["duration"], 7200.0);
+        // a chosen track stays; one the video does not have becomes the default
+        admin.send(json!({"t": "add", "url": format!("jf-{EPISODE}-a7")})).await;
+        let q = admin.expect(3000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().len() == 1).await;
+        assert_eq!(q["queue"][0]["video"], format!("jf-{EPISODE}-a1"));
+        assert_eq!(q["queue"][0]["title"], "Testserie – S01E02 – Pilot");
+        admin.send(json!({"t": "add", "url": format!("jf-{MOVIE}-a2")})).await;
+        let q = admin.expect(3000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().len() == 2).await;
+        assert_eq!(q["queue"][1]["video"], format!("jf-{MOVIE}-a2"));
+        let _ = guest;
+    }
+
+    #[tokio::test]
+    async fn jellyfin_stops_transcoding_when_the_video_is_done() {
+        let e = env().await;
+        let (base, fake) = fake_jellyfin().await;
+        store(&e.state, &base, true);
+        let cookie = session_cookie(&e.state.db, TEST_ADMIN);
+        let mut admin = Client::connect_logged_in(&e, "Admin", "cadmin", &cookie).await;
+        let token = admin.welcome().await["media_token"].as_str().unwrap().to_string();
+        let video = format!("jf-{MOVIE}");
+        admin.send(json!({"t": "add", "url": video})).await;
+        admin.expect(3000, playback_of(video.clone())).await;
+        let mut sessions = Vec::new();
+        for track in ["1", "2"] {
+            let url = format!("http://{}/media/{video}/master.m3u8?t={token}&v=avc1&a=mp4a&track={track}", e.addr);
+            assert_eq!(reqwest::get(&url).await.unwrap().status(), 200);
+            let uri = fake.paths().into_iter().rev().find(|p| p.contains("master.m3u8")).unwrap();
+            let u = url::Url::parse(&format!("http://x{uri}")).unwrap();
+            sessions.push(u.query_pairs().find(|(k, _)| k == "PlaySessionId").unwrap().1.into_owned());
+        }
+        admin.send(json!({"t": "next"})).await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let stopped: Vec<String> = fake
+                .seen()
+                .into_iter()
+                .filter(|s| s.method == "DELETE" && s.uri.starts_with("/Videos/ActiveEncodings?deviceId=rusttogether&playSessionId="))
+                .map(|s| s.uri.rsplit('=').next().unwrap().to_string())
+                .collect();
+            if sessions.iter().all(|s| stopped.contains(s)) {
+                assert_eq!(stopped.len(), 2);
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "stopped only {stopped:?} of {sessions:?}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn viewer_mode_stores_no_track() {
+        let e = env().await;
+        let (base, _fake) = fake_jellyfin().await;
+        store(&e.state, &base, true);
+        let (mut admin, _guest) = admin_and_guest(&e).await;
+        admin.send(json!({"t": "add", "url": format!("jf-{MOVIE}-a2")})).await;
+        admin.expect(3000, playback_of(format!("jf-{MOVIE}"))).await;
+    }
+
+    #[tokio::test]
+    async fn only_admins_requeue_jellyfin_videos() {
+        let e = env().await;
+        let (base, _fake) = fake_jellyfin().await;
+        store(&e.state, &base, false);
+        let (mut admin, mut guest) = admin_and_guest(&e).await;
+        let id = format!("jf-{MOVIE}-a1");
+        admin.send(json!({"t": "add", "url": format!("jf-{MOVIE}")})).await;
+        admin.expect(3000, playback_of(id.clone())).await;
+        admin.send(json!({"t": "next"})).await;
+        guest.expect(3000, |v| v["t"] == "history" && v["history"].as_array().unwrap().iter().any(|h| h["video"] == id.as_str())).await;
+        guest.send(json!({"t": "requeue", "video": id})).await;
+        let err = guest.expect(2000, |v| v["t"] == "error").await;
+        assert_eq!(err["message"], "Nur Admins können Jellyfin-Videos hinzufügen");
+        admin.send(json!({"t": "requeue", "video": id})).await;
+        admin.expect(3000, playback_of(id.clone())).await;
+    }
+
+    #[tokio::test]
+    async fn jellyfin_gone_marks_the_video_failed_and_youtube_still_plays() {
+        let e = env().await;
+        let (base, _fake) = fake_jellyfin().await;
+        store(&e.state, &base, false);
+        let (mut admin, _guest) = admin_and_guest(&e).await;
+        admin.send(json!({"t": "add", "url": format!("jf-{MOVIE}")})).await;
+        admin.expect(3000, playback_of(format!("jf-{MOVIE}-a1"))).await;
+        admin.send(json!({"t": "add", "url": format!("jf-{EPISODE}")})).await;
+        admin.expect(3000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().len() == 1).await;
+        e.state.live.set_jellyfin(Default::default());
+        admin.send(json!({"t": "next"})).await;
+        let ep = format!("jf-{EPISODE}-a1");
+        let m = admin.expect(3000, |v| v["t"] == "media" && v["video"] == ep.as_str() && v["status"]["state"] == "failed").await;
+        assert_eq!(m["status"]["reason"], "Jellyfin ist nicht eingerichtet");
+        // "try again" checks Jellyfin again instead of downloading
+        store(&e.state, &base, false);
+        admin.send(json!({"t": "download", "video": ep})).await;
+        admin.expect(3000, |v| v["t"] == "media" && v["video"] == ep.as_str() && v["status"]["state"] == "streamable").await;
+        admin.send(json!({"t": "add", "url": FIXTURE_ID})).await;
+        admin.send(json!({"t": "next"})).await;
+        admin.expect(3000, playback_of(FIXTURE_ID.to_string())).await;
+    }
 }

@@ -129,6 +129,16 @@ async fn download_restored_after_restart() {
 }
 
 #[tokio::test]
+async fn jellyfin_videos_are_not_downloaded() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = downloads(dir.path(), fake_ytdlp(dir.path(), None));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let jf = VideoId::parse("jf-0123456789abcdef0123456789abcdef").unwrap();
+    assert_eq!(d.start(&jf, tx).unwrap_err(), "Jellyfin-Videos werden nicht heruntergeladen");
+    assert!(!dir.path().join("fix").join("tmpdir").exists(), "yt-dlp must not run");
+}
+
+#[tokio::test]
 async fn cancel_removes_dir() {
     let dir = tempfile::tempdir().unwrap();
     let d = downloads(dir.path(), fake_ytdlp(dir.path(), Some(10)));

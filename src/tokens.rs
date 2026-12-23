@@ -44,6 +44,29 @@ impl MediaTokenKey {
         format!("{payload}.{sig}")
     }
 
+    fn tag_bytes(&self, context: &str, data: &str) -> [u8; 16] {
+        let mut mac = self.mac();
+        mac.update(context.as_bytes());
+        mac.update(&[0]);
+        mac.update(data.as_bytes());
+        let full = mac.finalize().into_bytes();
+        let mut out = [0; 16];
+        out.copy_from_slice(&full[..16]);
+        out
+    }
+
+    /// A short signature (128 bit, URL-safe) of `data` for one purpose.
+    pub fn tag(&self, context: &str, data: &str) -> String {
+        URL_SAFE_NO_PAD.encode(self.tag_bytes(context, data))
+    }
+
+    /// Compares in constant time.
+    pub fn check_tag(&self, context: &str, data: &str, tag: &str) -> bool {
+        let Ok(given) = URL_SAFE_NO_PAD.decode(tag) else { return false };
+        let want = self.tag_bytes(context, data);
+        given.len() == want.len() && given.iter().zip(want.iter()).fold(0u8, |acc, (a, b)| acc | (a ^ b)) == 0
+    }
+
     /// Returns the claims if the signature is valid and `now < exp`.
     pub fn verify(&self, token: &str, now: u64) -> Option<MediaClaims> {
         let (payload, sig) = token.split_once('.')?;
@@ -81,6 +104,19 @@ pub fn load_or_create_key(secret: Option<&str>, data_dir: &Path) -> anyhow::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tags_bind_context_and_data() {
+        let k = MediaTokenKey::from_bytes([7; 32]);
+        let t = k.tag("hls", "jf-a\n/Videos/a/main.m3u8");
+        assert_eq!(t.len(), 22);
+        assert!(k.check_tag("hls", "jf-a\n/Videos/a/main.m3u8", &t));
+        assert!(!k.check_tag("hls", "jf-a\n/Videos/b/main.m3u8", &t));
+        assert!(!k.check_tag("other", "jf-a\n/Videos/a/main.m3u8", &t));
+        assert!(!k.check_tag("hls", "jf-a\n/Videos/a/main.m3u8", ""));
+        assert!(!k.check_tag("hls", "jf-a\n/Videos/a/main.m3u8", &t[..10]));
+        assert!(!MediaTokenKey::from_bytes([8; 32]).check_tag("hls", "jf-a\n/Videos/a/main.m3u8", &t));
+    }
 
     #[test]
     fn token_is_22_base62() {

@@ -914,3 +914,67 @@ async fn the_app_name_replaces_rusttogether() {
     assert_eq!(set(json!("")).await.json()["settings"]["app_name"], "");
     assert!(html(&call(&e, "GET", "/", None, None, None).await).contains("<title>rusttogether</title>"));
 }
+
+#[tokio::test]
+async fn admin_connects_jellyfin_and_the_key_never_comes_back() {
+    let e = env(&[], ADMIN).await;
+    let admin = login(&e).await;
+    let key = "jfkeyQ7xZ9secretSECRET42";
+    let body = json!({
+        "jellyfin_url": " https://jf.example.de/ ",
+        "jellyfin_key": key,
+        "jellyfin_user": "u1",
+        "jellyfin_audio": "viewer",
+        "jellyfin_bitrate": 12,
+    });
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(body)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&r.body).contains(key), "key in the PATCH reply: {}", String::from_utf8_lossy(&r.body));
+    let j = r.json()["settings"]["jellyfin"].clone();
+    assert_eq!(j, json!({"url": "https://jf.example.de", "key_set": true, "user": "u1", "audio": "viewer", "bitrate": 12}));
+    let conn = e.state.live.jellyfin().unwrap();
+    assert_eq!((conn.url.as_str(), conn.key.as_str(), conn.user.as_str()), ("https://jf.example.de/", key, "u1"));
+    assert!(conn.audio_per_viewer);
+    assert_eq!(conn.max_bitrate, 12_000_000);
+    let page = call(&e, "GET", "/api/admin", Some(&admin), None, None).await;
+    assert!(!String::from_utf8_lossy(&page.body).contains(key), "key in the overview");
+
+    // an empty key keeps the stored one; other fields change alone
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"jellyfin_key": "", "jellyfin_audio": "room"}))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let conn = e.state.live.jellyfin().unwrap();
+    assert_eq!(conn.key, key);
+    assert!(!conn.audio_per_viewer);
+
+    // survives a restart
+    let reloaded = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    assert_eq!(reloaded.jellyfin().unwrap().key, key);
+
+    for bad in [
+        json!({"jellyfin_url": "ftp://jf.example.de"}),
+        json!({"jellyfin_url": "https://"}),
+        json!({"jellyfin_audio": "alle"}),
+        json!({"jellyfin_bitrate": 0}),
+        json!({"jellyfin_bitrate": 201}),
+        json!({"jellyfin_key": "a b"}),
+        json!({"jellyfin_user": "x".repeat(65)}),
+    ] {
+        let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(bad.clone())).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad}");
+    }
+
+    // "-" disconnects
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"jellyfin_key": "-", "jellyfin_url": ""}))).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.json()["settings"]["jellyfin"]["key_set"], false);
+    assert!(e.state.live.jellyfin().is_none());
+}
+
+#[tokio::test]
+async fn only_admins_change_jellyfin() {
+    let e = env(&[], FRIEND).await;
+    let friend = login(&e).await;
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&friend), Some(ORIGIN), Some(json!({"jellyfin_url": "https://jf.example.de"}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(e.state.live.jellyfin().is_none());
+}

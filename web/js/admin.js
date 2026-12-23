@@ -188,6 +188,93 @@ function gifs({ settings }) {
       + 'Er steht sichtbar in der Seite, weil Browser KLIPY direkt fragen müssen. Ein Proxy über diesen Server ist laut KLIPY nicht erlaubt.'));
 }
 
+export const JELLYFIN_AUDIO = [
+  ['room', 'Eine Tonspur für alle', 'Wer ein Video einreiht, wählt die Sprache. Jellyfin wandelt jedes Video nur einmal um.'],
+  ['viewer', 'Jeder wählt selbst', 'Im Player unter dem Zahnrad. Jede gewählte Sprache ist eine eigene Umwandlung: mehr Last für Jellyfin und diesen Server.'],
+];
+
+function jellyfin({ settings }) {
+  const jf = settings.jellyfin;
+  const url = el('input', { name: 'jellyfin_url', type: 'url', autocomplete: 'off', spellcheck: false, value: jf.url, placeholder: 'https://jellyfin.example.de' });
+  const key = el('input', { name: 'jellyfin_key', type: 'password', autocomplete: 'new-password', spellcheck: false, maxlength: 128,
+    placeholder: jf.key_set ? 'gespeichert (leer lassen zum Behalten)' : 'API-Schlüssel aus Jellyfin' });
+  const user = el('select', { name: 'jellyfin_user', 'aria-label': 'Jellyfin-Benutzer' },
+    el('option', { value: jf.user }, jf.user ? 'Gespeicherter Benutzer' : 'Erst Benutzer laden'));
+  const load = el('button', { type: 'button' }, icon('users'), 'Benutzer laden');
+  const radios = JELLYFIN_AUDIO.map(([value, title, hint]) => el('label', { class: 'check top' },
+    el('input', { type: 'radio', name: 'jellyfin_audio', value, checked: jf.audio === value }),
+    el('span', {}, title, el('small', { class: 'muted block' }, hint))));
+  const bitrate = el('input', { name: 'jellyfin_bitrate', type: 'number', min: 1, max: 200, step: 1, value: jf.bitrate, required: true });
+  const save = el('button', { class: 'primary', type: 'submit' }, icon('check'), 'Speichern');
+  const disconnect = el('button', { type: 'button', class: 'ghost' }, icon('close'), 'Trennen');
+  const state = el('span', { class: 'badge' });
+  const showState = (j) => {
+    const on = j.url && j.key_set && j.user;
+    clear(state).append(icon(on ? 'check' : 'info'), on ? 'Verbunden' : 'Nicht eingerichtet');
+    disconnect.hidden = !(j.url || j.key_set);
+  };
+  showState(jf);
+
+  load.addEventListener('click', async () => {
+    load.disabled = true;
+    try {
+      const users = await api('api/admin/jellyfin/users', { method: 'POST', body: { url: url.value, key: key.value } });
+      const keep = user.value;
+      clear(user).append(...users.map((u) => el('option', { value: u.id, selected: u.id === keep }, u.name)));
+      if (!users.length) toast('Jellyfin hat keine Benutzer geliefert', { kind: 'error' });
+    } catch (e) { toast(e.message, { kind: 'error' }); }
+    finally { load.disabled = false; }
+  });
+
+  const form = el('form', { class: 'admin-form' },
+    el('label', {}, 'Adresse', url),
+    el('label', {}, 'API-Schlüssel', key),
+    el('label', {}, 'Benutzer (dessen Bibliotheken sieht man)', el('div', { class: 'row' }, user, load)),
+    el('fieldset', { class: 'plain' }, el('legend', {}, 'Tonspur'), ...radios),
+    el('label', {}, 'Höchste Bitrate (Mbit/s)', bitrate),
+    el('div', { class: 'row' }, save, disconnect));
+
+  const send = async (body, done) => {
+    save.disabled = true;
+    try {
+      const result = await api('api/admin/settings', { method: 'PATCH', body });
+      Object.assign(jf, result.settings.jellyfin);
+      key.value = '';
+      key.placeholder = jf.key_set ? 'gespeichert (leer lassen zum Behalten)' : 'API-Schlüssel aus Jellyfin';
+      url.value = jf.url;
+      showState(jf);
+      toast(done);
+    } catch (e) { toast(e.message, { kind: 'error' }); }
+    finally { save.disabled = false; }
+  };
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    send({
+      jellyfin_url: url.value,
+      jellyfin_key: key.value,
+      jellyfin_user: user.value,
+      jellyfin_audio: form.elements.jellyfin_audio.value || 'room',
+      jellyfin_bitrate: Number(bitrate.value),
+    }, 'Jellyfin gespeichert');
+  });
+  disconnect.addEventListener('click', async () => {
+    const ok = await confirmDialog({
+      title: 'Jellyfin trennen?',
+      text: 'Adresse, Schlüssel und Benutzer werden gelöscht. Jellyfin-Videos in Räumen lassen sich dann nicht mehr abspielen.',
+      confirm: 'Trennen', danger: true,
+    });
+    if (!ok) return;
+    clear(user).append(el('option', { value: '' }, 'Erst Benutzer laden'));
+    send({ jellyfin_url: '', jellyfin_key: '-', jellyfin_user: '' }, 'Jellyfin getrennt');
+  });
+
+  return card('mint', 'film', 'Jellyfin', state, form,
+    el('p', { class: 'small muted' },
+      'Nur Admins sehen Jellyfin im Raum und reihen daraus ein, alle im Raum schauen mit. '
+      + 'Videos laufen über diesen Server, Jellyfin wandelt sie dafür um. Der Schlüssel bleibt auf dem Server. '
+      + 'Einen Schlüssel erstellst du in Jellyfin unter Dashboard › API-Schlüssel.'));
+}
+
 function siteName({ settings }) {
   const name = el('input', { name: 'app_name', maxlength: 40, autocomplete: 'off', value: settings.app_name, placeholder: 'rusttogether' });
   const save = el('button', { class: 'primary', type: 'submit' }, icon('check'), 'Speichern');
@@ -247,7 +334,7 @@ function emotes(data) {
 async function fill(container, read = api) {
   try {
     const data = await read('api/admin');
-    clear(container).append(watchmasters(data), rooms(data), cleanup(data), siteName(data), emotes(data), gifs(data));
+    clear(container).append(watchmasters(data), rooms(data), cleanup(data), siteName(data), jellyfin(data), emotes(data), gifs(data));
   } catch (e) {
     clear(container).append(el('p', { class: 'error center' }, e.message));
   }

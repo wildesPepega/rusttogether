@@ -17,8 +17,9 @@ export function openPrivacy() {
       'Räume ohne Login: ein Cookie (rt_guest) merkt sich, dass der Raum dir gehört.',
       'Bei einem Bann: Name, Grund, Browser-ID und, falls angemeldet, Discord-ID, bis der Bann aufgehoben oder der Raum gelöscht wird.',
       'Deine IP-Adresse nutzt der Server nur kurz im Arbeitsspeicher gegen Missbrauch, etwa gegen das Raten von Passwörtern und Joincodes.'),
-    ...section('YouTube, SponsorBlock und 7TV',
-      'Videos, Vorschaubilder, Untertitel, Emotes und SponsorBlock-Daten holt dieser Server und gibt sie an dich weiter. Diese Dienste sehen deine IP-Adresse nicht.'),
+    ...section('YouTube, SponsorBlock, 7TV und Jellyfin',
+      'Videos, Vorschaubilder, Untertitel, Emotes und SponsorBlock-Daten holt dieser Server und gibt sie an dich weiter. '
+      + 'Das gilt auch für Videos von einem Jellyfin-Server, den der Admin verbunden hat. Diese Dienste sehen deine IP-Adresse nicht.'),
     ...section('GIFs über KLIPY',
       'Wenn GIFs aktiviert sind, spricht dein Browser direkt mit KLIPY (api.klipy.com und static.klipy.com). KLIPY erlaubt keinen Umweg über unseren Server.',
       'Beim Suchen sieht KLIPY deine IP-Adresse, deinen Browser, deine Suchbegriffe und eine zufällige ID, die nur für KLIPY gedacht ist.',

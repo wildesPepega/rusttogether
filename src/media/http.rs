@@ -12,14 +12,18 @@ use crate::youtube::VideoId;
 
 #[derive(Deserialize)]
 pub struct MediaQuery {
-    t: Option<String>,
-    v: Option<String>,
-    a: Option<String>,
+    pub t: Option<String>,
+    pub v: Option<String>,
+    pub a: Option<String>,
+    /// Jellyfin: the audio track this viewer picked.
+    pub track: Option<String>,
 }
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/media/{video}/manifest.mpd", get(manifest))
+        .route("/media/{video}/master.m3u8", get(jellyfin_master))
+        .route("/media/{video}/hls/{sig}/{enc}", get(crate::jellyfin::http::hls_part))
         .route("/media/{video}/extras", get(extras))
         .route("/media/{video}/sb/{n}", get(storyboard_sheet))
         .route("/media/{video}/subs/{lang}", get(subtitle))
@@ -46,7 +50,7 @@ pub fn parse_range(h: &str) -> Option<(u64, Option<u64>)> {
     Some((start, end))
 }
 
-fn authorize(state: &AppState, video: &str, t: Option<&str>) -> Result<(VideoId, MediaClaims), StatusCode> {
+pub(crate) fn authorize(state: &AppState, video: &str, t: Option<&str>) -> Result<(VideoId, MediaClaims), StatusCode> {
     let vid = VideoId::parse(video).ok_or(StatusCode::NOT_FOUND)?;
     let claims = state.tokens.verify(t.unwrap_or(""), crate::util::now_unix()).ok_or(StatusCode::FORBIDDEN)?;
     if state.access.is_revoked(&claims.sid) || !state.access.allows(claims.room, &vid) {
@@ -59,11 +63,26 @@ fn list(s: &Option<String>) -> Vec<&str> {
     s.as_deref().map(|s| s.split(',').filter(|x| !x.is_empty()).collect()).unwrap_or_default()
 }
 
+/// Only YouTube ids go to yt-dlp and the DASH routes.
+fn youtube_only(vid: &VideoId) -> Result<(), StatusCode> {
+    if vid.is_youtube() { Ok(()) } else { Err(StatusCode::NOT_FOUND) }
+}
+
+async fn jellyfin_master(State(st): State<AppState>, Path(video): Path<String>, Query(q): Query<MediaQuery>) -> Response {
+    match authorize(&st, &video, q.t.as_deref()) {
+        Ok((vid, claims)) => crate::jellyfin::http::master(&st, &vid, &claims, &q).await,
+        Err(s) => s.into_response(),
+    }
+}
+
 async fn manifest(State(st): State<AppState>, Path(video): Path<String>, Query(q): Query<MediaQuery>) -> Response {
     let (vid, _) = match authorize(&st, &video, q.t.as_deref()) {
         Ok(x) => x,
         Err(s) => return s.into_response(),
     };
+    if let Err(s) = youtube_only(&vid) {
+        return s.into_response();
+    }
     let token = q.t.clone().unwrap_or_default();
     match st.media.manifest(&vid, &list(&q.v), &list(&q.a), &token).await {
         Ok(m) => (
@@ -88,6 +107,9 @@ async fn media(
         Ok(x) => x,
         Err(s) => return s.into_response(),
     };
+    if let Err(s) = youtube_only(&vid) {
+        return s.into_response();
+    }
     if itag.is_empty() || !itag.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -135,6 +157,9 @@ async fn extras(State(st): State<AppState>, Path(video): Path<String>, Query(q):
         Ok(x) => x,
         Err(s) => return s.into_response(),
     };
+    if !vid.is_youtube() {
+        return crate::jellyfin::http::extras(&st, &vid).await;
+    }
     let body = match st.media.resolve(&vid).await {
         Ok(info) => serde_json::json!({
             "chapters": info.chapters,
@@ -166,6 +191,9 @@ async fn storyboard_sheet(
         Ok(x) => x,
         Err(s) => return s.into_response(),
     };
+    if let Err(s) = youtube_only(&vid) {
+        return s.into_response();
+    }
     let Ok(n) = n.parse::<usize>() else { return StatusCode::NOT_FOUND.into_response() };
     let path = st.cfg.cache_dir.join("storyboards").join(format!("{vid}-{n}.jpg"));
     let bytes = match tokio::fs::read(&path).await {
@@ -204,6 +232,9 @@ async fn subtitle(State(st): State<AppState>, Path((video, lang)): Path<(String,
         Ok(x) => x,
         Err(s) => return s.into_response(),
     };
+    if !vid.is_youtube() {
+        return crate::jellyfin::http::subtitle(&st, &vid, &lang).await;
+    }
     if lang.is_empty() || lang.len() > 20 || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         return StatusCode::NOT_FOUND.into_response();
     }
@@ -244,6 +275,13 @@ async fn subtitle(State(st): State<AppState>, Path((video, lang)): Path<(String,
 /// Thumbnails for any video (search hits too) – a valid room token is enough.
 async fn thumb(State(st): State<AppState>, Path(video): Path<String>, Query(q): Query<MediaQuery>) -> Response {
     let Some(vid) = VideoId::parse(&video) else { return StatusCode::NOT_FOUND.into_response() };
+    if !vid.is_youtube() {
+        // Jellyfin pictures only for videos of this room
+        return match authorize(&st, &video, q.t.as_deref()) {
+            Ok((vid, _)) => crate::jellyfin::http::thumb(&st, &vid).await,
+            Err(s) => s.into_response(),
+        };
+    }
     match st.tokens.verify(q.t.as_deref().unwrap_or(""), crate::util::now_unix()) {
         Some(c) if !st.access.is_revoked(&c.sid) => {}
         _ => return StatusCode::FORBIDDEN.into_response(),

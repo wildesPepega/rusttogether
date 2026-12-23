@@ -15,6 +15,8 @@ use rusttogether::media::Resolver;
 use rusttogether::youtube::ytdlp::{Chapter, PlaylistItem, SearchItem, Storyboard, Subtitle, VideoInfo, YtdlpError, parse_info_json};
 use rusttogether::youtube::{PlaylistId, VideoId};
 
+pub mod jellyfin;
+
 pub const FIXTURE_ID: &str = "jNQXAC9IVRw";
 
 pub fn fixture_path(name: &str) -> String {

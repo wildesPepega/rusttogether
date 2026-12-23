@@ -15,7 +15,7 @@ use crate::names::{dedupe_name, validate_name};
 use crate::sponsorblock::{ALL_CATEGORIES, Segment, SegmentSource, filter_for_room};
 use crate::tokens::{MediaClaims, MediaTokenKey, random_token};
 use crate::util::{RateLimiter, now_secs, now_unix};
-use crate::youtube::{VideoId, parse_youtube_url};
+use crate::youtube::{VideoId, YtRef, parse_youtube_url};
 
 pub const CLOSED: &str = "Der Raum wird gerade neu gestartet. Bitte lade die Seite neu.";
 pub const BANNED: &str = "Du wurdest aus diesem Raum gebannt.";
@@ -34,6 +34,7 @@ const CHAT_RING: usize = 100;
 const LOG_RING: usize = 200;
 const HISTORY_MAX: usize = 50;
 const QUEUE_MAX: usize = 500;
+const JELLYFIN_ADMINS_ONLY: &str = "Nur Admins können Jellyfin-Videos hinzufügen";
 const IDLE_SHUTDOWN: Duration = Duration::from_secs(60);
 /// The last viewer of a playing room who comes back this fast (a phone switching networks) finds it still playing.
 const RESUME_GRACE: Duration = Duration::from_secs(15);
@@ -42,6 +43,8 @@ const END_GRACE: f64 = 1.0;
 
 pub struct RoomDeps {
     pub db: Db,
+    /// Who is admin now (for Jellyfin videos).
+    pub live: Arc<crate::settings::LiveSettings>,
     pub media: Arc<dyn MediaService>,
     pub segments: Arc<dyn SegmentSource>,
     pub access: Arc<AccessList>,
@@ -457,6 +460,11 @@ impl Actor {
             .collect()
     }
 
+    /// An admin of this server, checked now (admins can change while the room runs).
+    fn site_admin(&self, member: u64) -> bool {
+        self.members.get(&member).and_then(|m| m.discord_id).is_some_and(|d| self.deps.live.is_admin(d))
+    }
+
     fn in_room(&self, v: &VideoId) -> bool {
         self.current.as_ref().is_some_and(|c| &c.video == v) || self.queue.entries.iter().any(|e| &e.video == v)
     }
@@ -556,9 +564,12 @@ impl Actor {
             self.start_deadline = Some(Instant::now() + self.deps.ready_timeout);
         }
         self.spawn_prepare(video.clone());
-        self.spawn_segments(video);
+        self.spawn_segments(video.clone());
         self.broadcast_playback();
         if let Some(p) = prev {
+            if p.video != video {
+                self.deps.media.released(self.row.id, &p.video);
+            }
             self.push_history(p).await;
         }
         self.broadcast_members();
@@ -583,6 +594,7 @@ impl Actor {
                     self.segments.clear();
                     self.broadcast_playback();
                     self.broadcast_members();
+                    self.deps.media.released(self.row.id, &prev.video);
                     self.push_history(prev).await;
                     self.sync_access();
                     self.persist_playback().await;
@@ -957,8 +969,9 @@ impl Actor {
                     self.system(format!("{name} spielt „{title}“ jetzt ab"));
                 }
             }
-            ClientMsg::Add { url } => match parse_youtube_url(&url) {
+            ClientMsg::Add { url } => match VideoId::parse(url.trim()).filter(|v| !v.is_youtube()).map(YtRef::Video).or_else(|| parse_youtube_url(&url)) {
                 None => self.error(id, "Ungültiger YouTube-Link"),
+                Some(YtRef::Video(v)) if !v.is_youtube() && !self.site_admin(id) => self.error(id, JELLYFIN_ADMINS_ONLY),
                 Some(r) => {
                     let media = self.deps.media.clone();
                     let tx = self.self_tx.clone();
@@ -985,6 +998,10 @@ impl Actor {
             ClientMsg::Requeue { video } => {
                 let item = self.history.iter().find(|h| h.video == video).cloned();
                 if let (Some(h), Some(v)) = (item, VideoId::parse(&video)) {
+                    if !v.is_youtube() && !self.site_admin(id) {
+                        self.error(id, JELLYFIN_ADMINS_ONLY);
+                        return;
+                    }
                     self.on_lookup(id, name, Ok(vec![VideoMeta { id: v, title: h.title, duration: h.duration }])).await;
                 }
             }
@@ -1075,6 +1092,8 @@ impl Actor {
             }
             ClientMsg::Download { video } => match VideoId::parse(&video).filter(|v| self.in_room(v)) {
                 None => self.error(id, "Video nicht im Raum"),
+                // Jellyfin videos are not downloaded: "try again" asks Jellyfin again
+                Some(v) if !v.is_youtube() => self.spawn_prepare(v),
                 Some(v) => {
                     if let Err(e) = self.deps.media.start_download(&v).await {
                         self.error(id, &e);

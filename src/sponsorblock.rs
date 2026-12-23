@@ -95,6 +95,10 @@ pub struct SponsorBlock {
 impl SegmentSource for SponsorBlock {
     /// Never fails: network errors yield no segments (not cached), 404 yields no segments (cached).
     async fn segments(&self, id: &VideoId) -> Vec<Segment> {
+        // SponsorBlock only knows YouTube videos
+        if !id.is_youtube() {
+            return Vec::new();
+        }
         let now = crate::util::now_unix() as i64;
         let vid = id.as_str().to_string();
         if let Ok(Some(json)) = self.db.call(move |c| q::sponsor_get(c, &vid, now - CACHE_SECS)).await
@@ -212,6 +216,15 @@ mod tests {
         assert_eq!(sb.segments(&vid()).await.len(), 4);
         assert_eq!(sb.segments(&vid()).await.len(), 4);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn jellyfin_videos_are_never_looked_up() {
+        let (base, hits) = fake_server(200, response()).await;
+        let sb = SponsorBlock { http: reqwest::Client::new(), base, db: Db::open_memory().unwrap() };
+        let jf = VideoId::parse("jf-0123456789abcdef0123456789abcdef").unwrap();
+        assert!(sb.segments(&jf).await.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
