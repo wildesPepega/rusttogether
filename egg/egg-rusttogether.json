@@ -2,18 +2,18 @@
     "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
     "meta": {
         "version": "PTDL_v2",
-        "update_url": null
+        "update_url": "https://raw.githubusercontent.com/wildesPepega/rusttogether/main/egg/egg-rusttogether.json"
     },
     "exported_at": "2026-12-20T00:00:00+00:00",
     "name": "rusttogether",
     "author": "rusttogether@example.com",
-    "description": "Gemeinsam YouTube schauen: werbefrei per yt-dlp, synchron, mit SponsorBlock und Discord-Login. Nach der Installation die Datei 'rusttogether' ins Hauptverzeichnis hochladen.",
+    "description": "Gemeinsam YouTube schauen: werbefrei per yt-dlp, synchron, mit SponsorBlock und Discord-Login. Die Installation lädt alles selbst (rusttogether, yt-dlp, deno, ffmpeg). Quellcode: https://github.com/wildesPepega/rusttogether",
     "features": null,
     "docker_images": {
         "Debian": "ghcr.io/parkervcp/yolks:debian"
     },
     "file_denylist": [],
-    "startup": "if [ ! -f ./rusttogether ]; then echo \"rusttogether fehlt: Binary per Dateimanager/SFTP ins Hauptverzeichnis hochladen.\"; exit 1; fi; chmod +x ./rusttogether ./bin/* 2>/dev/null; if [ ! -x ./rusttogether ]; then echo \"rusttogether ist nicht ausführbar. Bitte die Datei neu hochladen.\"; exit 1; fi; ./bin/yt-dlp -U || true; exec ./rusttogether serve",
+    "startup": "U=https://github.com/wildesPepega/rusttogether/releases; V=\"${RUSTTOGETHER_VERSION:-latest}\"; if [ \"$V\" = latest ]; then V=$(curl -fsSIL -o /dev/null -w \"%{url_effective}\" $U/latest 2>/dev/null | sed \"s#.*/##\"); fi; case \"$V\" in v[0-9]*) ;; *) V=\"\";; esac; H=\"\"; [ -x ./rusttogether ] && H=v$(./rusttogether --version | cut -d\" \" -f2); if [ -n \"$V\" ] && [ \"$V\" != \"$H\" ] && { [ \"$AUTO_UPDATE\" = true ] || [ -z \"$H\" ]; }; then echo \"Lade rusttogether $V ...\"; if curl -fsSL --retry 3 -o rusttogether.new $U/download/$V/rusttogether-linux-x86_64 && chmod 755 rusttogether.new; then mv -f rusttogether.new rusttogether; else rm -f rusttogether.new; echo \"Update fehlgeschlagen, starte die vorhandene Version.\"; fi; fi; if [ ! -x ./rusttogether ]; then echo \"rusttogether fehlt und konnte nicht geladen werden. Server neu installieren (Reinstall).\"; exit 1; fi; chmod +x ./bin/* 2>/dev/null; ./bin/yt-dlp -U || true; exec ./rusttogether serve",
     "config": {
         "files": "{}",
         "startup": "{\"done\": \"rusttogether listening on\"}",
@@ -22,12 +22,32 @@
     },
     "scripts": {
         "installation": {
-            "script": "#!/bin/bash\n# rusttogether – Installation der Hilfsprogramme (läuft im Installer-Container als root).\n# Lädt yt-dlp, deno (JS-Runtime für yt-dlp) und ffmpeg nach /mnt/server/bin.\n# Wiederholbar: überschreibt nur bin/, lässt data/, cache/ und das rusttogether-Binary in Ruhe.\nset -euo pipefail\n\napt-get update -qq\napt-get install -y -qq --no-install-recommends curl unzip xz-utils ca-certificates >/dev/null\n\nmkdir -p /mnt/server/bin /mnt/server/data /mnt/server/cache\ncd /mnt/server\nTMP=$(mktemp -d)\n\necho \"Lade yt-dlp …\"\ncurl -fsSL --retry 3 -o \"$TMP/yt-dlp\" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux\nmv -f \"$TMP/yt-dlp\" bin/yt-dlp\n\necho \"Lade deno …\"\ncurl -fsSL --retry 3 -o \"$TMP/deno.zip\" https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip\nunzip -o -q \"$TMP/deno.zip\" -d \"$TMP\"\nmv -f \"$TMP/deno\" bin/deno\n\necho \"Lade ffmpeg …\"\ncurl -fsSL --retry 3 -o \"$TMP/ffmpeg.tar.xz\" https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz\ntar -xJf \"$TMP/ffmpeg.tar.xz\" -C \"$TMP\"\nmv -f \"$TMP\"/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg bin/ffmpeg\nmv -f \"$TMP\"/ffmpeg-master-latest-linux64-gpl/bin/ffprobe bin/ffprobe\n\nchmod +x bin/*\nrm -rf \"$TMP\"\n\necho \"Installation fertig.\"\necho \"Nächster Schritt: die Datei 'rusttogether' per Dateimanager oder SFTP ins Hauptverzeichnis hochladen und den Server starten.\"\n",
+            "script": "#!/bin/bash\n# rusttogether – Installation (läuft im Installer-Container als root).\n# Lädt rusttogether selbst (GitHub Releases), yt-dlp, deno (JS-Runtime für yt-dlp) und ffmpeg.\n# Wiederholbar (\"Reinstall\"): überschreibt das Programm und bin/, lässt data/, cache/ und logs/ in Ruhe.\nset -euo pipefail\n\nREPO=https://github.com/wildesPepega/rusttogether/releases\nVERSION=\"${RUSTTOGETHER_VERSION:-latest}\"\n\nif [ \"$(uname -m)\" != \"x86_64\" ]; then\n  echo \"rusttogether gibt es fertig nur für x86_64. Dieser Node ist $(uname -m).\" >&2\n  exit 1\nfi\n\napt-get update -qq\napt-get install -y -qq --no-install-recommends curl unzip xz-utils ca-certificates >/dev/null\n\nmkdir -p /mnt/server/bin /mnt/server/data /mnt/server/cache\ncd /mnt/server\nTMP=$(mktemp -d)\ntrap 'rm -rf \"$TMP\"' EXIT\n\nif [ \"$VERSION\" = \"latest\" ]; then\n  URL=\"$REPO/latest/download/rusttogether-linux-x86_64\"\nelse\n  URL=\"$REPO/download/$VERSION/rusttogether-linux-x86_64\"\nfi\necho \"Lade rusttogether ($VERSION) …\"\ncurl -fsSL --retry 3 -o \"$TMP/rusttogether\" \"$URL\"\nchmod 755 \"$TMP/rusttogether\"\nmv -f \"$TMP/rusttogether\" rusttogether\n\necho \"Lade yt-dlp …\"\ncurl -fsSL --retry 3 -o \"$TMP/yt-dlp\" https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux\nmv -f \"$TMP/yt-dlp\" bin/yt-dlp\n\necho \"Lade deno …\"\ncurl -fsSL --retry 3 -o \"$TMP/deno.zip\" https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip\nunzip -o -q \"$TMP/deno.zip\" -d \"$TMP\"\nmv -f \"$TMP/deno\" bin/deno\n\necho \"Lade ffmpeg …\"\ncurl -fsSL --retry 3 -o \"$TMP/ffmpeg.tar.xz\" https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz\ntar -xJf \"$TMP/ffmpeg.tar.xz\" -C \"$TMP\"\nmv -f \"$TMP\"/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg bin/ffmpeg\nmv -f \"$TMP\"/ffmpeg-master-latest-linux64-gpl/bin/ffprobe bin/ffprobe\n\nchmod +x bin/*\n\necho \"Installation fertig: $(./rusttogether --version)\"\necho \"Server starten. Die Konsole zeigt dann den Link zur Einrichtung.\"\n",
             "container": "ghcr.io/parkervcp/installers:debian",
             "entrypoint": "bash"
         }
     },
     "variables": [
+        {
+            "name": "Version",
+            "description": "Welche Version von rusttogether installiert wird: latest (neueste) oder ein Release wie v0.2.0.",
+            "env_variable": "RUSTTOGETHER_VERSION",
+            "default_value": "latest",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|string|max:32",
+            "field_type": "text"
+        },
+        {
+            "name": "Automatisch aktualisieren",
+            "description": "Bei jedem Start die gewählte Version von GitHub laden, falls eine neuere vorliegt (true/false).",
+            "env_variable": "AUTO_UPDATE",
+            "default_value": "true",
+            "user_viewable": true,
+            "user_editable": true,
+            "rules": "required|in:true,false",
+            "field_type": "text"
+        },
         {
             "name": "Öffentliche URL",
             "description": "Adresse, unter der die Seite im Browser erreichbar ist, z. B. https://kino.example.de. Muss exakt der Browser-Adresse entsprechen (für Discord-Login, Einladungslinks und Cookies).",

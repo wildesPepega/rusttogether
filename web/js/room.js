@@ -6,6 +6,7 @@ import { openAdmin } from './admin.js';
 import { requestSignal } from './connection.js';
 import { tokenize, stackZeroWidth, completeEmote, nameColor, splitTimes } from './chat.js';
 import { buildGifPicker } from './gifs.js';
+import { footer } from './footer.js';
 import { isLink, formatViews, waitingText, guestAvatar, SearchQueue, Seen } from './ui.js';
 
 const BAN_MESSAGE = 'Du wurdest aus diesem Raum gebannt.';
@@ -124,7 +125,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   function pageShell(...children) {
     return el('div', { class: 'gate-wrap' },
       el('header', { class: 'topbar' }, brand()),
-      el('div', { class: 'intro' }), ...children);
+      el('div', { class: 'intro' }), ...children, footer());
   }
 
   /** Ends the visit: no reconnects, no video, no timers. */
@@ -847,7 +848,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         el('section', { class: 'stage' },
           playerRoot,
           el('div', { class: 'note mint now' }, ui.nowTitle, ui.nowMeta)),
-        el('aside', { class: 'side sheet' }, ui.tabs, ui.panels))),
+        el('aside', { class: 'side sheet' }, ui.tabs, ui.panels)),
+      footer({ compact: true })),
     ui.dialog, ui.kickDialog);
     showTab('queue');
 

@@ -65,7 +65,7 @@ Helper programs the server calls:
 
 ## Quick start (Linux, without Pterodactyl)
 
-1. **Get the program.** Either build the release bundle with `scripts/build-release.sh`, which produces `rusttogether-linux-x86_64.tar.gz`, or build from source with `cargo build --release` (Rust 1.88 or newer; the binary is then `target/release/rusttogether`).
+1. **Get the program.** Download `rusttogether-linux-x86_64.tar.gz` from the [latest release](https://github.com/wildesPepega/rusttogether/releases/latest), or build from source with `cargo build --release` (Rust 1.88 or newer; the binary is then `target/release/rusttogether`).
 
 2. **Unpack and install the helper programs.**
 
@@ -100,12 +100,20 @@ Trying it locally needs no configuration at all: `./rusttogether` listens on por
 
 ## Running on Pterodactyl
 
-1. **Import the egg.** Admin area → Nests → *Import Egg* → `egg-rusttogether.json` (from `deploy/` or `dist/` after `scripts/build-release.sh`).
-2. **Create a server** with that egg. One port allocation is enough; the server listens on `SERVER_PORT` automatically.
+1. **Import the egg.** Admin area → Nests → *Import Egg* → [`egg/egg-rusttogether.json`](egg/egg-rusttogether.json) (also attached to every release).
+2. **Create a server** with that egg. One port allocation is enough; the server listens on `SERVER_PORT` automatically. The node must be x86_64.
 3. **Fill in the variables.** Only the **public URL** is required: the exact address people will type into the browser. Discord client ID and secret are optional there; you can also enter them during the setup.
-4. The installation downloads `yt-dlp`, `deno` and `ffmpeg` into `bin/`.
-5. **Upload the program.** Upload `rusttogether-pterodactyl.zip` with the file manager into the server's main folder and unpack it there. `rusttogether` must end up next to `bin/`, `data/` and `cache/`.
-6. **Start the server.** The console shows the setup link (see the next section). yt-dlp updates itself at every start and once a day while running.
+4. **Wait for the installation.** It downloads everything by itself: `rusttogether` from the GitHub releases, plus `yt-dlp`, `deno` and `ffmpeg` into `bin/`. Nothing needs to be uploaded.
+5. **Start the server.** The console shows the setup link (see the next section).
+
+Egg variables that only exist on Pterodactyl:
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `RUSTTOGETHER_VERSION` | `latest` | Release to install and run: `latest` or a tag such as `v0.2.0` |
+| `AUTO_UPDATE` | `true` | At every start, download that release if the installed program differs. A failed download keeps the installed version. |
+
+yt-dlp updates itself at every start and once a day while running. The release asset `rusttogether-pterodactyl.zip` is only needed for panels without internet access: unpack it into the server's main folder.
 
 `deploy/ANLEITUNG.txt` contains the same steps in German for the people who run the panel.
 
@@ -325,7 +333,12 @@ All commands accept the configuration flags and read `.env`. While the server ru
 
 ## Updating
 
-Stop the server, back up `data/`, replace the `rusttogether` binary (on Pterodactyl: upload and unpack the new zip) and start again. The database is migrated automatically.
+Back up `data/` first. The database is migrated automatically.
+
+- **Pterodactyl:** with `AUTO_UPDATE=true` a restart is enough. With a pinned `RUSTTOGETHER_VERSION`, change it and restart.
+- **Native:** stop the server, replace the `rusttogether` binary with the one from the new release and start again.
+
+**Updating the egg itself:** import the new `egg-rusttogether.json` over the old one (or use the panel's egg update). Pterodactyl keeps a copy of the startup command per server, so existing servers keep the old one: copy the startup command from the egg into Admin → Servers → *your server* → Startup. Servers that still use the old upload-the-binary egg need this once.
 
 Servers from before the setup wizard existed show the setup once after the update, because the admin account is now stored in the database. Rooms and settings stay.
 
@@ -349,9 +362,12 @@ cargo run
 cargo run -- --port 9000 --log-level debug
 
 scripts/build-release.sh      # static binary, egg, Pterodactyl zip and Linux tarball (needs cargo-zigbuild and zig)
+scripts/publish-release.sh    # build and publish GitHub release v<Cargo version> (needs gh; commit and push first)
 python3 -I egg/build-egg.py   # regenerate the egg from egg/install.sh
 python3 -I scripts/build-icons.py <@phosphor-icons/core>/assets   # regenerate web/js/icons.js
 ```
+
+**Releasing:** raise `version` in `Cargo.toml`, commit and push, then run `scripts/publish-release.sh`. The release tag is always `v` plus that version (`v0.2.0`), because the egg compares the tag with `rusttogether --version` to decide whether to update.
 
 Layout:
 

@@ -7,11 +7,19 @@ import pathlib
 
 HERE = pathlib.Path(__file__).resolve().parent
 
+# Updates rusttogether from GitHub Releases when AUTO_UPDATE is on (or when the program is missing),
+# then updates yt-dlp and starts. A failed update keeps the installed version.
 STARTUP = (
-    'if [ ! -f ./rusttogether ]; then echo "rusttogether fehlt: Binary per Dateimanager/SFTP ins Hauptverzeichnis hochladen."; exit 1; fi; '
-    'chmod +x ./rusttogether ./bin/* 2>/dev/null; '
-    'if [ ! -x ./rusttogether ]; then echo "rusttogether ist nicht ausführbar. Bitte die Datei neu hochladen."; exit 1; fi; '
-    './bin/yt-dlp -U || true; '
+    'U=https://github.com/wildesPepega/rusttogether/releases; V="${RUSTTOGETHER_VERSION:-latest}"; '
+    'if [ "$V" = latest ]; then V=$(curl -fsSIL -o /dev/null -w "%{url_effective}" $U/latest 2>/dev/null | sed "s#.*/##"); fi; '
+    'case "$V" in v[0-9]*) ;; *) V="";; esac; '
+    'H=""; [ -x ./rusttogether ] && H=v$(./rusttogether --version | cut -d" " -f2); '
+    'if [ -n "$V" ] && [ "$V" != "$H" ] && { [ "$AUTO_UPDATE" = true ] || [ -z "$H" ]; }; then '
+    'echo "Lade rusttogether $V ..."; '
+    'if curl -fsSL --retry 3 -o rusttogether.new $U/download/$V/rusttogether-linux-x86_64 && chmod 755 rusttogether.new; '
+    'then mv -f rusttogether.new rusttogether; else rm -f rusttogether.new; echo "Update fehlgeschlagen, starte die vorhandene Version."; fi; fi; '
+    'if [ ! -x ./rusttogether ]; then echo "rusttogether fehlt und konnte nicht geladen werden. Server neu installieren (Reinstall)."; exit 1; fi; '
+    'chmod +x ./bin/* 2>/dev/null; ./bin/yt-dlp -U || true; '
     'exec ./rusttogether serve'
 )
 
@@ -30,6 +38,12 @@ def var(name, env, description, default="", rules="nullable|string", viewable=Tr
 
 
 VARIABLES = [
+    var("Version", "RUSTTOGETHER_VERSION",
+        "Welche Version von rusttogether installiert wird: latest (neueste) oder ein Release wie v0.2.0.",
+        "latest", "required|string|max:32"),
+    var("Automatisch aktualisieren", "AUTO_UPDATE",
+        "Bei jedem Start die gewählte Version von GitHub laden, falls eine neuere vorliegt (true/false).",
+        "true", "required|in:true,false"),
     var("Öffentliche URL", "RT_PUBLIC_URL",
         "Adresse, unter der die Seite im Browser erreichbar ist, z. B. https://kino.example.de. "
         "Muss exakt der Browser-Adresse entsprechen (für Discord-Login, Einladungslinks und Cookies).",
@@ -92,12 +106,16 @@ VARIABLES = [
 
 egg = {
     "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
-    "meta": {"version": "PTDL_v2", "update_url": None},
+    "meta": {
+        "version": "PTDL_v2",
+        "update_url": "https://raw.githubusercontent.com/wildesPepega/rusttogether/main/egg/egg-rusttogether.json",
+    },
     "exported_at": "2026-12-20T00:00:00+00:00",
     "name": "rusttogether",
     "author": "rusttogether@example.com",
     "description": "Gemeinsam YouTube schauen: werbefrei per yt-dlp, synchron, mit SponsorBlock und Discord-Login. "
-                   "Nach der Installation die Datei 'rusttogether' ins Hauptverzeichnis hochladen.",
+                   "Die Installation lädt alles selbst (rusttogether, yt-dlp, deno, ffmpeg). "
+                   "Quellcode: https://github.com/wildesPepega/rusttogether",
     "features": None,
     "docker_images": {"Debian": "ghcr.io/parkervcp/yolks:debian"},
     "file_denylist": [],

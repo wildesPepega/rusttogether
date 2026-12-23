@@ -39,4 +39,7 @@ cp dist/rusttogether .env.example README.md scripts/install-tools.sh contrib/rus
 chmod 755 "$NATIVE/rusttogether" "$NATIVE/install-tools.sh"
 tar -C dist/native --owner=0 --group=0 -czf rusttogether-linux-x86_64.tar.gz rusttogether
 
-ls -lh deploy/ rusttogether-pterodactyl.zip rusttogether-linux-x86_64.tar.gz
+# einzelnes Binary unter dem Namen, den das Egg von GitHub Releases lädt
+cp dist/rusttogether dist/rusttogether-linux-x86_64
+
+ls -lh deploy/ rusttogether-pterodactyl.zip rusttogether-linux-x86_64.tar.gz dist/rusttogether-linux-x86_64

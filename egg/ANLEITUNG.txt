@@ -1,7 +1,11 @@
 rusttogether – Installation in Pterodactyl
 ==========================================
 
-Inhalt dieser ZIP:
+Das Egg installiert alles selbst: rusttogether (von GitHub Releases), yt-dlp,
+deno und ffmpeg. Hochladen musst du nichts. Quellcode und Releases:
+https://github.com/wildesPepega/rusttogether
+
+Inhalt dieser ZIP (nur nötig, wenn der Server kein Internet hat):
   rusttogether             das Programm (statisches Linux-Binary, x86_64)
   egg-rusttogether.json    das Egg für das Panel
   ANLEITUNG.txt            diese Datei
@@ -21,13 +25,14 @@ Inhalt dieser ZIP:
    - Pflicht ist nur die "Öffentliche URL": genau die Adresse aus der Browserzeile.
    - Optional: Discord Client ID/Secret, erlaubte Discord-IDs oder Discord-Server-ID
      plus Rollen-ID, 7TV-Emote-Sets, Cache-Größe, Log-Einstellungen.
-   - Die Installation lädt yt-dlp, deno und ffmpeg nach bin/ (dauert etwas).
+   - "Version" (Standard latest) und "Automatisch aktualisieren" (Standard true)
+     bestimmen, welche Version läuft und ob sie sich beim Start aktualisiert.
+   - Der Node muss x86_64 sein.
 
-4. Programm hochladen
-   - Im Dateimanager des Servers diese ZIP ins Hauptverzeichnis hochladen.
-   - Rechtsklick auf die ZIP → "Unarchive"/"Entpacken".
-   - Danach liegt "rusttogether" neben den Ordnern bin/, data/ und cache/.
-     Die ZIP selbst kann gelöscht werden.
+4. Installation abwarten
+   Die Installation lädt rusttogether, yt-dlp, deno und ffmpeg (dauert etwas).
+   Ohne Internet: diese ZIP im Dateimanager ins Hauptverzeichnis hochladen,
+   entpacken und "Automatisch aktualisieren" auf false stellen.
 
 5. Server starten und einrichten
    Beim ersten Start steht in der Konsole:
@@ -44,12 +49,18 @@ Inhalt dieser ZIP:
    Der Admin erreicht über den Knopf "Admin" (oder /admin) alle Einstellungen,
    die sich ohne Neustart ändern lassen: wer Räume erstellen darf, WatchMaster,
    7TV-Emotes, KLIPY-GIFs, Löschfristen, Name der Seite.
-   Admin vergessen oder neu einrichten: Server stoppen, in der Konsole bzw. per
-   Startbefehl einmal "./rusttogether reset-setup" ausführen, dann neu starten.
+   Admin vergessen oder neu einrichten: im laufenden Server "reset-setup" in die
+   Konsole eingeben. "setup" zeigt den Einrichtungslink noch einmal.
 
 7. Konsole und Logs
    Servermeldungen sind türkis, Raumereignisse blau, der Chat pink, die Einrichtung
    gelb. Warnungen sind gelb, Fehler rot. logs/latest.log enthält dieselben Zeilen
    ohne Farben, ältere Logs liegen gepackt daneben (logs/<Datum>-<n>.log.gz).
+
+8. Aktualisieren
+   Mit "Automatisch aktualisieren" = true reicht ein Neustart. Vorher data/ sichern.
+   Neue Egg-Version: egg-rusttogether.json über das alte Egg importieren. Das Panel
+   speichert den Startbefehl pro Server; bei bestehenden Servern den Startbefehl
+   aus dem Egg unter Admin → Servers → <Server> → Startup übernehmen.
 
 Die gesamte Oberfläche ist auf Deutsch.
