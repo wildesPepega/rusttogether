@@ -323,6 +323,12 @@ dialog.admin-modal {
 .admin-form input { width: 100%; font-weight: 400; }
 .admin-form input[type=number] { width: 8rem; }
 .admin-form select { min-width: 0; flex: 1; font-weight: 400; }
+.qc-box { border: var(--line-thin); border-radius: 12px; padding: .8rem 1rem; background: var(--paper); display: grid; gap: .5rem; justify-items: start; }
+.qc-box[hidden] { display: none; }
+.qc-box p { margin: 0; }
+.qc-code { font-size: 2rem; font-weight: 800; letter-spacing: .3em; font-variant-numeric: tabular-nums; }
+.jf-key summary { cursor: pointer; font-weight: 600; }
+.jf-key[open] { display: grid; gap: 1rem; }
 .admin-form label.check { display: flex; }
 .admin-form label.check > input { width: auto; }
 .admin-grid summary { color: var(--petrol); cursor: pointer; font-weight: 600; margin-top: .8rem; }

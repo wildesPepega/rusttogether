@@ -13,6 +13,10 @@ use axum::routing::{any, get};
 use serde_json::{Value, json};
 
 pub const KEY: &str = "jfKEYq9Zx7SECRETabc";
+/// The token a normal user gets from Quick Connect.
+pub const USER_TOKEN: &str = "userTOKENq9Zx7abcdef";
+pub const QC_SECRET: &str = "qcSECRETnotForBrowsers42";
+pub const QC_CODE: &str = "123456";
 pub const USER: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa01";
 pub const MOVIES: &str = "f0000000000000000000000000000001";
 pub const SHOWS: &str = "f0000000000000000000000000000002";
@@ -44,6 +48,10 @@ pub struct FakeJellyfin {
     pub media_playlist: Mutex<Option<String>>,
     /// Content type for segments and pictures instead of the right one.
     pub content_type: Mutex<Option<String>>,
+    /// Quick Connect switched off by the Jellyfin admin.
+    pub qc_disabled: std::sync::atomic::AtomicBool,
+    /// The user confirmed the code in Jellyfin.
+    pub qc_approved: std::sync::atomic::AtomicBool,
 }
 
 impl FakeJellyfin {
@@ -58,9 +66,43 @@ impl FakeJellyfin {
     }
 }
 
+fn auth_header(h: &HeaderMap) -> &str {
+    h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default()
+}
+
 fn authorized(h: &HeaderMap) -> bool {
-    let auth = h.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    auth.starts_with("MediaBrowser ") && auth.contains(&format!("Token=\"{KEY}\""))
+    let auth = auth_header(h);
+    auth.starts_with("MediaBrowser ") && (auth.contains(&format!("Token=\"{KEY}\"")) || auth.contains(&format!("Token=\"{USER_TOKEN}\"")))
+}
+
+fn admin_key(h: &HeaderMap) -> bool {
+    auth_header(h).contains(&format!("Token=\"{KEY}\""))
+}
+
+/// Quick Connect needs no login, but a client description.
+fn quick_connect(f: &FakeJellyfin, method: &str, path: &str, q: &HashMap<String, String>, h: &HeaderMap, body: &str) -> Option<Response> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let described = auth_header(h).starts_with("MediaBrowser ") && auth_header(h).contains("DeviceId=");
+    let r = match (method, path) {
+        ("GET", "/QuickConnect/Enabled") => axum::Json(json!(!f.qc_disabled.load(SeqCst))).into_response(),
+        ("POST", "/QuickConnect/Initiate") if !described => (StatusCode::BAD_REQUEST, "").into_response(),
+        ("POST", "/QuickConnect/Initiate") if f.qc_disabled.load(SeqCst) => (StatusCode::UNAUTHORIZED, "").into_response(),
+        ("POST", "/QuickConnect/Initiate") => axum::Json(json!({"Secret": QC_SECRET, "Code": QC_CODE, "Authenticated": false})).into_response(),
+        ("GET", "/QuickConnect/Connect") if q.get("secret").map(String::as_str) == Some(QC_SECRET) => {
+            axum::Json(json!({"Secret": QC_SECRET, "Code": QC_CODE, "Authenticated": f.qc_approved.load(SeqCst)})).into_response()
+        }
+        ("GET", "/QuickConnect/Connect") => (StatusCode::NOT_FOUND, "").into_response(),
+        ("POST", "/Users/AuthenticateWithQuickConnect") => {
+            let ok = serde_json::from_str::<Value>(body).ok().and_then(|v| v["Secret"].as_str().map(|s| s == QC_SECRET)).unwrap_or(false);
+            if ok && described && f.qc_approved.load(SeqCst) {
+                axum::Json(json!({"AccessToken": USER_TOKEN, "User": {"Id": USER, "Name": "Paula"}})).into_response()
+            } else {
+                (StatusCode::UNAUTHORIZED, "").into_response()
+            }
+        }
+        _ => return None,
+    };
+    Some(r)
 }
 
 fn query_map(q: &Option<String>) -> HashMap<String, String> {
@@ -106,7 +148,7 @@ fn media_playlist() -> String {
     "#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-MAP:URI=\"hls1/main/-1.mp4?PlaySessionId=PS&api_key=KEYX\"\n#EXTINF:6.0,\nhls1/main/0.mp4?PlaySessionId=PS&runtimeTicks=0&ApiKey=KEYX\n#EXT-X-ENDLIST\n".replace("KEYX", KEY)
 }
 
-async fn handle(State(f): State<Arc<FakeJellyfin>>, method: Method, uri: Uri, RawQuery(q): RawQuery, h: HeaderMap) -> Response {
+async fn handle(State(f): State<Arc<FakeJellyfin>>, method: Method, uri: Uri, RawQuery(q): RawQuery, h: HeaderMap, body: String) -> Response {
     let ok = authorized(&h);
     f.seen.lock().unwrap().push(Seen { method: method.to_string(), uri: uri.to_string(), authorized: ok });
     if let Some(code) = *f.fail.lock().unwrap() {
@@ -118,12 +160,16 @@ async fn handle(State(f): State<Arc<FakeJellyfin>>, method: Method, uri: Uri, Ra
     if path.starts_with("/Items/") && path.ends_with("/Images/Primary") {
         return ([("content-type", forced.unwrap_or("image/jpeg".into()))], b"jpeg".to_vec()).into_response();
     }
+    let qm = query_map(&q);
+    if let Some(r) = quick_connect(&f, method.as_str(), &path, &qm, &h, &body) {
+        return r;
+    }
     if !ok {
         return (StatusCode::UNAUTHORIZED, "").into_response();
     }
-    let qm = query_map(&q);
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     match (method.as_str(), segs.as_slice()) {
+        ("GET", ["Users"]) if !admin_key(&h) => (StatusCode::FORBIDDEN, "").into_response(),
         ("GET", ["Users"]) => axum::Json(json!([{"Id": USER, "Name": "Paula"}])).into_response(),
         ("GET", ["UserViews"]) => items(vec![
             json!({"Id": MOVIES, "Name": "Filme", "Type": "CollectionFolder", "CollectionType": "movies"}),
@@ -204,6 +250,7 @@ pub fn store(state: &rusttogether::app::AppState, base: &str, audio_per_viewer: 
         user: USER.into(),
         audio_per_viewer,
         bitrate: 8,
+        user_name: String::new(),
     });
 }
 

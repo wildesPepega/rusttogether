@@ -36,6 +36,8 @@ pub const KEY_DISCORD_SECRET: &str = "discord_client_secret";
 pub const KEY_JF_URL: &str = "jellyfin_url";
 pub const KEY_JF_KEY: &str = "jellyfin_key";
 pub const KEY_JF_USER: &str = "jellyfin_user";
+/// Shown on the admin page after a Quick Connect sign-in.
+pub const KEY_JF_USER_NAME: &str = "jellyfin_user_name";
 /// `room` (one audio track for everybody, chosen when adding) or `viewer` (everybody picks).
 pub const KEY_JF_AUDIO: &str = "jellyfin_audio";
 /// Mbit/s.
@@ -52,6 +54,8 @@ pub struct JellyfinSettings {
     pub audio_per_viewer: bool,
     /// Mbit/s.
     pub bitrate: u64,
+    /// The Jellyfin user's name, when known (Quick Connect).
+    pub user_name: String,
 }
 
 /// A usable Jellyfin connection.
@@ -155,6 +159,7 @@ impl LiveSettings {
                         q::setting(c, KEY_JF_USER)?,
                         q::setting(c, KEY_JF_AUDIO)?,
                         q::setting(c, KEY_JF_BITRATE)?,
+                        q::setting(c, KEY_JF_USER_NAME)?,
                     ),
                 ))
             })
@@ -180,6 +185,7 @@ impl LiveSettings {
                 user: jf.2.unwrap_or_default(),
                 audio_per_viewer: jf.3.as_deref() == Some("viewer"),
                 bitrate: stored(jf.4, DEFAULT_JF_BITRATE, MAX_JF_BITRATE).max(1),
+                user_name: jf.5.unwrap_or_default(),
             }),
         })
     }

@@ -931,7 +931,7 @@ async fn admin_connects_jellyfin_and_the_key_never_comes_back() {
     assert_eq!(r.status, StatusCode::OK);
     assert!(!String::from_utf8_lossy(&r.body).contains(key), "key in the PATCH reply: {}", String::from_utf8_lossy(&r.body));
     let j = r.json()["settings"]["jellyfin"].clone();
-    assert_eq!(j, json!({"url": "https://jf.example.de", "key_set": true, "user": "u1", "audio": "viewer", "bitrate": 12}));
+    assert_eq!(j, json!({"url": "https://jf.example.de", "key_set": true, "user": "u1", "audio": "viewer", "bitrate": 12, "user_name": ""}));
     let conn = e.state.live.jellyfin().unwrap();
     assert_eq!((conn.url.as_str(), conn.key.as_str(), conn.user.as_str()), ("https://jf.example.de/", key, "u1"));
     assert!(conn.audio_per_viewer);

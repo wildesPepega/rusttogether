@@ -308,9 +308,12 @@ Videos that YouTube only serves through its own protocol show "Dieses Video kann
 
 Admins can add movies and episodes from a [Jellyfin](https://jellyfin.org) server to a room. Everyone in the room watches them, like YouTube videos.
 
-1. In Jellyfin, open **Dashboard → API Keys** and create a key for rusttogether.
-2. On the admin page, open the **Jellyfin** card. Enter the address (for example `https://jellyfin.example.com`) and the key, then click **Benutzer laden** and pick the Jellyfin user whose libraries should be shown.
-3. Pick the audio mode and the highest bitrate, then save.
+On the admin page, open the **Jellyfin** card and enter the address the *rusttogether server* reaches Jellyfin at (for example `https://jellyfin.example.com`). Then connect in one of two ways:
+
+- **Quick Connect (any Jellyfin account).** Click **Mit Quick Connect anmelden**. The card shows a 6-digit code. In Jellyfin, open your profile, then **Quick Connect**, and enter the code. rusttogether stores only the access token Jellyfin hands out, never a password. Everything in the room then runs through your account, and the Jellyfin admin sees a device called "rusttogether". This needs Quick Connect switched on in that Jellyfin. If your account may not transcode, only videos the browsers can play as they are will work.
+- **API key (Jellyfin admins).** In Jellyfin, open **Dashboard → API Keys** and create a key. Under **Oder als Jellyfin-Admin mit API-Schlüssel**, enter it, click **Benutzer laden** and pick the user whose libraries should be shown.
+
+Finally pick the audio mode and the highest bitrate, then save. A new address always needs a new sign-in or key: the stored one is only ever sent to the address it was made for.
 
 In a room, admins see a **YouTube | Jellyfin** switch next to the search. Jellyfin shows the libraries, series, seasons and episodes, and searches the whole server. Other people never see the switch and cannot add Jellyfin videos.
 

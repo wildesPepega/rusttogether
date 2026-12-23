@@ -35,6 +35,8 @@ pub enum JfError {
     Status(u16),
     #[error("Jellyfin hat unerwartet geantwortet")]
     Invalid,
+    #[error("Quick Connect ist auf diesem Jellyfin ausgeschaltet. Frag den Jellyfin-Admin, ob er es einschaltet.")]
+    QuickConnectOff,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -91,6 +93,28 @@ pub struct JfItem {
 pub fn default_audio(tracks: &[JfTrack]) -> Option<u32> {
     let german = |t: &&JfTrack| matches!(t.lang.to_ascii_lowercase().as_str(), "ger" | "deu" | "de");
     tracks.iter().find(german).or_else(|| tracks.iter().find(|t| t.default)).or(tracks.first()).map(|t| t.index)
+}
+
+/// A running Quick Connect sign-in. The secret stays on the server.
+#[derive(Debug, Clone)]
+pub struct QuickConnect {
+    pub secret: String,
+    pub code: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase", default)]
+struct RawQuickConnect {
+    secret: String,
+    code: String,
+    authenticated: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawAuth {
+    access_token: String,
+    user: RawUser,
 }
 
 #[derive(Deserialize)]
@@ -202,24 +226,30 @@ fn track(s: &RawStream) -> JfTrack {
 
 pub struct Jellyfin {
     http: reqwest::Client,
+    /// A Quick Connect sign-in from the admin page that waits for the user.
+    pub pending: std::sync::Mutex<Option<http::PendingQuickConnect>>,
 }
 
 impl Jellyfin {
     pub fn new(http: reqwest::Client) -> Jellyfin {
-        Jellyfin { http }
+        Jellyfin { http, pending: std::sync::Mutex::new(None) }
     }
 
-    fn url(c: &JellyfinConn, path_and_query: &str) -> String {
-        format!("{}{}", c.url.as_str().trim_end_matches('/'), path_and_query)
+    /// Jellyfin wants every client described; `token` is the API key or a user's access token.
+    fn described(&self, base: &url::Url, method: reqwest::Method, path_and_query: &str, token: Option<&str>) -> reqwest::RequestBuilder {
+        let mut auth = format!(
+            "MediaBrowser Client=\"{DEVICE}\", Device=\"{DEVICE}\", DeviceId=\"{DEVICE}\", Version=\"{}\"",
+            env!("CARGO_PKG_VERSION")
+        );
+        if let Some(t) = token {
+            auth.push_str(&format!(", Token=\"{t}\""));
+        }
+        let url = format!("{}{}", base.as_str().trim_end_matches('/'), path_and_query);
+        self.http.request(method, url).header("Authorization", auth)
     }
 
     fn request(&self, c: &JellyfinConn, method: reqwest::Method, path_and_query: &str) -> reqwest::RequestBuilder {
-        let auth = format!(
-            "MediaBrowser Client=\"{DEVICE}\", Device=\"{DEVICE}\", DeviceId=\"{DEVICE}\", Version=\"{}\", Token=\"{}\"",
-            env!("CARGO_PKG_VERSION"),
-            c.key
-        );
-        self.http.request(method, Self::url(c, path_and_query)).header("Authorization", auth)
+        self.described(&c.url, method, path_and_query, Some(&c.key))
     }
 
     async fn send(rb: reqwest::RequestBuilder) -> Result<reqwest::Response, JfError> {
@@ -310,6 +340,50 @@ impl Jellyfin {
     /// A GET passed through as it is (playlists, segments, subtitles, pictures).
     pub async fn raw(&self, c: &JellyfinConn, path_and_query: &str) -> Result<reqwest::Response, JfError> {
         Self::send(self.request(c, reqwest::Method::GET, path_and_query).timeout(RAW_TIMEOUT)).await
+    }
+
+    /// Starts a Quick Connect sign-in: the code for the user and the secret for us.
+    pub async fn quick_connect_start(&self, base: &url::Url) -> Result<QuickConnect, JfError> {
+        let enabled: bool = {
+            let r = Self::send(self.described(base, reqwest::Method::GET, "/QuickConnect/Enabled", None).timeout(JSON_TIMEOUT)).await?;
+            r.json().await.map_err(|_| JfError::Invalid)?
+        };
+        if !enabled {
+            return Err(JfError::QuickConnectOff);
+        }
+        let post = Self::send(self.described(base, reqwest::Method::POST, "/QuickConnect/Initiate", None).timeout(JSON_TIMEOUT)).await;
+        let resp = match post {
+            // Jellyfin before 10.9
+            Err(JfError::NotFound | JfError::Status(405)) => {
+                Self::send(self.described(base, reqwest::Method::GET, "/QuickConnect/Initiate", None).timeout(JSON_TIMEOUT)).await
+            }
+            Err(JfError::Unauthorized) => Err(JfError::QuickConnectOff),
+            r => r,
+        }?;
+        let qc: RawQuickConnect = resp.json().await.map_err(|_| JfError::Invalid)?;
+        if qc.secret.is_empty() || qc.code.is_empty() {
+            return Err(JfError::Invalid);
+        }
+        Ok(QuickConnect { secret: qc.secret, code: qc.code })
+    }
+
+    /// `Some((token, user id, user name))` once the user confirmed the code, `None` while waiting.
+    pub async fn quick_connect_finish(&self, base: &url::Url, secret: &str) -> Result<Option<(String, String, String)>, JfError> {
+        let q = url::form_urlencoded::Serializer::new(String::new()).append_pair("secret", secret).finish();
+        let state: RawQuickConnect = {
+            let r = Self::send(self.described(base, reqwest::Method::GET, &format!("/QuickConnect/Connect?{q}"), None).timeout(JSON_TIMEOUT)).await?;
+            r.json().await.map_err(|_| JfError::Invalid)?
+        };
+        if !state.authenticated {
+            return Ok(None);
+        }
+        let body = serde_json::json!({ "Secret": secret });
+        let r = Self::send(self.described(base, reqwest::Method::POST, "/Users/AuthenticateWithQuickConnect", None).json(&body).timeout(JSON_TIMEOUT)).await?;
+        let auth: RawAuth = r.json().await.map_err(|_| JfError::Invalid)?;
+        if auth.access_token.is_empty() || !valid_id(&auth.user.id) {
+            return Err(JfError::Invalid);
+        }
+        Ok(Some((auth.access_token, auth.user.id.to_ascii_lowercase(), auth.user.name)))
     }
 
     /// Ends Jellyfin's transcoding for one play session.

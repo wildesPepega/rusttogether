@@ -161,3 +161,69 @@ async fn a_new_address_needs_the_key_again() {
     let r = patch(json!({"jellyfin_url": "https://elsewhere.example", "jellyfin_key": "newKEY123"})).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
 }
+
+async fn post_admin(e: &Env, cookie: &str, path: &str, body: Value) -> (StatusCode, String) {
+    let r = reqwest::Client::new()
+        .post(format!("{}{path}", e.app))
+        .header("cookie", cookie)
+        .header("origin", ORIGIN)
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    (r.status(), r.text().await.unwrap())
+}
+
+#[tokio::test]
+async fn quick_connect_signs_in_a_normal_jellyfin_user() {
+    let e = env(false).await;
+    let (base, fake) = fake_jellyfin().await;
+    let (s, body) = post_admin(&e, &e.admin, "/api/admin/jellyfin/quickconnect", json!({"url": base})).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(!body.contains(QC_SECRET), "{body}");
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["code"], QC_CODE);
+
+    let (s, body) = post_admin(&e, &e.admin, "/api/admin/jellyfin/quickconnect/poll", json!({})).await;
+    assert_eq!((s, serde_json::from_str::<Value>(&body).unwrap()["state"].as_str()), (StatusCode::OK, Some("waiting")));
+    assert!(e.state.live.jellyfin().is_none());
+
+    fake.qc_approved.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, body) = post_admin(&e, &e.admin, "/api/admin/jellyfin/quickconnect/poll", json!({})).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    for secret in [QC_SECRET, USER_TOKEN] {
+        assert!(!body.contains(secret), "{body}");
+    }
+    let v: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(v["state"], "done");
+    assert_eq!(v["settings"]["jellyfin"]["user_name"], "Paula");
+    assert_eq!(v["settings"]["jellyfin"]["key_set"], true);
+    let conn = e.state.live.jellyfin().unwrap();
+    assert_eq!((conn.key.as_str(), conn.user.as_str()), (USER_TOKEN, USER));
+    // survives a restart
+    let reloaded = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    assert_eq!(reloaded.jellyfin_settings().user_name, "Paula");
+
+    // the user's token browses like a key
+    let (s, body) = get(&e, "/api/jellyfin/browse", Some(&e.admin)).await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert!(!body.contains(USER_TOKEN));
+    // a second poll has nothing left to wait for
+    let (s, _) = post_admin(&e, &e.admin, "/api/admin/jellyfin/quickconnect/poll", json!({})).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn quick_connect_switched_off_or_not_allowed() {
+    let e = env(false).await;
+    let (base, fake) = fake_jellyfin().await;
+    fake.qc_disabled.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (s, body) = post_admin(&e, &e.admin, "/api/admin/jellyfin/quickconnect", json!({"url": base})).await;
+    assert_eq!(s, StatusCode::CONFLICT);
+    assert!(body.contains("Quick Connect ist auf diesem Jellyfin ausgeschaltet"), "{body}");
+    let (s, _) = post_admin(&e, &e.friend, "/api/admin/jellyfin/quickconnect", json!({"url": base})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = post_admin(&e, &e.friend, "/api/admin/jellyfin/quickconnect/poll", json!({})).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, _) = post_admin(&e, &e.admin, "/api/admin/jellyfin/quickconnect", json!({"url": "ftp://x"})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}

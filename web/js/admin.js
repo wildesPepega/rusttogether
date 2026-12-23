@@ -198,8 +198,9 @@ function jellyfin({ settings }) {
   const url = el('input', { name: 'jellyfin_url', type: 'url', autocomplete: 'off', spellcheck: false, value: jf.url, placeholder: 'https://jellyfin.example.de' });
   const key = el('input', { name: 'jellyfin_key', type: 'password', autocomplete: 'new-password', spellcheck: false, maxlength: 128,
     placeholder: jf.key_set ? 'gespeichert (leer lassen zum Behalten)' : 'API-Schlüssel aus Jellyfin' });
-  const user = el('select', { name: 'jellyfin_user', 'aria-label': 'Jellyfin-Benutzer' },
-    el('option', { value: jf.user }, jf.user ? 'Gespeicherter Benutzer' : 'Erst Benutzer laden'));
+  const user = el('select', { name: 'jellyfin_user', 'aria-label': 'Jellyfin-Benutzer' });
+  const resetUser = () => clear(user).append(el('option', { value: jf.user }, jf.user ? (jf.user_name || 'Gespeicherter Benutzer') : 'Erst Benutzer laden'));
+  resetUser();
   const load = el('button', { type: 'button' }, icon('users'), 'Benutzer laden');
   const radios = JELLYFIN_AUDIO.map(([value, title, hint]) => el('label', { class: 'check top' },
     el('input', { type: 'radio', name: 'jellyfin_audio', value, checked: jf.audio === value }),
@@ -210,7 +211,7 @@ function jellyfin({ settings }) {
   const state = el('span', { class: 'badge' });
   const showState = (j) => {
     const on = j.url && j.key_set && j.user;
-    clear(state).append(icon(on ? 'check' : 'info'), on ? 'Verbunden' : 'Nicht eingerichtet');
+    clear(state).append(icon(on ? 'check' : 'info'), on ? (j.user_name ? `Verbunden als ${j.user_name}` : 'Verbunden') : 'Nicht eingerichtet');
     disconnect.hidden = !(j.url || j.key_set);
   };
   showState(jf);
@@ -226,10 +227,50 @@ function jellyfin({ settings }) {
     finally { load.disabled = false; }
   });
 
+  // Quick Connect: sign in as a normal Jellyfin user, no admin rights needed
+  const qcButton = el('button', { type: 'button', class: 'accent' }, icon('key'), 'Mit Quick Connect anmelden');
+  const qcBox = el('div', { class: 'qc-box', hidden: true });
+  let qcRun = 0;
+  const qcStop = () => { qcRun++; qcBox.hidden = true; qcButton.disabled = false; };
+  qcButton.addEventListener('click', async () => {
+    const run = ++qcRun;
+    qcButton.disabled = true;
+    try {
+      const { code } = await api('api/admin/jellyfin/quickconnect', { method: 'POST', body: { url: url.value } });
+      if (run !== qcRun) return;
+      clear(qcBox).append(
+        el('p', {}, 'Öffne Jellyfin mit deinem Konto, tippe oben rechts auf dein Profil und dann auf ', el('strong', {}, 'Quick Connect'), '. Gib dort diesen Code ein:'),
+        el('div', { class: 'qc-code' }, code),
+        el('p', { class: 'small muted row' }, el('span', { class: 'spinner' }), 'Warte auf deine Bestätigung…'),
+        el('button', { type: 'button', class: 'ghost', onclick: qcStop }, icon('close'), 'Abbrechen'));
+      qcBox.hidden = false;
+      while (run === qcRun) {
+        await new Promise((r) => setTimeout(r, 2000));
+        if (run !== qcRun) return;
+        const res = await api('api/admin/jellyfin/quickconnect/poll', { method: 'POST', body: {} });
+        if (res.state === 'done') {
+          Object.assign(jf, res.settings.jellyfin);
+          url.value = jf.url;
+          resetUser();
+          showState(jf);
+          qcStop();
+          toast(`Angemeldet als ${jf.user_name}`);
+          return;
+        }
+      }
+    } catch (e) {
+      if (run === qcRun) { qcStop(); toast(e.message, { kind: 'error' }); }
+    }
+  });
+
   const form = el('form', { class: 'admin-form' },
     el('label', {}, 'Adresse', url),
-    el('label', {}, 'API-Schlüssel', key),
-    el('label', {}, 'Benutzer (dessen Bibliotheken sieht man)', el('div', { class: 'row' }, user, load)),
+    el('div', { class: 'row' }, qcButton),
+    qcBox,
+    el('details', { class: 'jf-key' },
+      el('summary', {}, 'Oder als Jellyfin-Admin mit API-Schlüssel'),
+      el('label', {}, 'API-Schlüssel', key),
+      el('label', {}, 'Benutzer (dessen Bibliotheken sieht man)', el('div', { class: 'row' }, user, load))),
     el('fieldset', { class: 'plain' }, el('legend', {}, 'Tonspur'), ...radios),
     el('label', {}, 'Höchste Bitrate (Mbit/s)', bitrate),
     el('div', { class: 'row' }, save, disconnect));
@@ -264,15 +305,16 @@ function jellyfin({ settings }) {
       confirm: 'Trennen', danger: true,
     });
     if (!ok) return;
-    clear(user).append(el('option', { value: '' }, 'Erst Benutzer laden'));
-    send({ jellyfin_url: '', jellyfin_key: '-', jellyfin_user: '' }, 'Jellyfin getrennt');
+    qcStop();
+    send({ jellyfin_url: '', jellyfin_key: '-', jellyfin_user: '' }, 'Jellyfin getrennt').then(resetUser);
   });
 
   return card('mint', 'film', 'Jellyfin', state, form,
     el('p', { class: 'small muted' },
       'Nur Admins sehen Jellyfin im Raum und reihen daraus ein, alle im Raum schauen mit. '
       + 'Videos laufen über diesen Server, Jellyfin wandelt sie dafür um. Der Schlüssel bleibt auf dem Server. '
-      + 'Einen Schlüssel erstellst du in Jellyfin unter Dashboard › API-Schlüssel.'));
+      + 'Quick Connect meldet dich mit deinem eigenen Jellyfin-Konto an: Alles im Raum läuft dann über dein Konto. '
+      + 'Als Jellyfin-Admin kannst du stattdessen unter Dashboard › API-Schlüssel einen Schlüssel erstellen.'));
 }
 
 function siteName({ settings }) {

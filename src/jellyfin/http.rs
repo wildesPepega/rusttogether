@@ -26,12 +26,14 @@ pub fn routes() -> Router<AppState> {
         .route("/api/jellyfin/item/{id}", get(item))
         .route("/api/jellyfin/poster/{id}", get(poster))
         .route("/api/admin/jellyfin/users", post(users))
+        .route("/api/admin/jellyfin/quickconnect", post(quick_connect_start))
+        .route("/api/admin/jellyfin/quickconnect/poll", post(quick_connect_poll))
 }
 
 /// German message, no address and no key.
 pub fn error_response(e: &JfError) -> Response {
     let status = match e {
-        JfError::NotConfigured => StatusCode::CONFLICT,
+        JfError::NotConfigured | JfError::QuickConnectOff => StatusCode::CONFLICT,
         JfError::NotFound => StatusCode::NOT_FOUND,
         _ => StatusCode::BAD_GATEWAY,
     };
@@ -382,5 +384,73 @@ pub async fn thumb(st: &AppState, vid: &VideoId) -> Response {
     match conn(st) {
         Ok(c) => picture(st, &c, r.item).await,
         Err(resp) => resp,
+    }
+}
+
+/// Jellyfin forgets a Quick Connect code after a few minutes.
+const QUICK_CONNECT_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+
+/// The one Quick Connect sign-in that may be running (the secret never leaves the server).
+pub struct PendingQuickConnect {
+    url: url::Url,
+    secret: String,
+    started: std::time::Instant,
+}
+
+#[derive(Deserialize)]
+struct QuickConnectBody {
+    url: String,
+}
+
+/// Starts a sign-in as a normal Jellyfin user: returns the code to confirm in Jellyfin.
+async fn quick_connect_start(State(st): State<AppState>, _admin: AdminUser, Json(body): Json<QuickConnectBody>) -> Response {
+    let Some(url) = crate::admin::clean_jellyfin_url(&body.url).filter(|u| !u.is_empty()).and_then(|u| url::Url::parse(&u).ok()) else {
+        return json_error(StatusCode::BAD_REQUEST, "Jellyfin-Adresse ungültig (http:// oder https:// mit Rechnername)");
+    };
+    match st.jellyfin.quick_connect_start(&url).await {
+        Ok(qc) => {
+            *st.jellyfin.pending.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(PendingQuickConnect { url, secret: qc.secret, started: std::time::Instant::now() });
+            Json(json!({ "code": qc.code })).into_response()
+        }
+        Err(JfError::NotFound) => json_error(StatusCode::BAD_GATEWAY, "Unter dieser Adresse antwortet kein Jellyfin"),
+        Err(e) => error_response(&e),
+    }
+}
+
+/// `waiting` until the user confirmed the code; then stores the sign-in and answers `done`.
+async fn quick_connect_poll(State(st): State<AppState>, _admin: AdminUser) -> Response {
+    let pending = {
+        let mut p = st.jellyfin.pending.lock().unwrap_or_else(|e| e.into_inner());
+        if p.as_ref().is_some_and(|x| x.started.elapsed() > QUICK_CONNECT_TTL) {
+            *p = None;
+            return json_error(StatusCode::GONE, "Der Code ist abgelaufen. Starte die Anmeldung neu.");
+        }
+        p.as_ref().map(|x| (x.url.clone(), x.secret.clone()))
+    };
+    let Some((url, secret)) = pending else {
+        return json_error(StatusCode::CONFLICT, "Es läuft keine Quick-Connect-Anmeldung");
+    };
+    match st.jellyfin.quick_connect_finish(&url, &secret).await {
+        Ok(None) => Json(json!({ "state": "waiting" })).into_response(),
+        Ok(Some((token, user, name))) => {
+            *st.jellyfin.pending.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let mut s = st.live.jellyfin_settings();
+            s.url = url.as_str().trim_end_matches('/').to_string();
+            s.key = token;
+            s.user = user;
+            s.user_name = name;
+            if let Err(e) = crate::admin::save_jellyfin(&st, s).await {
+                tracing::error!("Jellyfin speichern: {e:#}");
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Speichern fehlgeschlagen");
+            }
+            let mut reply = match crate::admin::payload(&st).await {
+                Ok(v) => v,
+                Err(_) => json!({}),
+            };
+            reply["state"] = json!("done");
+            Json(reply).into_response()
+        }
+        Err(e) => error_response(&e),
     }
 }

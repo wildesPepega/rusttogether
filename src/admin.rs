@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::auth::session::{CurrentUser, json_error};
 use crate::db::q;
-use crate::settings::{KEY_JF_AUDIO, KEY_JF_BITRATE, KEY_JF_KEY, KEY_JF_URL, KEY_JF_USER, MAX_JF_BITRATE};
+use crate::settings::{JellyfinSettings, KEY_JF_AUDIO, KEY_JF_BITRATE, KEY_JF_KEY, KEY_JF_URL, KEY_JF_USER, KEY_JF_USER_NAME, MAX_JF_BITRATE};
 use crate::settings::{KEY_APP_NAME, KEY_EMOTE_SETS, KEY_KLIPY, KEY_ROOM_CREATION, MAX_EMOTE_SETS, RoomCreation, KEY_CACHE_TTL, KEY_ROOM_IDLE, MAX_CACHE_TTL_MINUTES, MAX_ROOM_IDLE_DAYS};
 use crate::util::now_unix;
 
@@ -72,7 +72,7 @@ fn internal(e: anyhow::Error) -> Response {
 }
 
 /// Everything the admin page shows.
-async fn payload(st: &AppState) -> anyhow::Result<Value> {
+pub(crate) async fn payload(st: &AppState) -> anyhow::Result<Value> {
     let text = st.live.text();
     let jf = st.live.jellyfin_settings();
     let (known, listed, rooms) = st
@@ -123,6 +123,7 @@ async fn payload(st: &AppState) -> anyhow::Result<Value> {
                 "user": jf.user,
                 "audio": if jf.audio_per_viewer { "viewer" } else { "room" },
                 "bitrate": jf.bitrate,
+                "user_name": jf.user_name,
             },
         },
         "emote_sets": text.emote_sets,
@@ -250,6 +251,7 @@ async fn update_jellyfin(st: &AppState, body: &UpdateSettings) -> Result<bool, R
             None => return bad("Jellyfin-Adresse ungültig (http:// oder https:// mit Rechnername)"),
         }
     }
+    let (old_key, old_user) = (s.key.clone(), s.user.clone());
     match body.jellyfin_key.as_deref().map(str::trim) {
         None | Some("") => {}
         Some("-") => s.key.clear(),
@@ -274,12 +276,20 @@ async fn update_jellyfin(st: &AppState, body: &UpdateSettings) -> Result<bool, R
         }
         s.bitrate = b;
     }
+    if s.key != old_key || s.user != old_user {
+        s.user_name.clear();
+    }
+    save_jellyfin(st, s).await.map_err(internal)?;
+    Ok(true)
+}
+
+/// Stores the Jellyfin settings and uses them from now on.
+pub(crate) async fn save_jellyfin(st: &AppState, s: JellyfinSettings) -> anyhow::Result<()> {
     let stored = s.clone();
-    let res = st
-        .db
+    st.db
         .call(move |c| {
             let tx = c.unchecked_transaction()?;
-            for (k, v) in [(KEY_JF_URL, &stored.url), (KEY_JF_KEY, &stored.key), (KEY_JF_USER, &stored.user)] {
+            for (k, v) in [(KEY_JF_URL, &stored.url), (KEY_JF_KEY, &stored.key), (KEY_JF_USER, &stored.user), (KEY_JF_USER_NAME, &stored.user_name)] {
                 if v.is_empty() {
                     q::delete_setting(&tx, k)?;
                 } else {
@@ -291,14 +301,11 @@ async fn update_jellyfin(st: &AppState, body: &UpdateSettings) -> Result<bool, R
             tx.commit()?;
             Ok(())
         })
-        .await;
-    if let Err(e) = res {
-        return Err(internal(e));
-    }
+        .await?;
     let connected = !s.url.is_empty() && !s.key.is_empty();
     tracing::info!("Jellyfin {}", if connected { format!("eingerichtet: {}", s.url) } else { "getrennt".to_string() });
     st.live.set_jellyfin(s);
-    Ok(true)
+    Ok(())
 }
 
 /// KLIPY app keys: letters, digits, `-` and `_`, at most 100 characters (they end up in the page).
