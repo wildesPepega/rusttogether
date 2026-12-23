@@ -51,6 +51,26 @@ impl JellyfinMedia {
         Ok(it)
     }
 
+    /// Queue entries for everything behind a Jellyfin item (see [`Jellyfin::videos`]).
+    pub async fn videos(&self, item: &str) -> Result<Vec<VideoMeta>, JfError> {
+        let c = self.conn()?;
+        let found = self.jf.videos(&c, item).await?;
+        let mut items = lock(&self.items);
+        let metas = found
+            .into_iter()
+            .filter_map(|it| {
+                let audio = if c.audio_per_viewer { None } else { default_audio(&it.audio) };
+                let meta = VideoMeta { id: VideoId::jellyfin_id(&it.id, audio)?, title: it.title.clone(), duration: it.duration };
+                items.insert(it.id.clone(), (Instant::now(), it));
+                Some(meta)
+            })
+            .collect::<Vec<_>>();
+        if metas.is_empty() {
+            return Err(JfError::NotFound);
+        }
+        Ok(metas)
+    }
+
     /// The entry for a Jellyfin id. In room mode the id carries the audio track (the asked one if
     /// the video has it, else the default); in viewer mode it carries none.
     pub async fn lookup(&self, id: &VideoId) -> Result<VideoMeta, JfError> {
@@ -138,6 +158,9 @@ impl MediaService for RoutedMedia {
         if id.is_youtube() {
             self.youtube.cancel_download(id);
         }
+    }
+    async fn jellyfin_videos(&self, item: &str) -> Result<Vec<VideoMeta>, String> {
+        self.jellyfin.videos(item).await.map_err(|e| e.to_string())
     }
     fn released(&self, room: i64, id: &VideoId) {
         if id.is_youtube() {

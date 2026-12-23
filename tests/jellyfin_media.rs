@@ -231,3 +231,23 @@ async fn jellyfin_cannot_serve_pages_or_scripts_through_us() {
     let r = reqwest::get(&segment).await.unwrap();
     assert_eq!(r.headers()["content-type"], "video/mp4");
 }
+
+/// Jellyfin guesses equal segment lengths when it does not know the key frames; copied video then
+/// plays seconds away from the time the player shows. Only exact playlists may copy.
+#[tokio::test]
+async fn video_is_copied_only_when_the_segment_times_are_exact() {
+    let video = format!("jf-{MOVIE}");
+    let list = |times: &[&str]| {
+        let segs: String = times.iter().enumerate().map(|(i, t)| format!("#EXTINF:{t}, nodesc\nhls1/main/{i}.mp4?a=1\n")).collect();
+        format!("#EXTM3U\n#EXT-X-PLAYLIST-TYPE:VOD\n{segs}#EXT-X-ENDLIST\n")
+    };
+    for (times, copies) in [(vec!["6.000000", "6.000000", "6.000000", "2.5"], false), (vec!["6.840000", "7.120000", "6.040000", "2.5"], true)] {
+        let e = env(false, &[&video]).await;
+        *e.fake.media_playlist.lock().unwrap() = Some(list(&times));
+        assert_eq!(get(&master_url(&e, &video, "")).await.0, StatusCode::OK);
+        let last = e.fake.paths().into_iter().rev().find(|p| p.contains("master.m3u8")).unwrap();
+        assert_eq!(!last.contains("AllowVideoStreamCopy=false"), copies, "{times:?}: {last}");
+        // looking at the list must not start a transcoding
+        assert!(!e.fake.paths().iter().any(|p| p.contains("/hls1/")));
+    }
+}

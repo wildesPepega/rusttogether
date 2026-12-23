@@ -80,4 +80,8 @@ pub trait MediaService: Send + Sync {
     fn cancel_download(&self, id: &VideoId);
     /// The room is done with this video (Jellyfin stops transcoding it).
     fn released(&self, _room: i64, _id: &VideoId) {}
+    /// The videos behind a Jellyfin item from a link (a movie, or a series' episodes, ...).
+    async fn jellyfin_videos(&self, _item: &str) -> Result<Vec<VideoMeta>, String> {
+        Err("Jellyfin ist nicht eingerichtet".into())
+    }
 }

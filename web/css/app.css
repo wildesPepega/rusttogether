@@ -419,13 +419,29 @@ dialog.admin-modal {
 /* Jellyfin (admins): source switch next to the search, folders, audio track choice */
 .search-row { display: flex; align-items: center; gap: .5rem; }
 .search-row form { flex: 1; min-width: 0; position: relative; }
-.source-toggle { display: flex; flex-shrink: 0; border: var(--line-thin); border-radius: 99px; overflow: hidden; background: var(--paper); }
-.source-toggle.hidden { display: none; }
-.source-toggle button {
-  border: 0; border-radius: 0; box-shadow: none; background: transparent; padding: .35rem .7rem; font-size: .82rem; font-weight: 600;
+/* YouTube | Jellyfin: a pill with a sliding knob */
+.source-toggle {
+  position: relative; isolation: isolate; display: grid; grid-template-columns: 1fr 1fr; flex-shrink: 0; padding: 3px;
+  border: var(--line-thin); border-radius: 99px; background: var(--paper); box-shadow: var(--shadow-s);
 }
-.source-toggle button:hover:not(:disabled), .source-toggle button:active:not(:disabled) { transform: none; box-shadow: none; background: var(--ray); }
-.source-toggle button.active { background: var(--note-mint); }
+.source-toggle.hidden { display: none; }
+.source-toggle .thumb-slide {
+  position: absolute; z-index: -1; top: 3px; bottom: 3px; left: 3px; width: calc(50% - 3px); border-radius: 99px;
+  background: var(--c0); transition: transform .28s cubic-bezier(.3, 1.35, .6, 1), background-color .2s;
+}
+.source-toggle[data-active="jellyfin"] .thumb-slide { transform: translateX(100%); background: var(--brand-b); }
+.source-toggle button {
+  display: inline-flex; align-items: center; justify-content: center; gap: .35rem; min-height: 0;
+  border: 0; border-radius: 99px; box-shadow: none; background: transparent; padding: .3rem .75rem;
+  font-size: .82rem; font-weight: 700; color: var(--soft); transition: color .2s;
+}
+.source-toggle button .icon, .source-toggle button svg { width: 1rem; height: 1rem; }
+.source-toggle button:hover:not(:disabled), .source-toggle button:active:not(:disabled) { transform: none; box-shadow: none; background: transparent; color: var(--ink); }
+.source-toggle button.active, .source-toggle button.active:hover:not(:disabled) { color: var(--on-pin); }
+.source-toggle[data-active="jellyfin"] button.active, .source-toggle[data-active="jellyfin"] button.active:hover:not(:disabled) { color: var(--ink); }
+.source-toggle button:focus-visible { outline: 3px solid var(--petrol); outline-offset: 1px; }
+@media (prefers-reduced-motion: reduce) { .source-toggle .thumb-slide { transition: none; } }
+.results-group { margin: .6rem .8rem .2rem; font-size: .78rem; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--soft); }
 .hit.folder { width: 100%; text-align: left; font: inherit; color: inherit; cursor: pointer; box-shadow: none; }
 .hit.folder:hover:not(:disabled), .hit.folder:active:not(:disabled) { transform: none; box-shadow: none; }
 .hit .chev { font-size: 1.4rem; color: var(--soft); padding-right: .3rem; }
@@ -794,7 +810,8 @@ dialog.confirm p { margin: 0 0 1.1rem; color: var(--soft); }
   .hit .thumb { width: 96px; }
   .hit > .row { grid-column: 1 / -1; justify-content: flex-end; }
   .hit.folder { grid-template-columns: 96px minmax(0, 1fr) auto; }
-  .source-toggle button { padding: .3rem .5rem; font-size: .75rem; }
+  .source-toggle button { padding: .35rem .55rem; }
+  .source-toggle .label { display: none; }
 }
 @media (max-width: 460px) {
   .room-bar, .bar-end { gap: .4rem; }

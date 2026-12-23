@@ -78,6 +78,8 @@ enum Cmd {
     SharedChanged { shared: bool },
     /// Settings changed in the database (listed, password, join code): read the room again.
     Reload,
+    /// The admin changed the Jellyfin settings.
+    JellyfinChanged,
     Delete,
 }
 
@@ -185,6 +187,14 @@ impl Rooms {
         }
     }
 
+    /// Tells every running room about new Jellyfin settings.
+    pub async fn jellyfin_changed(&self) {
+        let handles: Vec<RoomHandle> = self.handles.lock().await.values().cloned().collect();
+        for h in handles {
+            let _ = h.tx.send(Cmd::JellyfinChanged).await;
+        }
+    }
+
     pub async fn online_count(&self, room_id: i64) -> usize {
         self.handles.lock().await.get(&room_id).filter(|h| !h.is_closed()).map(|h| h.online()).unwrap_or(0)
     }
@@ -264,6 +274,8 @@ struct Actor {
     skip: SkipState,
     media_status: HashMap<VideoId, MediaStatus>,
     start_pending: bool,
+    /// `start_pending` interrupts a running video (seek, audio switch) instead of starting a new one.
+    hold: bool,
     start_deadline: Option<Instant>,
     last_persist: Instant,
     empty_since: Option<Instant>,
@@ -303,6 +315,7 @@ impl Actor {
             skip: SkipState::default(),
             media_status: HashMap::new(),
             start_pending: false,
+            hold: false,
             start_deadline: None,
             last_persist: Instant::now(),
             empty_since: Some(Instant::now()),
@@ -465,6 +478,12 @@ impl Actor {
         self.members.get(&member).and_then(|m| m.discord_id).is_some_and(|d| self.deps.live.is_admin(d))
     }
 
+    fn send_jellyfin(&self, member: u64) {
+        let enabled = self.deps.live.jellyfin().is_some() && self.site_admin(member);
+        let audio_per_viewer = self.deps.live.jellyfin_settings().audio_per_viewer;
+        self.send_to(member, ServerMsg::Jellyfin { enabled, audio_per_viewer });
+    }
+
     fn in_room(&self, v: &VideoId) -> bool {
         self.current.as_ref().is_some_and(|c| &c.video == v) || self.queue.entries.iter().any(|e| &e.video == v)
     }
@@ -559,6 +578,7 @@ impl Actor {
             m.state = MemberState::Loading;
         }
         self.start_pending = true;
+        self.hold = false;
         self.start_deadline = None;
         if self.status_of(&video).playable() {
             self.start_deadline = Some(Instant::now() + self.deps.ready_timeout);
@@ -619,6 +639,17 @@ impl Actor {
             self.pb.play(now_secs());
             self.broadcast_playback();
         }
+    }
+
+    /// Pauses a running video until everyone is ready, `wait` at most. A paused video stays paused.
+    fn hold(&mut self, now: f64, wait: Duration) {
+        if !self.pb.playing && !(self.start_pending && self.hold) {
+            return;
+        }
+        self.pb.pause(now);
+        self.start_pending = true;
+        self.hold = true;
+        self.start_deadline = Some(Instant::now() + wait);
     }
 
     async fn do_skip(&mut self, seg: Segment) {
@@ -752,6 +783,12 @@ impl Actor {
                     }
                 }
             }
+            Cmd::JellyfinChanged => {
+                let ids: Vec<u64> = self.members.keys().copied().collect();
+                for id in ids {
+                    self.send_jellyfin(id);
+                }
+            }
             Cmd::SharedChanged { shared } => {
                 self.row.shared = shared;
                 self.broadcast(ServerMsg::Room { room: self.room_info() });
@@ -841,6 +878,7 @@ impl Actor {
             join_code: (owner || admin).then(|| self.row.join_code.clone()),
         };
         self.send_to(id, welcome);
+        self.send_jellyfin(id);
         for m in self.members.values().filter(|m| m.id != id) {
             let _ = m.out.try_send(ServerMsg::Members { members: self.members_info() });
         }
@@ -854,7 +892,12 @@ impl Actor {
         self.broadcast_members();
         self.system(format!("{} hat den Raum verlassen", m.name));
         if self.members.is_empty() {
-            if self.pb.playing {
+            let holding = self.start_pending && self.hold;
+            if self.pb.playing || holding {
+                if holding {
+                    self.start_pending = false;
+                    self.start_deadline = None;
+                }
                 self.pb.pause(now_secs());
                 self.resume_for = Some((m.client_id.clone(), Instant::now()));
             }
@@ -947,6 +990,13 @@ impl Actor {
             }
             ClientMsg::Seek { pos } => {
                 if self.pb.video.is_some() && pos.is_finite() {
+                    // everyone loads the new position before it goes on: nobody misses anything
+                    self.hold(now, self.deps.ready_timeout);
+                    if self.start_pending {
+                        for m in self.members.values_mut() {
+                            m.ready_for = None;
+                        }
+                    }
                     self.pb.seek(pos, now);
                     let segs = self.room_segments();
                     self.skip.on_manual_seek(&segs, self.pb.position);
@@ -968,6 +1018,19 @@ impl Actor {
                     self.persist_queue().await;
                     self.system(format!("{name} spielt „{title}“ jetzt ab"));
                 }
+            }
+            ClientMsg::Add { url } if crate::jellyfin::link_item(&url).is_some() => {
+                if !self.site_admin(id) {
+                    self.error(id, JELLYFIN_ADMINS_ONLY);
+                    return;
+                }
+                let item = crate::jellyfin::link_item(&url).unwrap_or_default();
+                let media = self.deps.media.clone();
+                let tx = self.self_tx.clone();
+                tokio::spawn(async move {
+                    let result = media.jellyfin_videos(&item).await;
+                    let _ = tx.send(Cmd::Lookup { member: id, by: name, result }).await;
+                });
             }
             ClientMsg::Add { url } => match VideoId::parse(url.trim()).filter(|v| !v.is_youtube()).map(YtRef::Video).or_else(|| parse_youtube_url(&url)) {
                 None => self.error(id, "Ungültiger YouTube-Link"),
@@ -1005,6 +1068,25 @@ impl Actor {
                     self.on_lookup(id, name, Ok(vec![VideoMeta { id: v, title: h.title, duration: h.duration }])).await;
                 }
             }
+            ClientMsg::AudioSwitch => {
+                let jellyfin = self.current.as_ref().is_some_and(|c| !c.video.is_youtube());
+                if !jellyfin {
+                    return;
+                }
+                if self.pb.playing {
+                    // everyone waits until this viewer is back; longer than usual because Jellyfin
+                    // begins a new transcoding
+                    self.hold(now, self.deps.ready_timeout * 3);
+                    self.broadcast_playback();
+                    self.persist_playback().await;
+                }
+                if let Some(m) = self.members.get_mut(&id) {
+                    m.ready_for = None;
+                    m.state = MemberState::Loading;
+                }
+                self.broadcast_members();
+                self.system(format!("{name} wechselt die Tonspur, alle warten kurz"));
+            }
             ClientMsg::Status { state, video } => {
                 let cur = self.current.as_ref().map(|c| c.video.clone());
                 let mut changed = false;
@@ -1012,7 +1094,9 @@ impl Actor {
                     changed = m.state != state;
                     m.state = state;
                     let matches = video.as_deref().is_some() && video.as_deref() == cur.as_ref().map(|v| v.as_str());
-                    if matches!(state, MemberState::Ready | MemberState::Playing) && matches {
+                    // during a hold everyone is paused: "playing" is from before it
+                    let holding = self.start_pending && self.hold;
+                    if (state == MemberState::Ready || (state == MemberState::Playing && !holding)) && matches {
                         m.ready_for = cur;
                     }
                 }

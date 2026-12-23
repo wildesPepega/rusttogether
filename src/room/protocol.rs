@@ -56,6 +56,8 @@ pub enum ClientMsg {
     Unban { ban: i64 },
     SetCategories { categories: Vec<String> },
     RefreshToken,
+    /// This viewer picked another Jellyfin audio track and reloads: everyone waits for them.
+    AudioSwitch,
 }
 
 /// An entry of the room's ban list (only owners and admins get it).
@@ -190,6 +192,8 @@ pub enum ServerMsg {
     PasswordRequired { wrong: bool },
     Bans { bans: Vec<BanInfo> },
     Deleted,
+    /// What the room needs to know about Jellyfin; `enabled` is only ever true for site admins.
+    Jellyfin { enabled: bool, audio_per_viewer: bool },
     Error { message: String },
 }
 

@@ -205,9 +205,9 @@ fn audio_index(c: &JellyfinConn, fixed: Option<u32>, asked: Option<&str>, item: 
 }
 
 /// One Jellyfin transcoding per room, video, track and codecs.
-fn play_session(room: i64, vid: &VideoId, audio: Option<u32>, vcodec: &str, acodec: &str) -> String {
+fn play_session(room: i64, vid: &VideoId, audio: Option<u32>, vcodec: &str, acodec: &str, copy: bool) -> String {
     use sha2::Digest;
-    let h = sha2::Sha256::digest(format!("{room}\n{vid}\n{audio:?}\n{vcodec}\n{acodec}"));
+    let h = sha2::Sha256::digest(format!("{room}\n{vid}\n{audio:?}\n{vcodec}\n{acodec}\n{copy}"));
     hex::encode(h)[..32].to_string()
 }
 
@@ -243,38 +243,56 @@ pub async fn master(st: &AppState, vid: &VideoId, claims: &MediaClaims, q: &Medi
     let vcodec = if has(&q.v, "av01") { "h264,av1" } else { "h264" };
     let acodec = if has(&q.a, "opus") { "aac,opus" } else { "aac" };
     let audio = audio_index(&c, r.audio, q.track.as_deref(), &item);
-    let session = play_session(claims.room, vid, audio, vcodec, acodec);
     let bitrate = c.max_bitrate.max(AUDIO_BITRATE * 2);
-    // the serializer is not Send: build the query before any await
-    let query = {
-    let mut p = url::form_urlencoded::Serializer::new(String::new());
-    p.append_pair("MediaSourceId", &item.media_source)
-        .append_pair("PlaySessionId", &session)
-        .append_pair("DeviceId", "rusttogether")
-        .append_pair("VideoCodec", vcodec)
-        .append_pair("AudioCodec", acodec)
-        .append_pair("MaxStreamingBitrate", &bitrate.to_string())
-        .append_pair("VideoBitrate", &(bitrate - AUDIO_BITRATE).to_string())
-        .append_pair("AudioBitrate", &AUDIO_BITRATE.to_string())
-        .append_pair("TranscodingMaxAudioChannels", "2")
-        .append_pair("SegmentContainer", "mp4")
-        .append_pair("BreakOnNonKeyFrames", "true")
-        .append_pair("RequireAvc", "false");
-    if let Some(a) = audio {
-        p.append_pair("AudioStreamIndex", &a.to_string());
+    let dir = format!("/Videos/{}/", r.item);
+    let request = |copy: bool| {
+        let session = play_session(claims.room, vid, audio, vcodec, acodec, copy);
+        let mut p = url::form_urlencoded::Serializer::new(String::new());
+        p.append_pair("MediaSourceId", &item.media_source)
+            .append_pair("PlaySessionId", &session)
+            .append_pair("DeviceId", "rusttogether")
+            .append_pair("VideoCodec", vcodec)
+            .append_pair("AudioCodec", acodec)
+            .append_pair("MaxStreamingBitrate", &bitrate.to_string())
+            .append_pair("VideoBitrate", &(bitrate - AUDIO_BITRATE).to_string())
+            .append_pair("AudioBitrate", &AUDIO_BITRATE.to_string())
+            .append_pair("TranscodingMaxAudioChannels", "2")
+            .append_pair("SegmentContainer", "mp4")
+            .append_pair("BreakOnNonKeyFrames", "true")
+            .append_pair("RequireAvc", "false");
+        if !copy {
+            p.append_pair("AllowVideoStreamCopy", "false");
+        }
+        if let Some(a) = audio {
+            p.append_pair("AudioStreamIndex", &a.to_string());
+        }
+        (session, format!("{dir}master.m3u8?{}", p.finish()))
+    };
+    let fetch = async |path: &str| playlist_text(st.jellyfin.raw(&c, path).await?).await;
+    let text = async {
+        // Copied video is cut at key frames. When Jellyfin does not know them it lists guessed times, and
+        // the picture ends up seconds away from the player's clock, differently after every seek. Listing
+        // the segments does not start a transcoding, so look first.
+        let (session, path) = request(true);
+        let t = fetch(&path).await?;
+        let variant = super::hls::first_uri(&t).ok_or(JfError::Invalid)?;
+        let variant = super::hls::upstream_path(&dir, variant);
+        if !super::hls::allowed(&variant, r.item) {
+            return Err(JfError::Invalid);
+        }
+        if !super::hls::equal_segments(&fetch(&variant).await?) {
+            st.jf_media.add_session(claims.room, vid, &session);
+            return Ok(t);
+        }
+        let (session, path) = request(false);
+        st.jf_media.add_session(claims.room, vid, &session);
+        fetch(&path).await
     }
-    p.finish()
-    };
-    let path = format!("/Videos/{}/master.m3u8?{query}", r.item);
-    st.jf_media.add_session(claims.room, vid, &session);
-    let text = match st.jellyfin.raw(&c, &path).await {
-        Ok(resp) => playlist_text(resp).await,
-        Err(e) => Err(e),
-    };
+    .await;
     match text {
         Ok(t) => {
             let token = q.t.clone().unwrap_or_default();
-            hls_response(super::hls::rewrite_playlist(&t, &format!("/Videos/{}/", r.item), "hls/", &token, sign_for(st, vid)))
+            hls_response(super::hls::rewrite_playlist(&t, &dir, "hls/", &token, sign_for(st, vid)))
         }
         Err(e) => {
             tracing::debug!(video = %vid, "Jellyfin-Playlist: {e}");
@@ -344,11 +362,12 @@ pub async fn extras(st: &AppState, vid: &VideoId) -> Response {
             "storyboard": null,
             "subtitles": it.subtitles.iter().map(|s| json!({ "lang": s.index.to_string(), "name": s.name, "auto": false })).collect::<Vec<_>>(),
             "audio": if c.audio_per_viewer { json!(it.audio) } else { json!([]) },
-            "default_audio": default_audio(&it.audio),
+            "default_audio": vid.jellyfin().and_then(|r| r.audio).filter(|a| it.audio.iter().any(|t| t.index == *a)).or_else(|| default_audio(&it.audio)),
         }),
         None => empty,
     };
-    ([(header::CACHE_CONTROL, "private, max-age=600")], Json(body)).into_response()
+    // asked again when the admin switches the audio mode
+    ([(header::CACHE_CONTROL, "no-cache")], Json(body)).into_response()
 }
 
 /// A text subtitle as WebVTT; `index` is Jellyfin's stream index.

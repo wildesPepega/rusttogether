@@ -284,6 +284,32 @@ async fn add_and_autostart() {
 }
 
 #[tokio::test]
+async fn seeking_waits_until_everyone_has_loaded() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    b.welcome().await;
+    let status = |state: &str| json!({"t": "status", "state": state, "video": FIXTURE_ID});
+    a.send(json!({"t": "seek", "pos": 30.0})).await;
+    let p = a.expect(1000, |v| v["t"] == "playback" && (pos(v) - 30.0).abs() < 0.01).await;
+    assert_eq!(p["playback"]["playing"], false);
+    a.send(status("ready")).await;
+    // still on its way from before the seek: does not count
+    b.send(status("playing")).await;
+    assert!(a.try_expect(100, playing).await.is_none(), "must wait for Bob");
+    b.send(status("ready")).await;
+    let p = a.expect(90, playing).await;
+    assert!((pos(&p) - 30.0).abs() < 0.01, "nobody missed anything: {p}");
+
+    // somebody who never answers holds the room only for the usual wait
+    a.send(json!({"t": "seek", "pos": 40.0})).await;
+    a.expect(1000, |v| v["t"] == "playback" && v["playback"]["playing"] == false).await;
+    a.expect(1000, playing).await;
+}
+
+#[tokio::test]
 async fn ready_timeout_starts_anyway() {
     let e = env().await;
     let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
@@ -366,6 +392,7 @@ async fn empty_room_pauses() {
     add_and_start(&mut a).await;
     a.send(json!({"t": "seek", "pos": 5.0})).await;
     a.expect(1000, |v| v["t"] == "playback" && (pos(v) - 5.0).abs() < 0.01).await;
+    a.send(json!({"t": "status", "state": "ready", "video": FIXTURE_ID})).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     a.ws.close(None).await.unwrap();
     drop(a);
@@ -813,7 +840,7 @@ async fn gifs_in_chat_only_from_klipy() {
 
 mod jellyfin_rooms {
     use super::*;
-    use support::jellyfin::{EPISODE, MOVIE, fake_jellyfin, session_cookie, store};
+    use support::jellyfin::{COLLECTION, EPISODE, MOVIE, SERIES, fake_jellyfin, session_cookie, store};
 
     fn playback_of(video: String) -> impl Fn(&Value) -> bool {
         move |v: &Value| v["t"] == "playback" && v["playback"]["video"] == video.as_str()
@@ -853,6 +880,93 @@ mod jellyfin_rooms {
         let q = admin.expect(3000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().len() == 2).await;
         assert_eq!(q["queue"][1]["video"], format!("jf-{MOVIE}-a2"));
         let _ = guest;
+    }
+
+    #[tokio::test]
+    async fn admins_add_from_jellyfin_links() {
+        let e = env().await;
+        let (base, _fake) = fake_jellyfin().await;
+        store(&e.state, &base, false);
+        let (mut admin, mut guest) = admin_and_guest(&e).await;
+        let link = |id: &str| format!("https://jellyfin.public.example/web/#/details?id={id}&serverId=abc");
+        guest.send(json!({"t": "add", "url": link(COLLECTION)})).await;
+        let err = guest.expect(2000, |v| v["t"] == "error").await;
+        assert_eq!(err["message"], "Nur Admins können Jellyfin-Videos hinzufügen");
+
+        // a collection: everything in it, in its order, each with the German track
+        admin.send(json!({"t": "add", "url": link(COLLECTION)})).await;
+        admin.expect(3000, playback_of(format!("jf-{MOVIE}-a1"))).await;
+        let q = admin.expect(3000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().len() == 1).await;
+        assert_eq!(q["queue"][0]["video"], format!("jf-{EPISODE}-a1"));
+        // a series: its episodes
+        admin.send(json!({"t": "add", "url": link(SERIES)})).await;
+        let q = admin.expect(3000, |v| v["t"] == "queue" && v["queue"].as_array().unwrap().len() == 2).await;
+        assert_eq!(q["queue"][1]["video"], format!("jf-{EPISODE}-a1"));
+        admin.send(json!({"t": "add", "url": link("f00000000000000000000000000000ff")})).await;
+        let err = admin.expect(3000, |v| v["t"] == "error").await;
+        assert!(err["message"].as_str().unwrap().ends_with("Nicht gefunden"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn rooms_hear_at_once_when_the_admin_changes_jellyfin() {
+        let e = env().await;
+        let (base, _fake) = fake_jellyfin().await;
+        store(&e.state, &base, false);
+        let cookie = session_cookie(&e.state.db, TEST_ADMIN);
+        let mut admin = Client::connect_logged_in(&e, "Admin", "cadmin", &cookie).await;
+        admin.welcome().await;
+        let mut guest = Client::connect(&e, &e.token, "Gast", "cguest").await;
+        guest.welcome().await;
+        let jf = |enabled: bool, viewer: bool| move |v: &Value| v["t"] == "jellyfin" && v["enabled"] == enabled && v["audio_per_viewer"] == viewer;
+        admin.expect(2000, jf(true, false)).await;
+        // others never learn whether Jellyfin is there
+        guest.expect(2000, jf(false, false)).await;
+
+        let patch = |body: Value| {
+            reqwest::Client::new()
+                .patch(format!("http://{}/api/admin/settings", e.addr))
+                .header("cookie", &cookie)
+                .header("origin", "http://localhost:8080")
+                .json(&body)
+                .send()
+        };
+        assert_eq!(patch(json!({"jellyfin_audio": "viewer"})).await.unwrap().status(), 200);
+        admin.expect(2000, jf(true, true)).await;
+        guest.expect(2000, jf(false, true)).await;
+        assert_eq!(patch(json!({"jellyfin_url": "", "jellyfin_key": "-", "jellyfin_user": ""})).await.unwrap().status(), 200);
+        admin.expect(2000, jf(false, true)).await;
+    }
+
+    #[tokio::test]
+    async fn switching_the_audio_track_pauses_for_everyone() {
+        let e = env().await;
+        let (base, _fake) = fake_jellyfin().await;
+        store(&e.state, &base, true);
+        let (mut admin, mut guest) = admin_and_guest(&e).await;
+        let video = format!("jf-{MOVIE}");
+        admin.send(json!({"t": "add", "url": video})).await;
+        admin.expect(3000, playback_of(video.clone())).await;
+        for c in [&mut admin, &mut guest] {
+            c.send(json!({"t": "status", "state": "ready", "video": video})).await;
+        }
+        let playing = |on: bool| move |v: &Value| v["t"] == "playback" && v["playback"]["playing"] == on;
+        admin.expect(3000, playing(true)).await;
+
+        guest.send(json!({"t": "audio_switch"})).await;
+        admin.expect(2000, playing(false)).await;
+        let line = admin.expect(2000, |v| v["t"] == "log" && v["line"]["text"].as_str().unwrap().contains("wechselt die Tonspur")).await;
+        assert!(line["line"]["text"].as_str().unwrap().starts_with("Gast"));
+        // a new transcoding takes longer than a normal start: the usual wait (200 ms here) is not the end
+        assert!(admin.try_expect(400, playing(true)).await.is_none());
+        guest.send(json!({"t": "status", "state": "ready", "video": video})).await;
+        admin.expect(2000, playing(true)).await;
+
+        // paused before: stays paused
+        admin.send(json!({"t": "pause"})).await;
+        admin.expect(2000, playing(false)).await;
+        guest.send(json!({"t": "audio_switch"})).await;
+        guest.send(json!({"t": "status", "state": "ready", "video": video})).await;
+        assert!(admin.try_expect(800, playing(true)).await.is_none());
     }
 
     #[tokio::test]

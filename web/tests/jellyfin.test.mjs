@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mediaUrl, defaultAudio, isJellyfin, baseVideo, itemMeta } from '../js/jellyfin.js';
+import { mediaUrl, defaultAudio, isJellyfin, baseVideo, itemMeta, groupItems } from '../js/jellyfin.js';
 
 const codecs = { v: ['vp09', 'avc1'], a: ['opus', 'mp4a'] };
 const ID = 'jf-0123456789abcdef0123456789abcdef';
@@ -35,4 +35,17 @@ test('item lines show year and length', () => {
   assert.equal(itemMeta({ kind: 'series', year: 2021, duration: null }), 'Serie · 2021');
   assert.equal(itemMeta({ kind: 'season' }), 'Staffel');
   assert.equal(itemMeta({ kind: 'folder' }), 'Ordner');
+});
+
+test('search results come in groups: series, movies, videos, episodes', () => {
+  const items = [
+    { id: 'e1', kind: 'episode' }, { id: 'm1', kind: 'movie' }, { id: 's1', kind: 'series' },
+    { id: 'e2', kind: 'episode' }, { id: 'v1', kind: 'video' }, { id: 'f1', kind: 'folder' },
+  ];
+  const groups = groupItems(items).map((g) => [g.label, g.items.map((i) => i.id)]);
+  assert.deepEqual(groups, [
+    ['Serien', ['s1']], ['Filme', ['m1']], ['Videos', ['v1']], ['Folgen', ['e1', 'e2']], ['Ordner', ['f1']],
+  ]);
+  assert.deepEqual(groupItems([{ id: 'm1', kind: 'movie' }]).map((g) => g.label), ['Filme']);
+  assert.deepEqual(groupItems([]), []);
 });

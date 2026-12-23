@@ -21,6 +21,9 @@ test('driftAction thresholds', () => {
   assert.deepEqual(driftAction(-0.19), { kind: 'none' });
   assert.deepEqual(driftAction(0.5), { kind: 'rate', rate: 0.95 });
   assert.deepEqual(driftAction(-0.5), { kind: 'rate', rate: 1.05 });
+  // a wider gap closes twice as fast
+  assert.deepEqual(driftAction(0.8), { kind: 'rate', rate: 0.9 });
+  assert.deepEqual(driftAction(-0.8), { kind: 'rate', rate: 1.1 });
   assert.deepEqual(driftAction(1.5), { kind: 'seek' });
   assert.deepEqual(driftAction(-1.5), { kind: 'seek' });
 });
@@ -45,6 +48,8 @@ test('decideSync while playing', () => {
   assert.deepEqual(decideSync({ ...base, drift: -0.5 }), { kind: 'rate', rate: 1.05 });
   // keeps correcting until the gap is closed
   assert.deepEqual(decideSync({ ...base, drift: 0.1, rate: 0.95 }), { kind: 'rate', rate: 0.95 });
+  assert.deepEqual(decideSync({ ...base, drift: -0.4, rate: 1.1 }), { kind: 'rate', rate: 1.1 });
+  assert.deepEqual(decideSync({ ...base, drift: -0.8, rate: 1.05 }), { kind: 'rate', rate: 1.1 });
   assert.deepEqual(decideSync({ ...base, drift: 0.03, rate: 0.95 }), { kind: 'rate', rate: 1 });
   assert.deepEqual(decideSync({ ...base, drift: -0.1, rate: 0.95 }), { kind: 'rate', rate: 1 });
   // far off: seek ahead by the measured seek latency, but not again right after a seek

@@ -29,7 +29,7 @@ It is a single Linux binary with the web interface and SQLite built in. It runs 
 
 ## Features
 
-- **Synchronized playback.** Everyone in a room can play, pause, seek and skip. The player shows who is still loading or buffering.
+- **Synchronized playback.** Everyone in a room can play, pause, seek and skip. After a seek the room waits until everyone has loaded, for 5 seconds at most. The player shows who is still loading or buffering.
 - **Search and queue.** Search YouTube from the top bar or paste a link (videos and playlists). The room keeps a queue and a history.
 - **SponsorBlock.** Sponsor segments are skipped for everyone at once, with an undo button. The room owner picks the categories.
 - **Player.** Quality menu, chapters, preview thumbnails on the timeline, subtitles (including YouTube's automatic ones), picture-in-picture, fullscreen and flying emote reactions.
@@ -315,9 +315,14 @@ On the admin page, open the **Jellyfin** card and enter the address the *rusttog
 
 Finally pick the audio mode and the highest bitrate, then save. A new address always needs a new sign-in or key: the stored one is only ever sent to the address it was made for.
 
-In a room, admins see a **YouTube | Jellyfin** switch next to the search. Jellyfin shows the libraries, series, seasons and episodes, and searches the whole server. Other people never see the switch and cannot add Jellyfin videos.
+In a room, admins see a **YouTube | Jellyfin** switch next to the search once Jellyfin is connected. Jellyfin shows the libraries, series, seasons and episodes. Other people never see the switch and cannot add Jellyfin videos.
 
-- **Audio tracks.** *Eine Tonspur für alle* (default): the admin picks the language when adding a video (German is preselected when there is one). *Jeder wählt selbst*: every viewer picks a track in the player's gear menu. Each picked track is its own transcoding, so this costs Jellyfin and the server more.
+- **Search.** Results appear while you type, grouped into series, movies and episodes. Jellyfin matches names only, so a series name finds the series, not its episodes: open the series, or type `Doctor Who S02E05` (also `2x05`, or `S02` for a whole season). Inside an open series or library, the search stays there.
+- **Links.** Paste a link from Jellyfin's web app (`…/web/#/details?id=…`) into the search. A movie or episode is added; a season, series, collection or playlist adds its videos in order (at most 300). The host in the link does not matter, so your public address works even when the server reaches Jellyfin on another one.
+- **Transcoding.** MKV files whose key frames Jellyfin knows are passed on without re-encoding the video when they fit the bitrate and the browser. Other files (for example MP4) are always re-encoded: Jellyfin only guesses their segment times, and the picture would drift seconds apart between viewers. Hardware encoding in Jellyfin helps a lot here.
+- **Changes apply at once.** When you change the Jellyfin settings, open rooms follow without reloading.
+
+- **Audio tracks.** *Eine Tonspur für alle* (default): the admin picks the language when adding a video (German is preselected when there is one). *Jeder wählt selbst*: every viewer picks a track in the player's gear menu, and the room pauses until that viewer's player is back, so nobody misses anything. Each picked track is its own transcoding, so this costs Jellyfin and the server more.
 - **Streaming.** Jellyfin transcodes to HLS (H.264 and AAC, up to the bitrate you set; it copies streams the browsers can play anyway). The video goes **through rusttogether**: browsers never talk to Jellyfin, never see its address or the key, and can only load files of videos in their room. Plan the server's bandwidth accordingly.
 - Text subtitles from Jellyfin show up in the subtitle menu. Picture subtitles (PGS, VobSub) are not offered, because browsers cannot show them without burning them into the video.
 - No SponsorBlock, chapters or timeline previews for Jellyfin videos. When a video is done, the server ends its transcoding in Jellyfin.

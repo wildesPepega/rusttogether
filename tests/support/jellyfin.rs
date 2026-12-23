@@ -25,6 +25,8 @@ pub const MOVIE: &str = "0123456789abcdef0123456789abcdef";
 pub const SERIES: &str = "5e000000000000000000000000000001";
 pub const SEASON: &str = "5e000000000000000000000000000002";
 pub const EPISODE: &str = "e0000000000000000000000000000001";
+/// A collection (BoxSet) holding the movie and the episode.
+pub const COLLECTION: &str = "c0000000000000000000000000000001";
 pub const SOURCE: &str = "50000000000000000000000000000001";
 pub const SEGMENT: &[u8] = b"fake-fmp4-segment";
 pub const INIT: &[u8] = b"fake-fmp4-init";
@@ -137,6 +139,14 @@ fn episode() -> Value {
     })
 }
 
+fn series() -> Value {
+    json!({"Id": SERIES, "Name": "Testserie", "Type": "Series", "ProductionYear": 2021})
+}
+
+fn season() -> Value {
+    json!({"Id": SEASON, "Name": "Staffel 1", "Type": "Season", "IndexNumber": 1, "SeriesName": "Testserie"})
+}
+
 fn items(list: Vec<Value>) -> Response {
     let n = list.len();
     axum::Json(json!({"Items": list, "TotalRecordCount": n})).into_response()
@@ -184,13 +194,38 @@ async fn handle(State(f): State<Arc<FakeJellyfin>>, method: Method, uri: Uri, Ra
                 return match ids.as_str() {
                     MOVIE => items(vec![movie()]),
                     EPISODE => items(vec![episode()]),
+                    SERIES => items(vec![series()]),
+                    SEASON => items(vec![season()]),
+                    COLLECTION => items(vec![json!({"Id": COLLECTION, "Name": "Sammlung", "Type": "BoxSet"})]),
                     _ => items(vec![]),
                 };
             }
+            // like Jellyfin: the search looks at names only, and at types and parents
+            let types: Option<Vec<String>> = qm.get("includeitemtypes").map(|t| t.split(',').map(str::to_string).collect());
+            let under = |v: &Value| -> bool {
+                let id = v["Id"].as_str().unwrap();
+                match qm.get("parentid").map(String::as_str) {
+                    None => true,
+                    Some(MOVIES) => id == MOVIE,
+                    Some(SHOWS) => [SERIES, SEASON, EPISODE].contains(&id),
+                    Some(SERIES) => [SEASON, EPISODE].contains(&id),
+                    Some(SEASON) => id == EPISODE,
+                    Some(COLLECTION) => [MOVIE, EPISODE].contains(&id),
+                    Some(_) => false,
+                }
+            };
+            let wanted = |v: &Value| -> bool {
+                types.as_ref().is_none_or(|t| t.iter().any(|t| t == v["Type"].as_str().unwrap()))
+                    && qm.get("parentindexnumber").is_none_or(|n| v["ParentIndexNumber"].as_u64().map(|x| x.to_string()).as_deref() == Some(n.as_str()))
+            };
             if let Some(term) = qm.get("searchterm") {
-                let all = [movie(), episode(), json!({"Id": SERIES, "Name": "Testserie", "Type": "Series"}), json!({"Id": "a0000000000000000000000000000009", "Name": "Testlied", "Type": "Audio"})];
+                let all = [movie(), episode(), series(), json!({"Id": "a0000000000000000000000000000009", "Name": "Testlied", "Type": "Audio"})];
                 let t = term.to_lowercase();
-                return items(all.into_iter().filter(|v| v["Name"].as_str().unwrap().to_lowercase().contains(&t) || v["SeriesName"].as_str().is_some_and(|s| s.to_lowercase().contains(&t))).collect());
+                return items(all.into_iter().filter(|v| v["Name"].as_str().unwrap().to_lowercase().contains(&t) && wanted(v) && under(v)).collect());
+            }
+            if qm.get("recursive").map(String::as_str) == Some("true") {
+                let all = [movie(), episode(), series(), season()];
+                return items(all.into_iter().filter(|v| wanted(v) && under(v)).collect());
             }
             match qm.get("parentid").map(String::as_str) {
                 Some(MOVIES) => items(vec![movie()]),

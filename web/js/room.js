@@ -8,7 +8,7 @@ import { tokenize, stackZeroWidth, completeEmote, nameColor, splitTimes } from '
 import { buildGifPicker } from './gifs.js';
 import { footer } from './footer.js';
 import { isLink, formatViews, waitingText, guestAvatar, SearchQueue, Seen } from './ui.js';
-import { jellyfinBrowser, baseVideo } from './jellyfin.js';
+import { jellyfinBrowser, baseVideo, isJellyfin } from './jellyfin.js';
 
 const BAN_MESSAGE = 'Du wurdest aus diesem Raum gebannt.';
 const RECONNECT_DELAYS = [1, 2, 4];
@@ -390,12 +390,15 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         if (m.current && m.current.id !== st.current?.id) st.ui.search.started(m.current.video);
         st.playback = m.playback;
         st.current = m.current;
+        // the room may wait for everyone after a seek: say again when this player is ready
+        st.reported = null;
         renderNow();
         syncPlayer(true);
         return;
       case 'queue': st.queue = m.queue; st.ui.search.sync(); renderQueue(); return;
       case 'history': st.history = m.history; renderHistory(); return;
       case 'members': st.members = m.members; renderMembers(); renderNow(); return;
+      case 'jellyfin': return onJellyfin(m);
       case 'chat': addChat(m.line); return;
       case 'log': addLog(m.line); return;
       case 'reaction': {
@@ -575,13 +578,16 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     });
     const clearBtn = el('button', { type: 'button', class: 'ghost round small clear-btn hidden', title: 'Leeren', 'aria-label': 'Leeren' }, icon('close'));
     const panel = el('div', { class: 'results sheet hidden', role: 'region', 'aria-label': 'Suchergebnisse' });
-    // admins search YouTube or the server's Jellyfin
-    let admin = false;
+    // admins search YouTube or the server's Jellyfin, once it is set up
+    let jellyfinOn = false;
     let source = localStorage.getItem('rt_source') === 'jellyfin' ? 'jellyfin' : 'youtube';
-    const sourceBtn = (id, label) => el('button', { type: 'button', dataset: { source: id }, onclick: () => setSource(id, true) }, label);
-    const toggle = el('div', { class: 'source-toggle hidden', role: 'group', 'aria-label': 'Quelle' },
-      sourceBtn('youtube', 'YouTube'), sourceBtn('jellyfin', 'Jellyfin'));
-    const jellyfinMode = () => admin && source === 'jellyfin';
+    const sourceBtn = (id, label, iconName) => el('button', {
+      type: 'button', role: 'radio', dataset: { source: id }, title: label, 'aria-label': label, onclick: () => setSource(id, true),
+    }, icon(iconName), el('span', { class: 'label' }, label));
+    const toggle = el('div', { class: 'source-toggle hidden', role: 'radiogroup', 'aria-label': 'Quelle' },
+      el('span', { class: 'thumb-slide', 'aria-hidden': 'true' }),
+      sourceBtn('youtube', 'YouTube', 'play'), sourceBtn('jellyfin', 'Jellyfin', 'film'));
+    const jellyfinMode = () => jellyfinOn && source === 'jellyfin';
     const form = el('form', { role: 'search' }, icon('search'), input, clearBtn);
     const wrap = el('div', { class: 'search' }, el('div', { class: 'search-row' }, toggle, form), panel);
     let seq = 0;
@@ -638,7 +644,11 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     function setSource(id, open) {
       source = id;
       localStorage.setItem('rt_source', id);
-      for (const b of toggle.children) b.classList.toggle('active', b.dataset.source === id);
+      toggle.dataset.active = id;
+      for (const b of toggle.querySelectorAll('button')) {
+        b.classList.toggle('active', b.dataset.source === id);
+        b.setAttribute('aria-checked', String(b.dataset.source === id));
+      }
       const jf = jellyfinMode();
       input.placeholder = jf ? 'Jellyfin durchsuchen' : 'Video suchen oder Link einfügen';
       input.setAttribute('aria-label', jf ? 'Jellyfin durchsuchen' : 'YouTube durchsuchen oder Link einfügen');
@@ -651,6 +661,18 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     input.addEventListener('focus', () => {
       if (jellyfinMode() && !input.value && panel.classList.contains('hidden')) jellyfin.browse();
     });
+    // Jellyfin searches while typing
+    let typing = null;
+    input.addEventListener('input', () => {
+      clearTimeout(typing);
+      if (!jellyfinMode()) return;
+      const q = input.value.trim();
+      if (isLink(q)) return;
+      typing = setTimeout(() => {
+        if (q.length >= 2) jellyfin.search(q);
+        else if (!q) jellyfin.leaveSearch();
+      }, 300);
+    });
 
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -660,6 +682,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         return;
       }
       if (jellyfinMode() && !isLink(q)) {
+        clearTimeout(typing);
         seq++;
         jellyfin.search(q);
         return;
@@ -689,9 +712,10 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     return {
       wrap, input, sync,
       started(video) { if (results.pending.delete(baseVideo(video))) sync(); },
-      setAdmin(on) {
-        if (admin === on) return;
-        admin = on;
+      /** Only site admins with a connected Jellyfin get `true` from the server. */
+      setJellyfin(on) {
+        if (jellyfinOn === on) return;
+        jellyfinOn = on;
         toggle.classList.toggle('hidden', !on);
         setSource(source, false);
       },
@@ -947,12 +971,15 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     // Jellyfin, every viewer picks the audio: only this player reloads, at the room's position
     p.on('audiotrack', (index) => {
       if (!st.current) return;
+      // everyone waits until this player is back with the new track
+      send({ t: 'audio_switch' });
       st.audioTrack = { video: st.current.video, index };
       p.loaded = null;
       syncPlayer(true);
     });
     p.on('ended', () => { if (st.current) send({ t: 'ended', video: st.current.video }); });
     p.on('canplay', () => reportState());
+    p.video.addEventListener('seeked', () => reportState());
     p.on('buffering', () => reportState());
     p.video.addEventListener('playing', () => reportState());
     p.video.addEventListener('pause', () => reportState());
@@ -1134,7 +1161,6 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     if (!st.ui) return;
     const list = clear(st.ui.memberList);
     const admin = st.members.some((m) => m.id === st.you && m.admin);
-    st.ui.search.setAdmin(admin);
     if (admin && !st.ui.adminBtn.isConnected) st.ui.online.after(st.ui.adminBtn);
     if (!admin) {
       st.ui.adminBtn.remove();
@@ -1351,6 +1377,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     if (!p || !st.current || p.loaded !== st.current.video) return;
     let state;
     if (p.shaka.isBuffering()) state = 'buffering';
+    else if (p.video.seeking) state = 'loading';
     else if (!p.video.paused) state = 'playing';
     else if (p.video.readyState >= 3) state = 'ready';
     else state = 'loading';
@@ -1407,6 +1434,24 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     return el('div', { class: 'react-body' },
       recent.length ? el('div', { class: 'react-recent' }, ...recent.map(button)) : null,
       filter, grid);
+  }
+
+  /** The admin changed Jellyfin: the search toggle, and the audio menu of a playing Jellyfin video. */
+  function onJellyfin(m) {
+    const before = st.jellyfin;
+    st.jellyfin = { enabled: m.enabled, audioPerViewer: m.audio_per_viewer };
+    if (st.ui) st.ui.search.setJellyfin(m.enabled);
+    if (!before || before.audioPerViewer === m.audio_per_viewer) return;
+    const cur = st.current;
+    if (!cur || !isJellyfin(cur.video) || !st.player || st.player.loaded !== cur.video) return;
+    if (!m.audio_per_viewer && st.audioTrack) {
+      // the room's track again: reload at the room's position
+      st.audioTrack = null;
+      st.player.loaded = null;
+      syncPlayer(true);
+    } else {
+      loadExtras(cur.video);
+    }
   }
 
   /** Chapters and seek-bar previews; a video without them simply shows neither. */

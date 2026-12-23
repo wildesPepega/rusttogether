@@ -31,6 +31,13 @@ export function defaultAudio(tracks) {
 
 const KINDS = { series: 'Serie', season: 'Staffel', folder: 'Ordner' };
 
+const GROUPS = [['series', 'Serien'], ['movie', 'Filme'], ['video', 'Videos'], ['episode', 'Folgen'], ['season', 'Staffeln'], ['folder', 'Ordner']];
+
+/** Search results by kind, in the order people look for them; empty groups are left out. */
+export function groupItems(items) {
+  return GROUPS.map(([kind, label]) => ({ label, items: items.filter((i) => i.kind === kind) })).filter((g) => g.items.length);
+}
+
 export function itemMeta(item) {
   return [KINDS[item.kind], item.year, item.duration ? formatTime(item.duration) : null].filter(Boolean).join(' · ');
 }
@@ -43,6 +50,9 @@ export function itemMeta(item) {
 export function jellyfinBrowser({ show, head, add, queued }) {
   let path = [];
   let seq = 0;
+  let audioPerViewer = false;
+  // the search shown, if any (inside the folder last in `path`, or everywhere)
+  let query = null;
 
   // items without a picture keep an empty frame
   const poster = (item) => {
@@ -56,7 +66,7 @@ export function jellyfinBrowser({ show, head, add, queued }) {
     const btn = el('button', { type: 'button', class: 'small accent', dataset: { video: item.id }, disabled: done },
       icon(done ? 'check' : 'plus'), done ? 'Eingereiht' : 'Einreihen');
     btn.addEventListener('click', async () => {
-      if (!path.audioPerViewer) {
+      if (!audioPerViewer) {
         btn.disabled = true;
         try {
           const info = await api(`api/jellyfin/item/${item.id}`);
@@ -99,17 +109,21 @@ export function jellyfinBrowser({ show, head, add, queued }) {
 
   async function load(url, heading) {
     const mine = ++seq;
-    const back = path.length
+    const back = path.length || query
       ? el('button', { type: 'button', class: 'ghost round small', title: 'Zurück', 'aria-label': 'Zurück', onclick: up }, icon('arrow-left'))
       : null;
-    show(head(heading, ...(back ? [back] : [])), el('div', { class: 'state' }, el('span', { class: 'spinner' }), 'Lädt…'));
+    // a search keeps its old results on screen while the next one loads
+    if (!query) show(head(heading, ...(back ? [back] : [])), el('div', { class: 'state' }, el('span', { class: 'spinner' }), 'Lädt…'));
     try {
       const res = await api(url);
       if (mine !== seq) return;
-      path.audioPerViewer = res.audio_per_viewer;
+      audioPerViewer = res.audio_per_viewer;
       const items = res.items || [];
+      const list = query
+        ? groupItems(items).flatMap((g) => [el('h3', { class: 'results-group' }, g.label), el('ul', {}, g.items.map(row))])
+        : [el('ul', {}, items.map(row))];
       show(head(heading, ...(back ? [back] : [])),
-        items.length ? el('ul', {}, items.map(row)) : el('div', { class: 'state muted' }, 'Hier ist nichts.'),
+        ...(items.length ? list : [el('div', { class: 'state muted' }, query ? 'Nichts gefunden. Tipp: „Serie S01E02“ findet eine Folge.' : 'Hier ist nichts.')]),
         ...(res.more ? [el('p', { class: 'muted small state' }, 'Nicht alles wird angezeigt. Nutze die Suche.')] : []));
     } catch (e) {
       if (mine !== seq) return;
@@ -117,22 +131,35 @@ export function jellyfinBrowser({ show, head, add, queued }) {
     }
   }
 
+  const folderUrl = (last) => (last ? `api/jellyfin/browse?parent=${encodeURIComponent(last.id)}` : 'api/jellyfin/browse');
+
   function browse(id, name) {
+    query = null;
     if (id) path.push({ id, title: name });
     else path = [];
-    return load(id ? `api/jellyfin/browse?parent=${encodeURIComponent(id)}` : 'api/jellyfin/browse', title());
+    return load(folderUrl(path[path.length - 1]), title());
   }
 
   function up() {
-    path.pop();
-    const last = path[path.length - 1];
-    return load(last ? `api/jellyfin/browse?parent=${encodeURIComponent(last.id)}` : 'api/jellyfin/browse', title());
+    // from a search back to the folder it searched in
+    if (query) query = null;
+    else path.pop();
+    return load(folderUrl(path[path.length - 1]), title());
   }
 
+  /** Searches inside the open folder or series, else everywhere. */
   function search(q) {
-    path = [];
-    return load(`api/jellyfin/browse?q=${encodeURIComponent(q)}`, `Jellyfin: „${q}“`);
+    query = q;
+    const last = path[path.length - 1];
+    const params = new URLSearchParams({ q });
+    if (last) params.set('parent', last.id);
+    return load(`api/jellyfin/browse?${params}`, last ? `${last.title}: „${q}“` : `Jellyfin: „${q}“`);
   }
 
-  return { browse: () => browse(null), search };
+  return {
+    browse: () => browse(null),
+    search,
+    /** The open folder again, after the search text was cleared. */
+    leaveSearch() { if (query) up(); },
+  };
 }

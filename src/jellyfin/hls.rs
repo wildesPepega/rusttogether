@@ -34,6 +34,20 @@ pub fn rewrite_playlist(body: &str, base_dir: &str, prefix: &str, token: &str, s
     out
 }
 
+/// The first URI line of a playlist (a master playlist's first variant).
+pub fn first_uri(body: &str) -> Option<&str> {
+    body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'))
+}
+
+/// Whether a media playlist only lists equal segment lengths. Jellyfin does that when it encodes (then
+/// they are right) and when it copies video without knowing its key frames (then they are a guess).
+pub fn equal_segments(body: &str) -> bool {
+    let lengths: Vec<&str> = body.lines().filter_map(|l| l.trim().strip_prefix("#EXTINF:")).map(|l| l.split(',').next().unwrap_or(l)).collect();
+    // the last segment is just what is left
+    let full = &lengths[..lengths.len().saturating_sub(1)];
+    full.windows(2).all(|w| w[0] == w[1])
+}
+
 /// Jellyfin path and query of a playlist URI, without API keys.
 pub fn upstream_path(base_dir: &str, uri: &str) -> String {
     let uri = match uri.find("://") {

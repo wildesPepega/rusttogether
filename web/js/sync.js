@@ -26,7 +26,8 @@ export function expectedPosition(pb, serverNow) {
 export function driftAction(drift) {
   const a = Math.abs(drift);
   if (a < 0.2) return { kind: 'none' };
-  if (a <= 1.0) return { kind: 'rate', rate: drift > 0 ? 0.95 : 1.05 };
+  if (a <= 0.5) return { kind: 'rate', rate: drift > 0 ? 0.95 : 1.05 };
+  if (a <= 1.0) return { kind: 'rate', rate: drift > 0 ? 0.9 : 1.1 };
   return { kind: 'seek' };
 }
 
@@ -74,7 +75,8 @@ export function decideSync({ playing, buffering, seeking, drift, rate, msSinceSe
     return { kind: 'hold' };
   }
   if (!rateOk) return { kind: 'rate', rate: 1 };
-  if (a.kind === 'rate') return rate !== 1 && Math.sign(1 - rate) === Math.sign(drift) ? { kind: 'rate', rate } : a;
+  // a running correction goes on, or gets stronger when the gap is wide
+  if (a.kind === 'rate') return Math.sign(1 - rate) === Math.sign(drift) && Math.abs(1 - rate) > Math.abs(1 - a.rate) ? { kind: 'rate', rate } : a;
   const correcting = rate !== 1 && Math.abs(drift) > 0.05 && Math.sign(drift) === (rate < 1 ? 1 : -1);
   return { kind: 'rate', rate: correcting ? rate : 1 };
 }

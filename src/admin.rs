@@ -305,6 +305,7 @@ pub(crate) async fn save_jellyfin(st: &AppState, s: JellyfinSettings) -> anyhow:
     let connected = !s.url.is_empty() && !s.key.is_empty();
     tracing::info!("Jellyfin {}", if connected { format!("eingerichtet: {}", s.url) } else { "getrennt".to_string() });
     st.live.set_jellyfin(s);
+    st.rooms.jellyfin_changed().await;
     Ok(())
 }
 

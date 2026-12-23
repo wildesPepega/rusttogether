@@ -1,6 +1,6 @@
 mod support;
 
-use rusttogether::jellyfin::{JfKind, Jellyfin};
+use rusttogether::jellyfin::{JfError, JfKind, Jellyfin};
 use support::jellyfin::*;
 
 fn client() -> Jellyfin {
@@ -82,4 +82,75 @@ async fn errors_are_german_and_never_show_key_or_address() {
     *fake.fail.lock().unwrap() = None;
     let e = client().item(&conn(&base, false), "ffffffffffffffffffffffffffffffff").await.unwrap_err().to_string();
     assert_eq!(e, "Nicht gefunden");
+}
+
+#[tokio::test]
+async fn search_lists_series_first_like_jellyfin_names_them() {
+    let (base, _fake) = fake_jellyfin().await;
+    let (found, _) = client().browse(&conn(&base, false), None, Some("test")).await.unwrap();
+    let kinds: Vec<JfKind> = found.iter().map(|e| e.kind).collect();
+    assert_eq!(kinds, vec![JfKind::Series, JfKind::Movie], "{found:?}");
+}
+
+#[tokio::test]
+async fn search_finds_an_episode_by_series_and_number() {
+    let (base, _fake) = fake_jellyfin().await;
+    let c = conn(&base, false);
+    for q in ["Testserie S01E02", "testserie s1e2", "Testserie 1x02", "testserie  S01 E02"] {
+        let (found, _) = client().browse(&c, None, Some(q)).await.unwrap();
+        let ids: Vec<&str> = found.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec![EPISODE], "{q}");
+    }
+    // a whole season
+    let (found, _) = client().browse(&c, None, Some("Testserie S1")).await.unwrap();
+    assert_eq!(found.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec![EPISODE]);
+    // no such episode
+    let (found, _) = client().browse(&c, None, Some("Testserie S01E09")).await.unwrap();
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[tokio::test]
+async fn search_inside_a_series_stays_there() {
+    let (base, _fake) = fake_jellyfin().await;
+    let (found, _) = client().browse(&conn(&base, false), Some(SERIES), Some("pilot")).await.unwrap();
+    assert_eq!(found.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), vec![EPISODE]);
+    let (found, _) = client().browse(&conn(&base, false), Some(MOVIES), Some("pilot")).await.unwrap();
+    assert!(found.is_empty());
+}
+
+#[test]
+fn jellyfin_links() {
+    use rusttogether::jellyfin::link_item;
+    let id = SERIES;
+    for url in [
+        format!("https://jf.example.de/web/#/details?id={id}&serverId=abc"),
+        format!("https://jf.example.de/web/index.html#!/details?id={id}"),
+        format!("http://192.168.1.10:8096/web/index.html#!/itemdetails.html?id={id}&context=tvshows"),
+        format!("https://jf.example.de/web/#/details?serverId=abc&id={}", id.to_uppercase()),
+        format!("  https://jf.example.de/web/#/video?id={id}  "),
+    ] {
+        assert_eq!(link_item(&url).as_deref(), Some(id), "{url}");
+    }
+    for url in [
+        "https://www.youtube.com/watch?v=dQw4w9WgXcQ".to_string(),
+        format!("https://jf.example.de/web/#/details?id={id}x"),
+        format!("ftp://jf.example.de/web/#/details?id={id}"),
+        format!("jf-{id}"),
+        "https://jf.example.de/web/#/home".to_string(),
+    ] {
+        assert_eq!(link_item(&url), None, "{url}");
+    }
+}
+
+#[tokio::test]
+async fn links_expand_to_their_videos() {
+    let (base, _fake) = fake_jellyfin().await;
+    let c = conn(&base, false);
+    let ids = |v: Vec<rusttogether::jellyfin::JfItem>| v.into_iter().map(|i| i.id).collect::<Vec<_>>();
+    assert_eq!(ids(client().videos(&c, MOVIE).await.unwrap()), vec![MOVIE]);
+    assert_eq!(ids(client().videos(&c, EPISODE).await.unwrap()), vec![EPISODE]);
+    assert_eq!(ids(client().videos(&c, SEASON).await.unwrap()), vec![EPISODE]);
+    assert_eq!(ids(client().videos(&c, SERIES).await.unwrap()), vec![EPISODE]);
+    assert_eq!(ids(client().videos(&c, COLLECTION).await.unwrap()), vec![MOVIE, EPISODE]);
+    assert!(matches!(client().videos(&c, "f00000000000000000000000000000ff").await, Err(JfError::NotFound)));
 }

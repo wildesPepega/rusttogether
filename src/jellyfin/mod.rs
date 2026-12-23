@@ -18,6 +18,11 @@ const JSON_TIMEOUT: Duration = Duration::from_secs(15);
 const RAW_TIMEOUT: Duration = Duration::from_secs(120);
 /// Browsing lists at most this many entries; the rest is reached by search.
 const BROWSE_LIMIT: usize = 300;
+/// A search lists at most this many series, movies and videos, and as many episodes.
+const SEARCH_LIMIT: usize = 100;
+/// A link to a series or collection adds at most this many videos.
+pub const LINK_LIMIT: usize = 300;
+const VIDEO_TYPES: &str = "Movie,Episode,Video,MusicVideo";
 /// Libraries without videos.
 const NO_VIDEO_LIBRARIES: &[&str] = &["music", "books", "photos", "livetv", "playlists"];
 
@@ -215,6 +220,73 @@ fn entry(it: &RawItem) -> Option<JfEntry> {
     })
 }
 
+/// A movie, episode or video with what playing it needs.
+fn video(it: &RawItem) -> Option<JfItem> {
+    if !entry(it).is_some_and(|e| e.playable) {
+        return None;
+    }
+    let source = it.media_sources.first()?;
+    let of = |k: &'static str| source.media_streams.iter().filter(move |s| s.kind == k);
+    Some(JfItem {
+        id: it.id.to_ascii_lowercase(),
+        title: title(it),
+        duration: seconds(it.run_time_ticks).unwrap_or(0.0),
+        media_source: source.id.clone(),
+        audio: of("Audio").map(track).collect(),
+        subtitles: of("Subtitle").filter(|s| s.is_text_subtitle_stream).map(track).collect(),
+    })
+}
+
+/// Search order: series, then movies, then other videos, then episodes.
+fn search_rank(k: JfKind) -> u8 {
+    match k {
+        JfKind::Series => 0,
+        JfKind::Movie => 1,
+        JfKind::Video => 2,
+        JfKind::Episode => 4,
+        _ => 3,
+    }
+}
+
+/// "Serie S01E02", "Serie s1 e2", "Serie 1x02" or "Serie S01": the series name, the season, maybe the episode.
+fn episode_query(q: &str) -> Option<(String, u32, Option<u32>)> {
+    let words: Vec<&str> = q.split_whitespace().collect();
+    for take in [1, 2] {
+        if words.len() <= take {
+            continue;
+        }
+        let tail = words[words.len() - take..].concat().to_ascii_lowercase();
+        if let Some((season, episode)) = season_episode(&tail) {
+            return Some((words[..words.len() - take].join(" "), season, episode));
+        }
+    }
+    None
+}
+
+fn season_episode(t: &str) -> Option<(u32, Option<u32>)> {
+    let num = |s: &str| -> Option<u32> { (!s.is_empty() && s.len() <= 4 && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten() };
+    if let Some(rest) = t.strip_prefix('s') {
+        return match rest.split_once('e') {
+            Some((s, e)) => Some((num(s)?, Some(num(e)?))),
+            None => Some((num(rest)?, None)),
+        };
+    }
+    let (s, e) = t.split_once('x')?;
+    Some((num(s)?, Some(num(e)?)))
+}
+
+/// The item a link from Jellyfin's web app points at (`…/web/#/details?id=…`), whatever the host.
+pub fn link_item(link: &str) -> Option<String> {
+    let u = url::Url::parse(link.trim()).ok()?;
+    if !matches!(u.scheme(), "http" | "https") {
+        return None;
+    }
+    let route = u.fragment()?.trim_start_matches(['!', '/']);
+    let (_, query) = route.split_once('?')?;
+    let id = url::form_urlencoded::parse(query.as_bytes()).find(|(k, _)| k == "id")?.1.replace('-', "");
+    valid_id(&id).then(|| id.to_ascii_lowercase())
+}
+
 fn track(s: &RawStream) -> JfTrack {
     JfTrack {
         index: s.index,
@@ -304,12 +376,7 @@ impl Jellyfin {
             ("EnableUserData", "false"),
         ];
         match (parent, query.map(str::trim).filter(|q| !q.is_empty())) {
-            (_, Some(q)) => {
-                params.extend([("searchTerm", q), ("Recursive", "true"), ("IncludeItemTypes", "Movie,Series,Episode,Video,MusicVideo")]);
-                if let Some(p) = parent {
-                    params.push(("ParentId", p));
-                }
-            }
+            (_, Some(q)) => return self.search(c, parent, q).await,
             (Some(p), None) => params.push(("ParentId", p)),
             (None, None) => return Ok((self.views(c).await?, false)),
         }
@@ -318,23 +385,91 @@ impl Jellyfin {
         Ok((list.items.iter().filter_map(entry).collect(), more))
     }
 
+    /// Names only, like Jellyfin searches: series, movies and videos first, then episodes.
+    /// "Serie S01E02" finds that episode of every series with that name.
+    async fn search(&self, c: &JellyfinConn, parent: Option<&str>, q: &str) -> Result<(Vec<JfEntry>, bool), JfError> {
+        if let Some((name, season, episode)) = episode_query(q)
+            && let Some(found) = self.episodes_by_number(c, parent, &name, season, episode).await?
+        {
+            return Ok((found, false));
+        }
+        let limit = SEARCH_LIMIT.to_string();
+        let query = |types: &'static str| {
+            let mut params = vec![("searchTerm", q), ("Recursive", "true"), ("IncludeItemTypes", types), ("Limit", limit.as_str()), ("SortBy", "SortName"), ("EnableImages", "false"), ("EnableUserData", "false")];
+            if let Some(p) = parent {
+                params.push(("ParentId", p));
+            }
+            Self::items_query(c, &params)
+        };
+        let (q_titles, q_episodes) = (query("Series,Movie,Video,MusicVideo"), query("Episode"));
+        let (titles, episodes) = tokio::join!(self.json::<RawList>(c, &q_titles), self.json::<RawList>(c, &q_episodes));
+        let (titles, episodes) = (titles?, episodes?);
+        let more = [&titles, &episodes].iter().any(|l| l.total_record_count.is_some_and(|n| n > l.items.len()));
+        let mut seen = std::collections::HashSet::new();
+        let mut found: Vec<JfEntry> = titles.items.iter().chain(&episodes.items).filter_map(entry).filter(|e| seen.insert(e.id.clone())).collect();
+        found.sort_by_key(|e| search_rank(e.kind));
+        Ok((found, more))
+    }
+
+    /// `None` when no series has that name.
+    async fn episodes_by_number(&self, c: &JellyfinConn, parent: Option<&str>, name: &str, season: u32, episode: Option<u32>) -> Result<Option<Vec<JfEntry>>, JfError> {
+        let mut params = vec![("searchTerm", name), ("Recursive", "true"), ("IncludeItemTypes", "Series"), ("Limit", "5")];
+        if let Some(p) = parent {
+            params.push(("ParentId", p));
+        }
+        let series: RawList = self.json(c, &Self::items_query(c, &params)).await?;
+        if series.items.is_empty() {
+            return Ok(None);
+        }
+        let season_s = season.to_string();
+        let limit = BROWSE_LIMIT.to_string();
+        let mut found = Vec::new();
+        for s in series.items.iter().filter(|s| valid_id(&s.id)) {
+            let params = [
+                ("ParentId", s.id.as_str()),
+                ("Recursive", "true"),
+                ("IncludeItemTypes", "Episode"),
+                ("ParentIndexNumber", season_s.as_str()),
+                ("SortBy", "ParentIndexNumber,IndexNumber"),
+                ("Limit", limit.as_str()),
+                ("EnableImages", "false"),
+                ("EnableUserData", "false"),
+            ];
+            let eps: RawList = self.json(c, &Self::items_query(c, &params)).await?;
+            found.extend(
+                eps.items
+                    .iter()
+                    .filter(|e| e.parent_index_number == Some(season) && episode.is_none_or(|n| e.index_number == Some(n)))
+                    .filter_map(entry),
+            );
+        }
+        Ok(Some(found))
+    }
+
     pub async fn item(&self, c: &JellyfinConn, item: &str) -> Result<JfItem, JfError> {
         let list: RawList = self.json(c, &Self::items_query(c, &[("Ids", item), ("Fields", "MediaSources")])).await?;
-        let it = list.items.into_iter().next().ok_or(JfError::NotFound)?;
-        let playable = entry(&it).is_some_and(|e| e.playable);
-        let source = it.media_sources.first().ok_or(JfError::NotFound)?;
-        if !playable {
-            return Err(JfError::NotFound);
+        list.items.first().and_then(video).ok_or(JfError::NotFound)
+    }
+
+    /// The videos an item stands for: itself, or the episodes of a series or season, or what a
+    /// collection or playlist holds (at most [`LINK_LIMIT`]).
+    pub async fn videos(&self, c: &JellyfinConn, item: &str) -> Result<Vec<JfItem>, JfError> {
+        let list: RawList = self.json(c, &Self::items_query(c, &[("Ids", item), ("Fields", "MediaSources")])).await?;
+        let it = list.items.first().ok_or(JfError::NotFound)?;
+        if let Some(v) = video(it) {
+            return Ok(vec![v]);
         }
-        let of = |k: &'static str| source.media_streams.iter().filter(move |s| s.kind == k);
-        Ok(JfItem {
-            id: it.id.to_ascii_lowercase(),
-            title: title(&it),
-            duration: seconds(it.run_time_ticks).unwrap_or(0.0),
-            media_source: source.id.clone(),
-            audio: of("Audio").map(track).collect(),
-            subtitles: of("Subtitle").filter(|s| s.is_text_subtitle_stream).map(track).collect(),
-        })
+        let limit = LINK_LIMIT.to_string();
+        let mut params = vec![("ParentId", item), ("Recursive", "true"), ("IncludeItemTypes", VIDEO_TYPES), ("Fields", "MediaSources"), ("Limit", limit.as_str())];
+        match it.kind.as_str() {
+            "Series" | "Season" => params.push(("SortBy", "ParentIndexNumber,IndexNumber,SortName")),
+            "BoxSet" | "Folder" | "CollectionFolder" => params.push(("SortBy", "ProductionYear,SortName")),
+            // a playlist keeps its own order
+            "Playlist" => {}
+            _ => return Err(JfError::NotFound),
+        }
+        let children: RawList = self.json(c, &Self::items_query(c, &params)).await?;
+        Ok(children.items.iter().filter_map(video).collect())
     }
 
     /// A GET passed through as it is (playlists, segments, subtitles, pictures).
