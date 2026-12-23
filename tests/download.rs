@@ -39,6 +39,9 @@ while [ $# -gt 0 ]; do
 done
 dir=$(dirname "$out")
 mkdir -p "$dir"
+# like the PyInstaller build: unpacks itself into $TMPDIR
+echo "$TMPDIR" > "{fix}/tmpdir"
+mkdir -p "$TMPDIR/_MEI1" && echo x > "$TMPDIR/_MEI1/lib.so"
 echo "RTPROG 1000 {SIZE} NA 100.0 5 395"
 {sleep_line}cp "{fix}/395.bin" "$dir/395.mp4"
 echo "RTPROG {SIZE} {SIZE} NA 100.0 0 395"
@@ -61,7 +64,7 @@ exit 0
 }
 
 fn downloads(dir: &Path, ytdlp: PathBuf) -> Arc<Downloads> {
-    let y = Ytdlp::new(YtdlpConfig { path: ytdlp, js_runtime: "node".into(), cookies: None, extra_args: vec![] });
+    let y = Ytdlp::new(YtdlpConfig { path: ytdlp, js_runtime: "node".into(), cookies: None, extra_args: vec![], tmp_dir: dir.join("tmp") });
     Downloads::new(y, "ffmpeg".into(), dir.join("downloads"), 1080, None)
 }
 
@@ -138,6 +141,15 @@ async fn cancel_removes_dir() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!dir.path().join("downloads").join(FIXTURE_ID).exists());
     assert!(d.local(&vid()).is_none());
+    assert_tmp_cleaned(dir.path());
+}
+
+/// yt-dlp ran with its own temp dir below `tmp/` (not /tmp, a small tmpfs on Pterodactyl) and that dir is gone.
+fn assert_tmp_cleaned(dir: &Path) {
+    let used = std::fs::read_to_string(dir.join("fix").join("tmpdir")).unwrap();
+    let used = Path::new(used.trim());
+    assert!(used.starts_with(dir.join("tmp")), "{}", used.display());
+    assert!(!used.exists(), "{} still exists", used.display());
 }
 
 #[tokio::test]

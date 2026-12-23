@@ -85,6 +85,9 @@ pub struct YtdlpConfig {
     pub js_runtime: String,
     pub cookies: Option<PathBuf>,
     pub extra_args: Vec<String>,
+    /// TMPDIR for yt-dlp runs (the standalone build unpacks ~85 MB per run there). Not /tmp: on Pterodactyl
+    /// that is a 100 MB tmpfs, two parallel runs overflow it.
+    pub tmp_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -280,6 +283,7 @@ impl Config {
                 js_runtime: v.string("RT_JS_RUNTIME", "deno:bin/deno"),
                 cookies: v.get("RT_YTDLP_COOKIES").map(PathBuf::from),
                 extra_args,
+                tmp_dir: PathBuf::from(v.string("RT_DATA_DIR", "data")).join("tmp"),
             },
             ffmpeg_path: PathBuf::from(v.string("RT_FFMPEG", "bin/ffmpeg")),
             data_dir: PathBuf::from(v.string("RT_DATA_DIR", "data")),

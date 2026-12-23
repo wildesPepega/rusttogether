@@ -317,6 +317,7 @@ All paths are relative to the folder the server is started in.
 | `.env` | Your configuration (optional) |
 | `bin/` | yt-dlp, deno, ffmpeg from `install-tools.sh` or the egg |
 | `data/` | `rusttogether.db` (rooms, sessions, bans, settings, the Discord app from the setup) and `secret.key`. **Back this up**; it contains secrets. |
+| `data/tmp/` | Scratch space for running yt-dlp processes (the standalone build unpacks about 85 MB per run). Each run removes its folder; leftovers are cleared on start. No need to back it up. |
 | `cache/` | Video cache and other downloaded media. Safe to delete. |
 | `logs/` | `latest.log` and packed older logs |
 

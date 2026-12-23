@@ -145,6 +145,8 @@ async fn serve(cfg: Arc<Config>) -> anyhow::Result<()> {
     }
     check_tools(&cfg);
     std::fs::create_dir_all(&cfg.data_dir)?;
+    // yt-dlp temp dirs of runs that were still going when the server last stopped
+    rusttogether::youtube::ytdlp::clean_tmp(&cfg.ytdlp.tmp_dir);
     let db = Db::open(&cfg.data_dir.join("rusttogether.db"))?;
     let now = rusttogether::util::now_unix() as i64;
     db.call(move |c| q::delete_expired_sessions(c, now)).await?;

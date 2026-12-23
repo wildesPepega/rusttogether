@@ -362,7 +362,8 @@ impl Downloads {
             vdir.join("%(format_id)s.%(ext)s").to_string_lossy().into_owned(),
             id.watch_url(),
         ]);
-        let mut child = tokio::process::Command::new(&self.ytdlp.cfg.path)
+        let (mut cmd, mut run) = self.ytdlp.command();
+        let mut child = cmd
             .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
@@ -370,6 +371,7 @@ impl Downloads {
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| format!("yt-dlp konnte nicht gestartet werden: {e}"))?;
+        run.started(&child);
         let stderr = child.stderr.take().expect("piped");
         let err_task = tokio::spawn(async move {
             let mut s = String::new();
@@ -417,6 +419,7 @@ impl Downloads {
             }
             s = child.wait() => s.map_err(|e| e.to_string())?,
         };
+        run.finished();
         let stderr = err_task.await.unwrap_or_default();
         if !status.success() {
             return Err(classify_error(&stderr).to_string());

@@ -473,6 +473,54 @@ pub fn classify_error(stderr: &str) -> YtdlpError {
     YtdlpError::Failed(short)
 }
 
+/// Removes what yt-dlp runs left in `dir` when the server itself was killed.
+pub fn clean_tmp(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for e in rd.flatten() {
+        if e.file_name().to_string_lossy().starts_with("run-") {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+}
+
+static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/**
+ * One yt-dlp process: its private TMPDIR and its process group. The standalone yt-dlp unpacks ~85 MB
+ * into TMPDIR on every start and runs the real Python process as a child; a SIGKILL to the starter
+ * leaves both behind. Dropping a run that did not finish kills the whole group, then the dir goes.
+ * Keep it alive until the child is gone: create it before the child, so it drops after it.
+ */
+pub struct YtdlpRun {
+    dir: Option<std::path::PathBuf>,
+    group: Option<i32>,
+}
+
+impl YtdlpRun {
+    pub fn started(&mut self, child: &tokio::process::Child) {
+        self.group = child.id().and_then(|p| i32::try_from(p).ok());
+    }
+
+    /// The process exited by itself (and was reaped): nothing to kill any more.
+    pub fn finished(&mut self) {
+        self.group = None;
+    }
+}
+
+impl Drop for YtdlpRun {
+    fn drop(&mut self) {
+        if let Some(g) = self.group.take().filter(|g| *g > 1) {
+            // SAFETY: plain syscall; the group was created for this child by process_group(0)
+            unsafe {
+                libc::kill(-g, libc::SIGKILL);
+            }
+        }
+        if let Some(d) = self.dir.take() {
+            let _ = std::fs::remove_dir_all(d);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Ytdlp {
     pub cfg: YtdlpConfig,
@@ -481,6 +529,26 @@ pub struct Ytdlp {
 impl Ytdlp {
     pub fn new(cfg: YtdlpConfig) -> Self {
         Ytdlp { cfg }
+    }
+
+    /// A yt-dlp command in its own process group with a private TMPDIR below `tmp_dir`.
+    pub fn command(&self) -> (tokio::process::Command, YtdlpRun) {
+        let n = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = self.cfg.tmp_dir.join(format!("run-{}-{n}", std::process::id()));
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        let mut cmd = tokio::process::Command::new(&self.cfg.path);
+        cmd.process_group(0);
+        let dir = match std::fs::create_dir_all(&dir) {
+            Ok(()) => {
+                cmd.env("TMPDIR", &dir);
+                Some(dir)
+            }
+            Err(e) => {
+                tracing::warn!("Temp-Ordner für yt-dlp nicht anlegbar ({}): {e}", dir.display());
+                None
+            }
+        };
+        (cmd, YtdlpRun { dir, group: None })
     }
 
     pub fn base_args(&self) -> Vec<String> {
@@ -494,18 +562,20 @@ impl Ytdlp {
     }
 
     async fn run_json(&self, args: Vec<String>, timeout: Duration) -> Result<String, YtdlpError> {
-        let mut cmd = tokio::process::Command::new(&self.cfg.path);
+        let (mut cmd, mut run) = self.command();
         cmd.args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
         let child = cmd.spawn().map_err(|e| YtdlpError::Failed(format!("yt-dlp konnte nicht gestartet werden: {e}")))?;
+        run.started(&child);
         let out = match tokio::time::timeout(timeout, child.wait_with_output()).await {
             Err(_) => return Err(YtdlpError::Timeout),
             Ok(Err(e)) => return Err(YtdlpError::Failed(e.to_string())),
             Ok(Ok(o)) => o,
         };
+        run.finished();
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             tracing::warn!(args = ?args, "yt-dlp failed: {}", stderr.trim());
@@ -538,11 +608,9 @@ impl Ytdlp {
 
     /// Self-update of the standalone binary; failures are only logged.
     pub async fn update(&self) {
-        let res = tokio::process::Command::new(&self.cfg.path)
-            .arg("-U")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await;
+        let (mut cmd, mut run) = self.command();
+        let res = cmd.arg("-U").stdin(std::process::Stdio::null()).output().await;
+        run.finished();
         match res {
             Ok(o) => tracing::info!("yt-dlp -U: {}", String::from_utf8_lossy(&o.stdout).trim()),
             Err(e) => tracing::warn!("yt-dlp -U fehlgeschlagen: {e}"),
@@ -560,7 +628,7 @@ mod tests {
     #[ignore]
     async fn live_resolve() {
         let path = std::env::var("RT_TEST_YTDLP").expect("RT_TEST_YTDLP");
-        let y = Ytdlp::new(YtdlpConfig { path: path.into(), js_runtime: "node".into(), cookies: None, extra_args: vec![] });
+        let y = Ytdlp::new(YtdlpConfig { path: path.into(), js_runtime: "node".into(), cookies: None, extra_args: vec![], tmp_dir: std::env::temp_dir() });
         let info = y.resolve(&VideoId::parse("jNQXAC9IVRw").unwrap(), 1080).await.unwrap();
         assert!(!info.formats.is_empty());
         assert!(info.formats.iter().any(|f| f.kind == TrackKind::Audio));
@@ -786,6 +854,60 @@ mod tests {
         assert!(parse_flat_playlist("not json", 5).is_empty());
     }
 
+    fn fake(dir: &std::path::Path, body: &str) -> Ytdlp {
+        use std::os::unix::fs::PermissionsExt;
+        let p = dir.join("yt-dlp");
+        std::fs::write(&p, format!("#!/bin/sh\necho \"$TMPDIR\" > {}/used\nmkdir -p \"$TMPDIR/_MEI1\"\n{body}\n", dir.display())).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        Ytdlp::new(YtdlpConfig { path: p, js_runtime: "node".into(), cookies: None, extra_args: vec![], tmp_dir: dir.join("tmp") })
+    }
+
+    fn used_tmp(dir: &std::path::Path) -> std::path::PathBuf {
+        std::fs::read_to_string(dir.join("used")).unwrap().trim().into()
+    }
+
+    #[tokio::test]
+    async fn each_run_gets_its_own_temp_dir_which_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let y = fake(dir.path(), "echo '{}'");
+        assert_eq!(y.run_json(vec![], Duration::from_secs(5)).await.unwrap().trim(), "{}");
+        let used = used_tmp(dir.path());
+        assert!(used.starts_with(dir.path().join("tmp")), "{}", used.display());
+        assert!(!used.exists());
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_run_leaves_no_temp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let y = fake(dir.path(), "sleep 5");
+        assert!(matches!(y.run_json(vec![], Duration::from_millis(300)).await, Err(YtdlpError::Timeout)));
+        let used = used_tmp(dir.path());
+        assert!(used.starts_with(dir.path().join("tmp")), "{}", used.display());
+        assert!(!used.exists());
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_run_takes_its_children_along() {
+        // the standalone yt-dlp is a starter process with the real Python process as its child
+        let dir = tempfile::tempdir().unwrap();
+        let y = fake(dir.path(), &format!("sleep 30 &\necho $! > {}/child\nwait", dir.path().display()));
+        assert!(matches!(y.run_json(vec![], Duration::from_millis(500)).await, Err(YtdlpError::Timeout)));
+        let child = std::fs::read_to_string(dir.path().join("child")).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let alive = std::path::Path::new(&format!("/proc/{}", child.trim())).exists()
+            && !std::fs::read_to_string(format!("/proc/{}/stat", child.trim())).unwrap_or_default().contains(") Z ");
+        assert!(!alive, "child {} still running", child.trim());
+    }
+
+    #[test]
+    fn clean_tmp_removes_leftovers_of_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path().join("tmp");
+        std::fs::create_dir_all(tmp.join("run-1/_MEI1")).unwrap();
+        clean_tmp(&tmp);
+        assert!(!tmp.join("run-1").exists());
+    }
+
     #[test]
     fn base_args_include_runtime_and_cookies() {
         let y = Ytdlp::new(YtdlpConfig {
@@ -793,6 +915,7 @@ mod tests {
             js_runtime: "node".into(),
             cookies: Some("cookies.txt".into()),
             extra_args: vec!["--foo".into()],
+            tmp_dir: "data/tmp".into(),
         });
         assert_eq!(
             y.base_args(),
