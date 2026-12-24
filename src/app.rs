@@ -1,6 +1,4 @@
-use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::{Router, routing::get};
@@ -12,7 +10,6 @@ use crate::media::download::Downloads;
 use crate::media::{AccessList, MediaManager, MediaService, Resolver, YtdlpResolver};
 use crate::room::actor::{RoomDeps, Rooms};
 use crate::sponsorblock::{SegmentSource, SponsorBlock};
-use crate::util::RateLimiter;
 use crate::tokens::{MediaTokenKey, load_or_create_key};
 use crate::youtube::ytdlp::Ytdlp;
 
@@ -26,11 +23,9 @@ pub struct AppState {
     pub cache: Arc<ChunkCache>,
     pub media: Arc<MediaManager>,
     pub rooms: Arc<Rooms>,
-    pub join_limits: Arc<Mutex<HashMap<IpAddr, RateLimiter>>>,
-    pub search_limits: Arc<Mutex<HashMap<String, RateLimiter>>>,
-    pub password_limits: Arc<Mutex<HashMap<IpAddr, RateLimiter>>>,
-    /// Join code lookups and room creation without login, per IP.
-    pub ip_limits: Arc<Mutex<HashMap<(&'static str, IpAddr), RateLimiter>>>,
+    pub limits: Arc<crate::limits::Limits>,
+    /// A room connection that says nothing for this long is dead.
+    pub ws_idle: Duration,
     pub oauth_states: Arc<crate::auth::discord::OAuthStates>,
     pub emotes: Arc<crate::emotes::Emotes>,
     pub live: Arc<crate::settings::LiveSettings>,
@@ -46,6 +41,7 @@ pub struct Overrides {
     pub media: Option<Arc<dyn MediaService>>,
     pub segments: Option<Arc<dyn SegmentSource>>,
     pub ready_timeout: Option<Duration>,
+    pub ws_idle: Option<Duration>,
 }
 
 impl AppState {
@@ -57,12 +53,14 @@ impl AppState {
         let tokens = Arc::new(load_or_create_key(cfg.secret.as_deref(), &cfg.data_dir)?);
         let cache = ChunkCache::open(cfg.cache_dir.clone(), cfg.cache_max_bytes).await?;
         let access = Arc::new(AccessList::new(Some(cache.clone())));
+        let limits = Arc::new(crate::limits::Limits::load(cfg.limits, &db).await?);
+        let ytdlp = Ytdlp::new(cfg.ytdlp.clone()).with_limits(limits.clone());
         let resolver: Arc<dyn Resolver> = match ov.resolver {
             Some(r) => r,
-            None => Arc::new(YtdlpResolver { ytdlp: Ytdlp::new(cfg.ytdlp.clone()), max_height: cfg.max_height }),
+            None => Arc::new(YtdlpResolver { ytdlp: ytdlp.clone(), max_height: cfg.max_height }),
         };
         let downloads = Downloads::new(
-            Ytdlp::new(cfg.ytdlp.clone()),
+            ytdlp,
             cfg.ffmpeg_path.clone(),
             cfg.cache_dir.join("downloads"),
             cfg.max_height,
@@ -80,6 +78,7 @@ impl AppState {
         let routed = crate::jellyfin::media::RoutedMedia { youtube: ov.media.unwrap_or_else(|| media.clone()), jellyfin: jf_media.clone() };
         let rooms = Rooms::new(RoomDeps {
             db: db.clone(),
+            limits: limits.clone(),
             live: live.clone(),
             media: Arc::new(routed),
             segments,
@@ -93,10 +92,8 @@ impl AppState {
         emotes.set_sources(emote_sources);
         let setup = Arc::new(crate::setup::Setup::load(&db).await?);
         Ok(AppState { cfg, db, http, tokens, access, cache, media, rooms, emotes, live, setup, jellyfin, jf_media,
-            join_limits: Arc::new(Mutex::new(HashMap::new())),
-            search_limits: Arc::new(Mutex::new(HashMap::new())),
-            password_limits: Arc::new(Mutex::new(HashMap::new())),
-            ip_limits: Arc::new(Mutex::new(HashMap::new())),
+            limits,
+            ws_idle: ov.ws_idle.unwrap_or(Duration::from_secs(90)),
             oauth_states: Arc::default(),
         })
     }
@@ -157,44 +154,12 @@ impl AppState {
         }
         deleted
     }
+}
 
-    /// At most 10 searches per minute and media session.
-    pub fn search_allowed(&self, sid: &str) -> bool {
-        let mut map = self.search_limits.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() > 10_000 {
-            map.clear();
-        }
-        map.entry(sid.to_string())
-            .or_insert_with(|| RateLimiter::new(10, Duration::from_secs(60)))
-            .check(std::time::Instant::now())
-    }
-
-    /// At most 10 wrong room passwords per 10 minutes and IP. `record` uses up an attempt.
-    pub fn password_attempt(&self, ip: IpAddr, record: bool) -> bool {
-        let mut map = self.password_limits.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() > 10_000 {
-            map.clear();
-        }
-        let l = map.entry(ip).or_insert_with(|| RateLimiter::new(10, Duration::from_secs(600)));
-        if record { l.check(std::time::Instant::now()) } else { l.peek(std::time::Instant::now()) }
-    }
-
-    /// Token bucket per (purpose, IP): `capacity` uses per `per`.
-    pub fn ip_allowed(&self, purpose: &'static str, ip: IpAddr, capacity: u32, per: Duration) -> bool {
-        let mut map = self.ip_limits.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() > 20_000 {
-            map.clear();
-        }
-        map.entry((purpose, ip)).or_insert_with(|| RateLimiter::new(capacity, per)).check(std::time::Instant::now())
-    }
-
-    /// At most 20 room joins per minute and IP.
-    pub fn join_allowed(&self, ip: IpAddr) -> bool {
-        let mut map = self.join_limits.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() > 10_000 {
-            map.clear();
-        }
-        map.entry(ip).or_insert_with(|| RateLimiter::new(20, Duration::from_secs(60))).check(std::time::Instant::now())
+impl AppState {
+    /// The visitor's address, as far as our own proxies vouch for it.
+    pub fn client_ip(&self, headers: &axum::http::HeaderMap, peer: std::net::SocketAddr) -> std::net::IpAddr {
+        self.cfg.trusted_proxies.client_ip(headers, peer, self.live.cloudflared())
     }
 }
 

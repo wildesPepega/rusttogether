@@ -92,12 +92,8 @@ pub fn load_or_create_key(secret: Option<&str>, data_dir: &Path) -> anyhow::Resu
     std::fs::create_dir_all(data_dir)?;
     let mut key = [0u8; 32];
     rand::fill(&mut key);
+    crate::util::make_private(&path)?;
     std::fs::write(&path, key)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
-    }
     Ok(MediaTokenKey(key))
 }
 

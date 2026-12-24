@@ -213,6 +213,26 @@ At start the console says which helper programs it uses and warns about missing 
 
 `NO_COLOR=1` turns off console colors.
 
+### Limits
+
+All limits can be changed on the admin page while the server runs. **A limit set here is fixed**: the admin page shows it locked. `0` turns a limit off, except for the last two.
+
+| Variable | Flag | Default | Meaning |
+|----------|------|---------|---------|
+| `RT_LIMIT_JOIN` | `--limit-join` | `20` | Room joins per minute and IP |
+| `RT_LIMIT_PASSWORD` | `--limit-password` | `10` | Wrong room passwords per 10 minutes and IP |
+| `RT_LIMIT_CODE` | `--limit-code` | `20` | Join code lookups per minute and IP |
+| `RT_LIMIT_GUEST_ROOMS` | `--limit-guest-rooms` | `5` | New rooms without login per hour and IP |
+| `RT_LIMIT_SEARCH` | `--limit-search` | `10` | YouTube searches per minute and guest |
+| `RT_LIMIT_ADD` | `--limit-add` | `30` | Added videos and links per minute and IP |
+| `RT_LIMIT_COMMANDS` | `--limit-commands` | `10` | Room commands (play, seek, queue) per second and guest |
+| `RT_LIMIT_CHAT` | `--limit-chat` | `5` | Chat messages per 5 seconds and guest |
+| `RT_LIMIT_REACTIONS` | `--limit-reactions` | `5` | Reactions per 3 seconds and guest |
+| `RT_LIMIT_LOOKUPS` | `--limit-lookups` | `4` | yt-dlp searches and video lookups at the same time (1 to 64) |
+| `RT_LIMIT_DOWNLOADS` | `--limit-downloads` | `2` | Video downloads at the same time (1 to 64) |
+| `RT_TRUSTED_PROXIES` | `--trusted-proxies` | `private` | Reverse proxies whose `X-Forwarded-For` counts, see [Reverse proxy](#reverse-proxy-https) |
+| `RT_CLOUDFLARED` | `--cloudflared` | `false` | The server is reached only through a [cloudflared tunnel](#reverse-proxy-https). Can be switched on the admin page; a value here is fixed. |
+
 ### Advanced (hidden from `--help`)
 
 These exist for tests and unusual setups. Normally leave them alone.
@@ -250,6 +270,10 @@ Losing the permission keeps existing rooms.
 ## Reverse proxy (HTTPS)
 
 Put a reverse proxy with HTTPS in front of the server. It must pass WebSockets (`/ws/…`). The client IP from `X-Forwarded-For` is used for rate limits only.
+
+`X-Forwarded-For` counts only when it comes from a trusted proxy, otherwise visitors could dodge the limits. Trusted by default: this machine and private networks (`private`), which fits a proxy on the same host, in Docker or in the same LAN. If your proxy reaches the server from a **public IP**, name it, else all visitors share one limit: `RT_TRUSTED_PROXIES=private,203.0.113.7` (addresses or networks such as `203.0.113.0/24`; `none` trusts nobody). Name only proxies that every request really passes through.
+
+**Cloudflare Tunnel (`cloudflared`)**: point the tunnel at `http://127.0.0.1:8080` and switch on "Server läuft hinter einem cloudflared-Tunnel" on the admin page, or set `RT_CLOUDFLARED=true`. The visitor's IP then comes from Cloudflare's `CF-Connecting-IP` header. The header counts only when `cloudflared` connects from a trusted address (see above), so the same machine, Docker and the LAN work as they are. Switch it on only if the server cannot be reached any other way: past the tunnel, for example through a second reverse proxy, visitors could send the header themselves.
 
 **Caddy**
 

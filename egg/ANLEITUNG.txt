@@ -48,7 +48,12 @@ Inhalt dieser ZIP (nur nötig, wenn der Server kein Internet hat):
 6. Verwaltung
    Der Admin erreicht über den Knopf "Admin" (oder /admin) alle Einstellungen,
    die sich ohne Neustart ändern lassen: wer Räume erstellen darf, WatchMaster,
-   7TV-Emotes, KLIPY-GIFs, Löschfristen, Name der Seite.
+   7TV-Emotes, KLIPY-GIFs, Löschfristen, Limits, Name der Seite.
+   Ein Limit, das im Panel unter Startup eine Zahl hat, gilt fest und ist unter /admin
+   gesperrt. Kommt dein Reverse-Proxy von einer öffentlichen IP, trag sie dort unter
+   "Vertrauenswürdige Proxys" ein, sonst teilen sich alle Besucher ein Limit.
+   Läuft der Server hinter einem cloudflared-Tunnel, schalte das unter /admin bei
+   "Limits" ein (oder im Panel unter "cloudflared-Tunnel").
    Admin vergessen oder neu einrichten: im laufenden Server "reset-setup" in die
    Konsole eingeben. "setup" zeigt den Einrichtungslink noch einmal.
 

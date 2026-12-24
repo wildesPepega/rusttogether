@@ -142,3 +142,35 @@ export function routeFor(url, base) {
   if (path === 'setup') return 'setup';
   return /^r\/[A-Za-z0-9_-]+$/.test(path) ? 'room' : null;
 }
+
+/** Width / height for the player box, so that the video has no bars. 16:9 until the size is known. */
+export function videoRatio(width, height) {
+  if (!(width > 0 && height > 0)) return 16 / 9;
+  return Math.min(3, Math.max(0.42, width / height));
+}
+
+/** Seconds until a failed video is tried again without a click: 5, 10, 20, 40, then every 60. */
+export function retryDelay(failures) {
+  return Math.min(60, 5 * 2 ** Math.max(0, failures - 1));
+}
+
+/**
+ * Runs `render`, which rebuilds `root`, and puts typed text, focus and cursor back into the
+ * inputs marked with data-keep.
+ */
+export function keepInputs(root, render) {
+  const kept = [...root.querySelectorAll('input[data-keep]')].map((i) => ({
+    key: i.dataset.keep, value: i.value, focus: i === document.activeElement, start: i.selectionStart, end: i.selectionEnd,
+  }));
+  render();
+  const now = new Map([...root.querySelectorAll('input[data-keep]')].map((i) => [i.dataset.keep, i]));
+  for (const k of kept) {
+    const input = now.get(k.key);
+    if (!input) continue;
+    if (!input.readOnly) input.value = k.value;
+    if (k.focus) {
+      input.focus({ preventScroll: true });
+      input.setSelectionRange(k.start, k.end);
+    }
+  }
+}

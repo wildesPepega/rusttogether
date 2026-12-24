@@ -328,6 +328,10 @@ dialog.admin-modal {
 .admin-form input { width: 100%; font-weight: 400; }
 .admin-form input[type=number] { width: 8rem; }
 .admin-form select { min-width: 0; flex: 1; font-weight: 400; }
+.limits { display: grid; gap: .7rem; }
+.admin-form label.limit { display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
+.admin-form .limit input { width: 6rem; flex: none; }
+.admin-form .limit input:disabled { opacity: .6; cursor: not-allowed; }
 .qc-box { border: var(--line-thin); border-radius: 12px; padding: .8rem 1rem; background: var(--paper); display: grid; gap: .5rem; justify-items: start; }
 .qc-box[hidden] { display: none; }
 .qc-box p { margin: 0; }
@@ -389,8 +393,8 @@ dialog.admin-modal {
 }
 .room-bar .search { width: 100%; max-width: none; margin: 0; }
 .center-row { justify-content: center; flex-wrap: wrap; }
-.main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 22px; min-height: 0; }
-.stage { overflow-y: auto; display: flex; flex-direction: column; gap: 22px; padding: 4px 8px 12px 4px; min-height: 0; }
+.main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) clamp(320px, 29vw, 390px); gap: 22px; min-height: 0; }
+.stage { container-type: size; overflow-y: auto; display: flex; flex-direction: column; gap: 22px; padding: 4px 8px 12px 4px; min-height: 0; }
 .side { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .side-col { display: flex; flex-direction: column; gap: 10px; min-height: 0; }
 .side-col > .side { flex: 1; }
@@ -492,6 +496,7 @@ dialog.admin-modal {
 .history .entry > button { grid-column: 2; justify-self: start; }
 
 .media-status { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; font-size: .85rem; margin-top: .35rem; }
+.media-slot { display: contents; }
 .media-status.error { color: var(--pin); font-weight: 600; }
 .player .media-status { justify-content: center; font-size: 1rem; max-width: 460px; color: #fff; }
 .player .media-status.error { color: #ffb3b9; }
@@ -633,16 +638,22 @@ dialog.confirm p { margin: 0 0 1.1rem; color: var(--soft); }
 /* ---------- player ---------- */
 
 .player {
-  position: relative; width: 100%; aspect-ratio: 16 / 9;
+  /* the shape of the video (--ratio, set by player.js), without the border */
+  position: relative; box-sizing: content-box; width: calc(100% - 6px); aspect-ratio: var(--ratio, 1.7778);
   background: #000; border: var(--line); border-radius: 18px; box-shadow: var(--shadow); overflow: hidden;
   color: #fff; flex: none;
 }
-/* In the room the player gives way to the rest of the column (video letterboxed) instead of making it scroll. */
-.stage > .player { flex: 0 1 auto; min-height: 220px; }
+/* In the room: as large as the column and the title below (--below, set by room.js) allow, without bars. */
+.stage { --room-h: calc(100cqh - var(--below, 100px) - 28px); }
+.stage > .player {
+  align-self: center; width: min(100% - 6px, max(200px, var(--room-h)) * var(--ratio, 1.7778));
+  /* the controls need this much: only a portrait video in a very low window gets bars */
+  min-width: 240px; max-height: max(200px, var(--room-h));
+}
 .stage > .now { flex: none; }
 .player video { width: 100%; height: 100%; display: block; background: #000; object-fit: contain; }
 .player:not(.idle) video { cursor: pointer; }
-.player.is-fullscreen { border: 0; border-radius: 0; max-height: none; box-shadow: none; }
+.stage > .player.is-fullscreen { width: 100%; height: 100%; aspect-ratio: auto; max-height: none; border: 0; border-radius: 0; box-shadow: none; }
 .player.idle { cursor: none; }
 .player-overlay {
   position: absolute; inset: 0 0 72px; display: grid; place-content: center; gap: .8rem;
@@ -787,15 +798,31 @@ dialog.confirm p { margin: 0 0 1.1rem; color: var(--soft); }
   }
 }
 
+/* a small player: phones, and portrait videos on any screen */
+@container (max-width: 600px) {
+  .time { font-size: .8rem; margin: 0; padding: 0 .2rem; }
+  .ctrl-row { gap: .12rem; }
+  .controls { padding-inline: .5rem; }
+  .pbtn { width: 35px; height: 35px; font-size: 1.1rem; }
+  .pbtn.play { width: 40px; height: 40px; }
+  .volume-wrap { position: relative; }
+  .volume { position: absolute; bottom: 100%; }
+  .volume-wrap:hover .volume, .volume-wrap:focus-within .volume, .volume:focus-visible { background: #000a; }
+}
+@container (max-width: 340px) {
+  .ctrl-row { flex-wrap: wrap; justify-content: center; }
+}
 /* ---------- small screens ---------- */
 
-@media (max-width: 980px) {
+/* also tall windows: next to a sidebar the video would be tiny */
+@media (max-width: 980px), (max-aspect-ratio: 1/1) {
   .page-room { overflow: auto; }
   .room-layout { height: auto; min-height: 100dvh; padding: 8px 8px 16px; }
   .main { grid-template-columns: minmax(0, 1fr); }
   .side { min-height: 70vh; }
-  .stage { overflow: visible; padding: 0 4px; }
-  .player, .stage > .player { max-height: none; flex: none; }
+  .stage { container-type: normal; overflow: visible; padding: 0 4px; }
+  /* the page scrolls: the video may take the screen, a portrait one leaves room for what follows */
+  .stage > .player { --room-h: calc(min(100dvh - 24px, max(75dvh, 320px)) - 6px); }
   .chat-panel { height: 65vh; }
   .room-title { display: none; }
   .room-bar { grid-template-columns: minmax(0, 1fr) auto; row-gap: .5rem; border-radius: 26px; padding: .5rem .7rem; }
@@ -806,14 +833,6 @@ dialog.confirm p { margin: 0 0 1.1rem; color: var(--soft); }
   .search { order: 5; flex-basis: 100%; max-width: none; }
   .brand .sticker { display: none; }
   h1 { font-size: 1.9rem; }
-  .time { font-size: .8rem; margin: 0; padding: 0 .2rem; }
-  .ctrl-row { gap: .12rem; }
-  .controls { padding-inline: .5rem; }
-  .pbtn { width: 35px; height: 35px; font-size: 1.1rem; }
-  .pbtn.play { width: 40px; height: 40px; }
-  .volume-wrap { position: relative; }
-  .volume { position: absolute; bottom: 100%; }
-  .volume-wrap:hover .volume, .volume-wrap:focus-within .volume, .volume:focus-visible { background: #000a; }
   .hit { grid-template-columns: 96px minmax(0, 1fr); }
   .hit .thumb { width: 96px; }
   .hit > .row { grid-column: 1 / -1; justify-content: flex-end; }

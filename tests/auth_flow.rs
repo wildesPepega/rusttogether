@@ -507,6 +507,69 @@ async fn admin_settings_apply_while_running() {
 }
 
 #[tokio::test]
+async fn admin_changes_rate_limits() {
+    let e = env(&[("RT_LIMIT_CHAT", "9")], ADMIN).await;
+    let admin = login(&e).await;
+    let patch = async |v: serde_json::Value| {
+        call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"rate_limits": v}))).await
+    };
+    let find = |v: &serde_json::Value, key: &str| {
+        v["settings"]["rate_limits"].as_array().unwrap().iter().find(|l| l["key"] == key).unwrap().clone()
+    };
+    let r = patch(json!({"code": 1})).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let v = r.json();
+    assert_eq!((&find(&v, "code")["value"], &find(&v, "code")["default"], &find(&v, "code")["fixed"]), (&json!(1), &json!(20), &json!(null)));
+    assert_eq!((&find(&v, "chat")["value"], &find(&v, "chat")["fixed"]), (&json!(9), &json!("RT_LIMIT_CHAT")));
+    // applies at once
+    assert_eq!(call(&e, "GET", "/api/code/AAAAAA", None, None, None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(call(&e, "GET", "/api/code/AAAAAA", None, None, None).await.status, StatusCode::TOO_MANY_REQUESTS);
+    // one mistake: nothing changes
+    for bad in [json!({"code": 5, "chat": 3}), json!({"code": 5, "downloads": 0}), json!({"code": 20000}), json!({"quatsch": 1}), json!({"code": -1})] {
+        assert!(patch(bad.clone()).await.status.is_client_error(), "{bad}");
+    }
+    let again = rusttogether::limits::Limits::load(e.state.cfg.limits, &e.state.db).await.unwrap();
+    assert_eq!(again.get(rusttogether::limits::Limit::Code), 1, "survives a restart");
+    // null: back to the default
+    assert_eq!(find(&patch(json!({"code": null})).await.json(), "code")["value"], 20);
+    let again = rusttogether::limits::Limits::load(e.state.cfg.limits, &e.state.db).await.unwrap();
+    assert_eq!(again.get(rusttogether::limits::Limit::Code), 20);
+}
+
+/// Join code lookup as the given visitor behind Cloudflare (the tunnel itself is 127.0.0.1).
+async fn code_from(e: &Env, visitor: &str) -> StatusCode {
+    let req = Request::builder().uri("/api/code/AAAAAA").header("cf-connecting-ip", visitor).body(Body::empty()).unwrap();
+    build_router(e.state.clone()).oneshot(req).await.unwrap().status()
+}
+
+#[tokio::test]
+async fn admin_switches_the_cloudflared_tunnel() {
+    let e = env(&[("RT_LIMIT_CODE", "1")], ADMIN).await;
+    let admin = login(&e).await;
+    assert_eq!(code_from(&e, "8.8.8.1").await, StatusCode::NOT_FOUND);
+    assert_eq!(code_from(&e, "8.8.8.2").await, StatusCode::TOO_MANY_REQUESTS, "off: the header does not count");
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"cloudflared": true}))).await;
+    let s = r.json()["settings"].clone();
+    assert_eq!((&s["cloudflared"], &s["cloudflared_fixed"]), (&json!(true), &json!(null)));
+    assert_eq!(code_from(&e, "8.8.8.1").await, StatusCode::NOT_FOUND);
+    assert_eq!(code_from(&e, "8.8.8.2").await, StatusCode::NOT_FOUND);
+    assert_eq!(code_from(&e, "8.8.8.2").await, StatusCode::TOO_MANY_REQUESTS);
+    let again = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    assert!(again.cloudflared(), "survives a restart");
+}
+
+#[tokio::test]
+async fn cloudflared_from_the_configuration_is_fixed() {
+    let e = env(&[("RT_CLOUDFLARED", "true")], ADMIN).await;
+    let admin = login(&e).await;
+    let s = call(&e, "GET", "/api/admin", Some(&admin), None, None).await.json()["settings"].clone();
+    assert_eq!((&s["cloudflared"], &s["cloudflared_fixed"]), (&json!(true), &json!("RT_CLOUDFLARED")));
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"cloudflared": false}))).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST);
+    assert!(e.state.live.cloudflared());
+}
+
+#[tokio::test]
 async fn unused_rooms_are_deleted() {
     let e = env(&[], "111").await;
     let cookie = login(&e).await;

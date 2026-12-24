@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText, guestAvatar, SearchQueue, Seen, routeFor, brandParts } from '../js/ui.js';
+import { isLink, formatViews, controlsHidden, storyboardTile, chapterAt, waitingText, guestAvatar, SearchQueue, Seen, routeFor, brandParts, videoRatio, retryDelay } from '../js/ui.js';
 
 test('isLink tells links from search words', () => {
   for (const s of ['https://youtu.be/jNQXAC9IVRw', 'youtube.com/watch?v=jNQXAC9IVRw', 'www.youtube.com/playlist?list=PL1', 'm.youtube.com/shorts/abc', 'http://example.com']) {
@@ -125,4 +125,17 @@ test('brandParts colors the last word of a custom name', () => {
   assert.deepEqual(brandParts('Kino'), ['Kino', '']);
   assert.deepEqual(brandParts('Paulas Kino Abend'), ['Paulas Kino ', 'Abend']);
   assert.deepEqual(brandParts(''), ['rust', 'together']);
+});
+
+test('videoRatio follows the video within limits', () => {
+  assert.equal(videoRatio(0, 0), 16 / 9);
+  assert.equal(videoRatio(undefined, 100), 16 / 9);
+  assert.equal(videoRatio(640, 480), 4 / 3);
+  assert.equal(videoRatio(1080, 1920), 9 / 16);
+  assert.equal(videoRatio(5000, 100), 3);
+  assert.equal(videoRatio(100, 5000), 0.42);
+});
+
+test('retryDelay backs off', () => {
+  assert.deepEqual([1, 2, 3, 4, 5, 20].map(retryDelay), [5, 10, 20, 40, 60, 60]);
 });

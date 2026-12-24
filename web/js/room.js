@@ -7,7 +7,7 @@ import { requestSignal } from './connection.js';
 import { tokenize, stackZeroWidth, completeEmote, nameColor, splitTimes } from './chat.js';
 import { buildGifPicker } from './gifs.js';
 import { footer } from './footer.js';
-import { isLink, formatViews, waitingText, guestAvatar, SearchQueue, Seen } from './ui.js';
+import { isLink, formatViews, waitingText, guestAvatar, SearchQueue, Seen, keepInputs, retryDelay } from './ui.js';
 import { jellyfinBrowser, baseVideo, isJellyfin } from './jellyfin.js';
 import { updatePage } from './update.js';
 
@@ -29,6 +29,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   /** Keys already shown, so re-renders animate only what is new. */
   const seen = { members: new Seen(), queue: new Seen(), history: new Seen() };
   const visit = new AbortController();
+  /** Listeners of the room view; it can be built again after a password or name question. */
+  let view = new AbortController();
   let syncTimer;
   let pingBurst;
   let resyncTimer;
@@ -138,6 +140,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   function teardown() {
     st.fatal = true;
     visit.abort();
+    view.abort();
     connection.socket(null);
     clearTimeout(reconnectTimer);
     clearTimeout(socketTimeout);
@@ -154,6 +157,17 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     st.player = null;
     clearInterval(st.pingTimer);
     clearTimeout(st.tokenTimer);
+  }
+
+  /** A password or name question replaces the room: the next welcome builds it again. */
+  function dropUi() {
+    if (!st.ui) return;
+    view.abort();
+    clearInterval(syncTimer);
+    clearTimeout(resyncTimer);
+    st.player?.destroy();
+    st.player = null;
+    st.ui = null;
   }
 
   function fatal(title, text) {
@@ -191,6 +205,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
 
   function nameGate(error) {
     connection.socket(null);
+    dropUi();
     const input = el('input', { name: 'name', maxlength: MAX_NAME, autocomplete: 'nickname', placeholder: 'Dein Name', required: true });
     input.value = savedName();
     const preview = el('img', { class: 'avatar big', alt: '' });
@@ -249,6 +264,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
 
   function passwordGate(error) {
     connection.socket(null);
+    dropUi();
     const input = passwordField('gate-password');
     const form = el('form', { class: 'gate' },
       el('span', { class: 'doodle' }, icon('lock')),
@@ -418,7 +434,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         return;
       case 'media':
         st.media.set(m.video, m.status);
-        renderQueue();
+        if (st.loadFailed?.video === m.video) st.loadFailed = null;
+        updateQueueStatus(m.video);
         renderNow();
         if (st.current && st.current.video === m.video) syncPlayer(true);
         return;
@@ -517,6 +534,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     st.offset = m.server_time - Date.now() / 1000;
     st.samples = [];
     st.reported = null;
+    st.loadFailed = null;
     if (!st.ui) buildUi();
     st.ui.search.resetPending();
     if (st.player) st.player.token = st.mediaToken;
@@ -629,7 +647,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     }
     input.addEventListener('focus', open);
     input.addEventListener('click', open);
-    document.addEventListener('pointerdown', (ev) => { if (!wrap.contains(ev.target)) close(); }, { signal: visit.signal });
+    document.addEventListener('pointerdown', (ev) => { if (!wrap.contains(ev.target)) close(); }, { signal: view.signal });
 
     const show = (...children) => { clear(body).append(...children); panel.classList.remove('hidden'); };
     const head = (text, ...before) => el('div', { class: 'results-head' }, ...before, el('span', {}, text), el('span', { class: 'spacer' }),
@@ -889,6 +907,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   // ---------- layout ----------
 
   function buildUi() {
+    view = new AbortController();
     const playerRoot = el('div', { class: 'player' });
     const ui = {};
     st.ui = ui;
@@ -963,6 +982,12 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         el('div', { class: 'side-col' }, el('aside', { class: 'side sheet' }, ui.tabs, ui.panels), footer({ compact: true })))),
     ui.dialog, ui.kickDialog);
     showTab('queue');
+    // the player gets the height that the title below it leaves
+    const stage = playerRoot.parentElement;
+    const now = playerRoot.nextElementSibling;
+    const fit = new ResizeObserver(() => stage.style.setProperty('--below', `${now.offsetHeight}px`));
+    fit.observe(now);
+    view.signal.addEventListener('abort', () => fit.disconnect(), { once: true });
 
     try {
       st.player = new Player(playerRoot);
@@ -1009,7 +1034,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       }
     });
     syncTimer = setInterval(() => syncPlayer(false), 500);
-    document.addEventListener('keydown', onKey, { signal: visit.signal });
+    document.addEventListener('keydown', onKey, { signal: view.signal });
     // Phones freeze background tabs: on return, check the socket, measure the clock again and catch up.
     const onVisible = () => {
       // a seek that spans hiding or freezing measures the pause, not the network
@@ -1026,8 +1051,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       st.sync.settledAt = -Infinity;
       syncPlayer(false);
     };
-    document.addEventListener('visibilitychange', onVisible, { signal: visit.signal });
-    window.addEventListener('pageshow', onVisible, { signal: visit.signal });
+    document.addEventListener('visibilitychange', onVisible, { signal: view.signal });
+    window.addEventListener('pageshow', onVisible, { signal: view.signal });
   }
 
   function renderAll() {
@@ -1072,6 +1097,36 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     return `${mb.toLocaleString('de-DE', { maximumFractionDigits: 1 })} MB/s`;
   }
 
+  /**
+   * Shows the status of a video in `slot`. Progress only moves the bar: a new button under the
+   * mouse would swallow the click.
+   */
+  function paintMedia(slot, video) {
+    const status = statusOf(video);
+    if (status.state === 'downloading' && slot.dataset.state === 'downloading') {
+      slot.querySelector('.progress-fill').style.width = `${percent(status)}%`;
+      slot.querySelector('.progress-info').textContent = progressText(status);
+      return;
+    }
+    slot.dataset.state = status.state;
+    clear(slot).append(mediaWidget(video, status) || '');
+  }
+
+  function mediaSlot(video) {
+    const slot = el('div', { class: 'media-slot', dataset: { video } });
+    paintMedia(slot, video);
+    return slot;
+  }
+
+  /** Not the whole list: that would end a running drag. */
+  function updateQueueStatus(video) {
+    for (const slot of st.ui.queueList.querySelectorAll('.media-slot')) if (slot.dataset.video === video) paintMedia(slot, video);
+  }
+
+  const percent = (status) => Math.max(0, Math.min(100, status.percent || 0));
+  const progressText = (status) => `Wird heruntergeladen: ${[`${percent(status).toFixed(0)} %`, formatSpeed(status.speed),
+    status.eta != null ? `noch ${formatTime(status.eta)}` : null].filter(Boolean).join(' · ')}`;
+
   /** Status line + buttons for a video that is not directly playable. */
   function mediaWidget(video, status) {
     switch (status.state) {
@@ -1087,14 +1142,11 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
             icon(status.state === 'failed' ? 'sync' : 'download'),
             status.state === 'failed' ? 'Erneut versuchen' : 'Herunterladen'));
       case 'downloading': {
-        const pct = Math.max(0, Math.min(100, status.percent || 0));
         const bar = el('div', { class: 'progress-fill' });
-        bar.style.width = `${pct}%`;
-        const info = [`${pct.toFixed(0)} %`, formatSpeed(status.speed), status.eta != null ? `noch ${formatTime(status.eta)}` : null]
-          .filter(Boolean).join(' · ');
+        bar.style.width = `${percent(status)}%`;
         return el('div', { class: 'media-status' },
           el('div', { class: 'progress' }, bar),
-          el('span', { class: 'small' }, `Wird heruntergeladen: ${info}`),
+          el('span', { class: 'small progress-info' }, progressText(status)),
           el('button', { class: 'small', onclick: () => send({ t: 'cancel_download', video }) }, icon('close'), 'Abbrechen'));
       }
       default:
@@ -1120,10 +1172,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       } else {
         const status = statusOf(st.current.video);
         if (playable(status)) {
-          if (st.player.overlay.dataset.kind !== 'play') st.player.showOverlay();
+          const { kind } = st.player.overlay.dataset;
+          if (kind !== 'play' && !(kind === 'failed' && st.loadFailed)) st.player.showOverlay();
         } else {
-          st.player.overlay.dataset.kind = 'status';
-          st.player.showOverlay(mediaWidget(st.current.video, status));
+          const { overlay } = st.player;
+          const slot = overlay.dataset.kind === 'status' && !overlay.classList.contains('hidden') && overlay.querySelector('.media-slot');
+          overlay.dataset.kind = 'status';
+          if (slot && slot.dataset.video === st.current.video) paintMedia(slot, st.current.video);
+          else st.player.showOverlay(mediaSlot(st.current.video));
         }
       }
     }
@@ -1139,7 +1195,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         el('div', { class: 'entry-body' },
           el('div', { class: 'entry-title', title: e.title }, e.title),
           el('div', { class: 'muted small' }, `${formatTime(e.duration)} · ${e.added_by}`),
-          mediaWidget(e.video, statusOf(e.video))),
+          mediaSlot(e.video)),
         el('div', { class: 'entry-actions' },
           el('button', { class: 'mini accent', title: 'Jetzt abspielen', 'aria-label': 'Jetzt abspielen', onclick: () => send({ t: 'play_now', entry: e.id }) }, icon('play')),
           el('button', { class: 'mini', title: 'Entfernen', 'aria-label': 'Entfernen', onclick: () => send({ t: 'remove', entry: e.id }) }, icon('close')),
@@ -1268,12 +1324,13 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   }
 
   function passwordSection() {
-    const input = el('input', { type: 'password', maxlength: 100, autocomplete: 'new-password', 'aria-label': 'Neues Passwort',
+    const input = el('input', { type: 'password', maxlength: 100, autocomplete: 'new-password', 'aria-label': 'Neues Passwort', dataset: { keep: 'password' },
       placeholder: st.room.password ? 'Neues Passwort' : 'Passwort' });
     const save = async (password) => {
       try {
         await patchRoom({ password });
-        input.value = '';
+        // the new room settings may have rebuilt the dialog already
+        for (const i of st.ui.dialog.querySelectorAll('[data-keep=password]')) i.value = '';
         toast(password ? 'Passwort gespeichert' : 'Passwort entfernt');
       } catch (e) { toast(e.message, { kind: 'error' }); }
     };
@@ -1327,6 +1384,10 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
 
   function renderSettings() {
     if (!st.ui || !st.moderator || !st.room) return;
+    keepInputs(st.ui.dialog, fillSettings);
+  }
+
+  function fillSettings() {
     const d = st.ui.dialog;
     if (!st.owner) {
       // admins in someone else's room: only the bans
@@ -1347,7 +1408,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       });
       return el('label', { class: 'check' }, cb, el('span', { class: 'swatch', dataset: { cat: c } }), CATEGORY_NAMES[c]);
     });
-    const link = el('input', { class: 'link-field', readonly: true, value: st.invite || '', 'aria-label': 'Einladungslink' });
+    const link = el('input', { class: 'link-field', readonly: true, value: st.invite || '', 'aria-label': 'Einladungslink', dataset: { keep: 'link' } });
     const wasOpen = d.open;
     clear(d).append(
       el('h2', {}, 'Raumeinstellungen'),
@@ -1484,15 +1545,17 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     } catch { /* nothing to show */ }
   }
 
-  async function ensureLoaded() {
+  async function ensureLoaded(retry) {
     const p = st.player;
     const cur = st.current;
     if (!cur) {
-      if (p.loaded || p.loadSeq) await p.unload();
+      if (!p.empty) await p.unload();
       return false;
     }
     if (p.loaded === cur.video) return true;
     if (!playable(statusOf(cur.video)) || loading) return false;
+    const failed = st.loadFailed?.video === cur.video ? st.loadFailed : null;
+    if (failed && !retry && Date.now() < failed.next) return false;
     loading = true;
     try {
       if (!st.codecs) st.codecs = await pickCodecs();
@@ -1504,6 +1567,10 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       // a fresh video: earlier catch-up seeks say nothing about this one
       st.sync.catchUps = 0;
       st.sync.pending = null;
+      if (ok) {
+        st.loadFailed = null;
+        if (p.overlay.dataset.kind === 'failed') { p.overlay.dataset.kind = ''; p.showOverlay(); }
+      }
       if (ok && st.segVideo === cur.video) p.setSegments(st.segments, cur.duration);
       if (ok) loadExtras(cur.video);
       reportState();
@@ -1511,18 +1578,23 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     } catch (err) {
       if (st.fatal) return false;
       console.warn('Laden fehlgeschlagen', err);
+      // the view was replaced, or the room went on to another video meanwhile
+      if (p !== st.player || st.current?.video !== cur.video) return false;
+      const count = (failed?.count || 0) + 1;
+      st.loadFailed = { video: cur.video, count, next: Date.now() + retryDelay(count) * 1000 };
+      p.overlay.dataset.kind = 'failed';
       p.showOverlay(el('p', {}, 'Das Video konnte nicht geladen werden.'),
-        el('button', { class: 'accent', onclick: () => syncPlayer(true) }, icon('sync'), 'Erneut versuchen'));
+        el('button', { class: 'accent', onclick: () => syncPlayer(true, false, true) }, icon('sync'), 'Erneut versuchen'));
       return false;
     } finally {
       loading = false;
     }
   }
 
-  async function syncPlayer(immediate, forceSeek) {
+  async function syncPlayer(immediate, forceSeek, retry) {
     const p = st.player;
     if (!p || !st.playback || !st.welcomed) return;
-    if (!(await ensureLoaded()) || st.fatal || !st.welcomed) return;
+    if (!(await ensureLoaded(retry)) || st.fatal || !st.welcomed || p !== st.player) return;
     const pb = st.playback;
     const v = p.video;
     const exp = expectedPosition(pb, serverNow());

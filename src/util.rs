@@ -16,6 +16,13 @@ pub fn now_unix() -> u64 {
         .as_secs()
 }
 
+/// Creates the file if needed; only the owner may read and write it.
+pub fn make_private(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let f = std::fs::OpenOptions::new().append(true).create(true).mode(0o600).open(path)?;
+    f.set_permissions(std::fs::Permissions::from_mode(0o600))
+}
+
 /// Token bucket.
 pub struct RateLimiter {
     capacity: u32,
@@ -36,6 +43,25 @@ impl RateLimiter {
             self.tokens = (self.tokens + elapsed * rate).min(self.capacity as f64);
         }
         self.last = Some(now);
+    }
+
+    /// Changes how many are allowed; what was used up stays used up.
+    pub fn set_capacity(&mut self, capacity: u32) {
+        if capacity != self.capacity {
+            self.tokens = (self.tokens + f64::from(capacity) - f64::from(self.capacity)).max(0.0);
+            self.capacity = capacity;
+        }
+    }
+
+    /// Nothing is used up: the same as a new one.
+    pub fn is_full(&mut self, now: Instant) -> bool {
+        self.refill(now);
+        self.tokens >= f64::from(self.capacity)
+    }
+
+    /// Undoes one `check`.
+    pub fn refund(&mut self) {
+        self.tokens = (self.tokens + 1.0).min(f64::from(self.capacity));
     }
 
     /// Whether a `check` would pass, without using anything up.

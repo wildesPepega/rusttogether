@@ -154,6 +154,34 @@ async fn cancel_removes_dir() {
     assert_tmp_cleaned(dir.path());
 }
 
+#[tokio::test]
+async fn only_so_many_downloads_at_once() {
+    use rusttogether::limits::{COUNT, Limit, Limits};
+    let dir = tempfile::tempdir().unwrap();
+    let limits = Arc::new(Limits::new([None; COUNT]));
+    limits.set(Limit::Downloads, 1);
+    let y = Ytdlp::new(YtdlpConfig {
+        path: fake_ytdlp(dir.path(), Some(10)),
+        js_runtime: "node".into(),
+        cookies: None,
+        extra_args: vec![],
+        tmp_dir: dir.path().join("tmp"),
+    })
+    .with_limits(limits);
+    let d = Downloads::new(y, "ffmpeg".into(), dir.path().join("downloads"), 1080, None);
+    let other = VideoId::parse("aaaaaaaaaaa").unwrap();
+    let (tx, rx) = mpsc::unbounded_channel();
+    d.start(&vid(), tx.clone()).unwrap();
+    d.start(&vid(), tx.clone()).unwrap(); // the same one: already running
+    assert_eq!(d.start(&other, tx.clone()).unwrap_err(), "Es laufen schon genug Downloads. Versuch es später nochmal.");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    d.cancel(&vid());
+    assert!(d.start(&vid(), tx.clone()).is_err(), "still cleaning up");
+    collect(rx).await;
+    d.start(&other, tx).unwrap();
+    d.cancel(&other);
+}
+
 /// yt-dlp ran with its own temp dir below `tmp/` (not /tmp, a small tmpfs on Pterodactyl) and that dir is gone.
 fn assert_tmp_cleaned(dir: &Path) {
     let used = std::fs::read_to_string(dir.join("fix").join("tmpdir")).unwrap();

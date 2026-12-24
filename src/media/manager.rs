@@ -526,7 +526,8 @@ impl MediaService for MediaManager {
             return Ok(());
         }
         if self.downloads.is_running(id) {
-            return Ok(());
+            // says so when the running one is being cancelled
+            return self.downloads.start(id, tokio::sync::mpsc::unbounded_channel().0);
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         self.downloads.start(id, tx)?;

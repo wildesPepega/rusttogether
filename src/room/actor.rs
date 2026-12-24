@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
@@ -11,6 +11,7 @@ use super::protocol::{BanInfo, ChatLine, Gif, ClientMsg, HistoryItem, MediaEntry
 use crate::config::Config;
 use crate::db::{BanRow, Db, RoomRow, StoredEntry, q};
 use crate::media::{AccessList, MediaService, MediaStatus, VideoMeta};
+use crate::limits::{Limit, Limits};
 use crate::names::{dedupe_name, validate_name};
 use crate::sponsorblock::{ALL_CATEGORIES, Segment, SegmentSource, filter_for_room};
 use crate::tokens::{MediaClaims, MediaTokenKey, random_token};
@@ -43,6 +44,7 @@ const END_GRACE: f64 = 1.0;
 
 pub struct RoomDeps {
     pub db: Db,
+    pub limits: Arc<Limits>,
     /// Who is admin now (for Jellyfin videos).
     pub live: Arc<crate::settings::LiveSettings>,
     pub media: Arc<dyn MediaService>,
@@ -214,12 +216,21 @@ struct Member {
     state: MemberState,
     ready_for: Option<VideoId>,
     out: mpsc::Sender<ServerMsg>,
-    cmd_limit: RateLimiter,
-    chat_limit: RateLimiter,
-    react_limit: RateLimiter,
+    ip: IpAddr,
+    cmd_limit: Option<RateLimiter>,
+    chat_limit: Option<RateLimiter>,
+    react_limit: Option<RateLimiter>,
+    /// Its messages piled up and one got lost: it has to connect again to see the right state.
+    lagging: AtomicBool,
 }
 
 impl Member {
+    fn send(&self, msg: ServerMsg) {
+        if let Err(mpsc::error::TrySendError::Full(_)) = self.out.try_send(msg) {
+            self.lagging.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn info(&self, has_video: bool) -> MemberInfo {
         MemberInfo {
             id: self.id,
@@ -378,19 +389,19 @@ impl Actor {
     fn send_bans(&self) {
         let bans = self.ban_list();
         for m in self.members.values().filter(|m| m.owner || m.admin) {
-            let _ = m.out.try_send(ServerMsg::Bans { bans: bans.clone() });
+            m.send(ServerMsg::Bans { bans: bans.clone() });
         }
     }
 
     fn send_to(&self, id: u64, msg: ServerMsg) {
         if let Some(m) = self.members.get(&id) {
-            let _ = m.out.try_send(msg);
+            m.send(msg);
         }
     }
 
     fn broadcast(&self, msg: ServerMsg) {
         for m in self.members.values() {
-            let _ = m.out.try_send(msg.clone());
+            m.send(msg.clone());
         }
     }
 
@@ -699,6 +710,10 @@ impl Actor {
     }
 
     async fn tick(&mut self) {
+        while let Some(id) = self.members.values().find(|m| m.lagging.load(Ordering::Relaxed)).map(|m| m.id) {
+            tracing::debug!("[{}] {} kommt nicht mehr mit und wird neu verbunden", self.row.name, self.name_of(id));
+            self.leave(id).await;
+        }
         let now = now_secs();
         if self.pb.playing && self.pb.video.is_some() {
             let pos = self.pb.position_at(now);
@@ -778,7 +793,7 @@ impl Actor {
                     self.broadcast(ServerMsg::Room { room: self.room_info() });
                     if code_changed {
                         for m in self.members.values().filter(|m| m.owner || m.admin) {
-                            let _ = m.out.try_send(ServerMsg::JoinCode { code: self.row.join_code.clone() });
+                            m.send(ServerMsg::JoinCode { code: self.row.join_code.clone() });
                         }
                     }
                 }
@@ -795,7 +810,7 @@ impl Actor {
             }
             Cmd::Delete => {
                 for m in self.members.values() {
-                    let _ = m.out.try_send(ServerMsg::Deleted);
+                    m.send(ServerMsg::Deleted);
                     self.deps.access.revoke(&m.sid, m.exp);
                 }
                 self.members.clear();
@@ -848,9 +863,11 @@ impl Actor {
             state: MemberState::Loading,
             ready_for: None,
             out,
-            cmd_limit: RateLimiter::new(10, Duration::from_secs(1)),
-            chat_limit: RateLimiter::new(5, Duration::from_secs(5)),
-            react_limit: RateLimiter::new(5, Duration::from_secs(3)),
+            ip: info.ip,
+            cmd_limit: None,
+            chat_limit: None,
+            react_limit: None,
+            lagging: AtomicBool::new(false),
         };
         self.members.insert(id, member);
         self.online.store(self.members.len(), Ordering::SeqCst);
@@ -881,7 +898,7 @@ impl Actor {
         self.send_to(id, welcome);
         self.send_jellyfin(id);
         for m in self.members.values().filter(|m| m.id != id) {
-            let _ = m.out.try_send(ServerMsg::Members { members: self.members_info() });
+            m.send(ServerMsg::Members { members: self.members_info() });
         }
         self.system(format!("{name} ist beigetreten"));
         Ok(id)
@@ -961,11 +978,15 @@ impl Actor {
                 | ClientMsg::Hello { .. }
         );
         if is_control {
-            let ok = self.members.get_mut(&id).is_some_and(|m| m.cmd_limit.check(Instant::now()));
+            let ok = self.members.get_mut(&id).is_some_and(|m| self.deps.limits.allow_own(Limit::Commands, &mut m.cmd_limit));
             if !ok {
                 self.error(id, "Zu viele Befehle");
                 return;
             }
+        }
+        if matches!(msg, ClientMsg::Add { .. }) && !self.members.get(&id).is_some_and(|m| self.deps.limits.allow(Limit::Add, m.ip)) {
+            self.error(id, "Zu viele neue Videos – warte kurz");
+            return;
         }
         let name = self.name_of(id);
         match msg {
@@ -1116,7 +1137,7 @@ impl Actor {
                 // clients only draw names they know as emotes, so the server checks the shape only
                 let valid = !emote.is_empty() && emote.chars().count() <= 100 && !emote.chars().any(|c| c.is_whitespace() || c.is_control());
                 // too fast: dropped without a message, nobody needs an error toast for this
-                if valid && self.members.get_mut(&id).is_some_and(|m| m.react_limit.check(Instant::now())) {
+                if valid && self.members.get_mut(&id).is_some_and(|m| self.deps.limits.allow_own(Limit::Reactions, &mut m.react_limit)) {
                     self.broadcast(ServerMsg::Reaction { from: name, emote });
                 }
             }
@@ -1130,7 +1151,7 @@ impl Actor {
                     return;
                 }
                 let Some(member) = self.members.get_mut(&id) else { return };
-                if !member.chat_limit.check(Instant::now()) {
+                if !self.deps.limits.allow_own(Limit::Chat, &mut member.chat_limit) {
                     self.error(id, "Nicht so schnell!");
                     return;
                 }
@@ -1143,7 +1164,7 @@ impl Actor {
                     return;
                 };
                 let Some(member) = self.members.get_mut(&id) else { return };
-                if !member.chat_limit.check(Instant::now()) {
+                if !self.deps.limits.allow_own(Limit::Chat, &mut member.chat_limit) {
                     self.error(id, "Nicht so schnell!");
                     return;
                 }
@@ -1202,7 +1223,7 @@ impl Actor {
                 }
                 let Some(target) = self.members.remove(&member) else { return };
                 let reason = clean_reason(&reason);
-                let _ = target.out.try_send(ServerMsg::Kicked { reason: (!reason.is_empty()).then(|| reason.clone()), banned: ban });
+                target.send(ServerMsg::Kicked { reason: (!reason.is_empty()).then(|| reason.clone()), banned: ban });
                 self.deps.access.revoke(&target.sid, target.exp);
                 self.online.store(self.members.len(), Ordering::SeqCst);
                 if ban {

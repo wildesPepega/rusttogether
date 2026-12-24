@@ -145,7 +145,7 @@ function cleanup({ settings, limits, rooms }) {
 export const CREATION = [
   ['watchmasters', 'Nur WatchMaster', 'Nur freigeschaltete Discord-Konten: unter Admin eingetragen, per RT_ALLOWED_USER_IDS oder Discord-Rolle.'],
   ['discord', 'Alle mit Discord-Login', 'Jedes Discord-Konto kann nach dem Login Räume erstellen.'],
-  ['everyone', 'Alle, auch ohne Login', 'Räume gehören dann dem Browser. Höchstens 10 pro Browser und 5 pro Stunde und IP.'],
+  ['everyone', 'Alle, auch ohne Login', 'Räume gehören dann dem Browser, höchstens 10 pro Browser. Wie viele pro Stunde neu dazukommen, begrenzt der Server.'],
 ];
 
 function rooms({ settings }) {
@@ -165,6 +165,63 @@ function rooms({ settings }) {
     }
   });
   return card('green', 'door', 'Wer darf Räume erstellen?', form);
+}
+
+function rateLimits({ settings }) {
+  const body = el('div', { class: 'limits' });
+  const save = el('button', { class: 'primary', type: 'submit' }, icon('check'), 'Speichern');
+  const reset = el('button', { type: 'button', class: 'ghost' }, icon('undo'), 'Standardwerte');
+  const form = el('form', { class: 'admin-form' }, body, el('div', { class: 'row' }, save, reset));
+  const render = () => {
+    clear(body).append(...settings.rate_limits.map((l) => el('label', { class: 'limit' },
+      el('span', {}, l.title, el('small', { class: 'muted block' }, l.fixed
+        ? [icon('lock'), ` ${l.unit} · festgelegt durch ${l.fixed}`]
+        : `${l.unit} · Standard ${l.default}`)),
+      el('input', { type: 'number', name: l.key, required: true, min: l.min, max: l.max, step: 1, value: l.value, disabled: !!l.fixed }))));
+    reset.disabled = settings.rate_limits.every((l) => l.fixed || l.value === l.default);
+  };
+  render();
+  const send = async (changes, message) => {
+    save.disabled = true;
+    try {
+      settings = (await api('api/admin/settings', { method: 'PATCH', body: { rate_limits: changes } })).settings;
+      render();
+      toast(message);
+    } catch (e) { toast(e.message, { kind: 'error' }); }
+    finally { save.disabled = false; }
+  };
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const changes = {};
+    for (const l of settings.rate_limits) {
+      const value = form.elements[l.key].valueAsNumber;
+      // the default is not stored, so a later version may change it
+      if (!l.fixed && value !== l.value) changes[l.key] = value === l.default ? null : value;
+    }
+    if (!Object.keys(changes).length) return toast('Keine Änderungen');
+    send(changes, 'Limits gespeichert');
+  });
+  const tunnel = el('input', { type: 'checkbox', checked: settings.cloudflared, disabled: !!settings.cloudflared_fixed });
+  tunnel.addEventListener('change', async () => {
+    tunnel.disabled = true;
+    try {
+      await api('api/admin/settings', { method: 'PATCH', body: { cloudflared: tunnel.checked } });
+      toast(tunnel.checked ? 'cloudflared-Tunnel an' : 'cloudflared-Tunnel aus');
+    } catch (e) {
+      tunnel.checked = !tunnel.checked;
+      toast(e.message, { kind: 'error' });
+    } finally { tunnel.disabled = false; }
+  });
+  reset.addEventListener('click', () => send(
+    Object.fromEntries(settings.rate_limits.filter((l) => !l.fixed).map((l) => [l.key, null])), 'Standardwerte gesetzt'));
+  return card('mint', 'shield', 'Limits',
+    el('p', {}, 'Schützen den Server vor Überlastung und dem Ausprobieren von Passwörtern. Änderungen gelten sofort.'),
+    el('label', { class: 'check top' }, tunnel, el('span', {}, 'Server läuft hinter einem cloudflared-Tunnel',
+      el('small', { class: 'muted block' }, settings.cloudflared_fixed ? [icon('lock'), ` Festgelegt durch ${settings.cloudflared_fixed}`]
+        : 'Erkennt Besucher an der IP, die Cloudflare meldet. Nur einschalten, wenn der Server ausschließlich über den Tunnel erreichbar ist. Sonst lassen sich die Limits umgehen.'))),
+    form,
+    el('p', { class: 'small muted' }, '0 schaltet ein Limit aus, außer bei „gleichzeitig“. '
+      + 'Umgebungsvariablen, .env oder Startargumente legen ein Limit fest. Dann ist es hier gesperrt.'));
 }
 
 function gifs({ settings }) {
@@ -376,7 +433,7 @@ function emotes(data) {
 async function fill(container, read = api) {
   try {
     const data = await read('api/admin');
-    clear(container).append(watchmasters(data), rooms(data), cleanup(data), siteName(data), jellyfin(data), emotes(data), gifs(data));
+    clear(container).append(watchmasters(data), rooms(data), cleanup(data), rateLimits(data), siteName(data), jellyfin(data), emotes(data), gifs(data));
   } catch (e) {
     clear(container).append(el('p', { class: 'error center' }, e.message));
   }

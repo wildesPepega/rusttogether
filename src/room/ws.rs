@@ -13,23 +13,13 @@ use tokio::sync::mpsc;
 use super::actor::{CLOSED, JoinInfo};
 use super::protocol::{ClientMsg, ServerMsg};
 use crate::app::AppState;
+use crate::limits::Limit;
 use crate::db::{RoomRow, q};
 use crate::names::{shorten_name, validate_name};
 use crate::util::now_secs;
 
 pub fn routes() -> Router<AppState> {
     Router::new().route("/ws/{token}", get(ws_handler))
-}
-
-/// First X-Forwarded-For / X-Real-IP entry (the app usually runs behind a reverse proxy), else the peer.
-pub fn client_ip(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
-    let fwd = headers
-        .get("x-forwarded-for")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .and_then(|v| v.trim().parse().ok());
-    let real = headers.get("x-real-ip").and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse().ok());
-    fwd.or(real).unwrap_or(peer.ip())
 }
 
 /// Logged-in Discord identity for a WebSocket request: (user id, display name, avatar hash).
@@ -50,8 +40,8 @@ async fn ws_handler(
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
-    let ip = client_ip(&headers, peer);
-    if !st.join_allowed(ip) {
+    let ip = st.client_ip(&headers, peer);
+    if !st.limits.allow(Limit::Join, ip) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
     }
     // Cookies only count when the page itself is ours (no cross-site WebSocket hijacking).
@@ -112,13 +102,14 @@ async fn run_socket(
         let Some(pw) = password.filter(|p| crate::password::valid(p)) else {
             return send_and_close(socket, ServerMsg::PasswordRequired { wrong: false }).await;
         };
-        if !st.password_attempt(ip, false) {
+        // counted before the slow check, so that parallel tries cannot slip through
+        if !st.limits.allow(Limit::Password, ip) {
             return send_and_close(socket, ServerMsg::Error { message: TOO_MANY_PASSWORDS.into() }).await;
         }
         if !crate::password::verify(hash, pw).await {
-            st.password_attempt(ip, true);
             return send_and_close(socket, ServerMsg::PasswordRequired { wrong: true }).await;
         }
+        st.limits.refund(Limit::Password, ip);
     }
     let (name, discord_info) = match discord {
         Some((uid, dname, avatar)) => (shorten_name(&dname).unwrap_or_else(|_| "Discord-Nutzer".into()), Some((uid, avatar))),
@@ -148,14 +139,45 @@ async fn run_socket(
         return send_and_close(socket, ServerMsg::Error { message: CLOSED.into() }).await;
     };
 
+    // The room holds the only sender: when it lets go of this member, the connection ends.
+    let pong = out_tx.downgrade();
+    drop(out_tx);
+    let reply = |msg: ServerMsg| {
+        if let Some(tx) = pong.upgrade() {
+            let _ = tx.try_send(msg);
+        }
+    };
+    let idle = st.ws_idle;
     let (mut sink, mut stream) = socket.split();
     let mut writer = tokio::spawn(async move {
-        while let Some(msg) = out_rx.recv().await {
+        // browsers answer pings by themselves, also in a background tab
+        let mut ping = tokio::time::interval(idle / 3);
+        loop {
+            let msg = tokio::select! {
+                msg = out_rx.recv() => msg,
+                _ = ping.tick() => {
+                    match tokio::time::timeout(idle, sink.send(Message::Ping(Default::default()))).await {
+                        Ok(Ok(())) => continue,
+                        _ => break,
+                    }
+                }
+            };
+            let Some(msg) = msg else {
+                let _ = tokio::time::timeout(idle, sink.send(Message::Close(None))).await;
+                break;
+            };
             let last = matches!(msg, ServerMsg::Kicked { .. } | ServerMsg::Deleted);
             let Ok(json) = serde_json::to_string(&msg) else { continue };
-            if let Err(e) = sink.send(Message::Text(json.into())).await {
-                tracing::debug!("WebSocket: Senden fehlgeschlagen: {e}");
-                break;
+            match tokio::time::timeout(idle, sink.send(Message::Text(json.into()))).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::debug!("WebSocket: Senden fehlgeschlagen: {e}");
+                    break;
+                }
+                Err(_) => {
+                    tracing::debug!("WebSocket: Der Browser nimmt nichts mehr an");
+                    break;
+                }
             }
             if last {
                 let _ = sink.send(Message::Close(None)).await;
@@ -166,14 +188,14 @@ async fn run_socket(
     loop {
         tokio::select! {
             _ = &mut writer => break,
-            msg = stream.next() => match msg {
+            msg = tokio::time::timeout(idle, stream.next()) => match msg.unwrap_or(None) {
                 Some(Ok(Message::Text(t))) => match serde_json::from_str::<ClientMsg>(t.as_str()) {
                     Ok(ClientMsg::Ping { c }) => {
-                        let _ = out_tx.try_send(ServerMsg::Pong { c, s: now_secs() });
+                        reply(ServerMsg::Pong { c, s: now_secs() });
                     }
                     Ok(m) => handle.send(member, m).await,
                     Err(_) => {
-                        let _ = out_tx.try_send(ServerMsg::Error { message: "Ungültige Nachricht".into() });
+                        reply(ServerMsg::Error { message: "Ungültige Nachricht".into() });
                     }
                 },
                 Some(Ok(Message::Close(f))) => {

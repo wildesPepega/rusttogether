@@ -8,6 +8,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use super::cache::ChunkCache;
 use super::probe::{IndexInfo, probe_with};
+use crate::limits::Limit;
 use crate::youtube::VideoId;
 use crate::youtube::ytdlp::{PROGRESS_TEMPLATE, StreamFormat, TrackKind, Ytdlp, audio_family, classify_error, parse_progress_line, video_family};
 
@@ -234,7 +235,8 @@ pub struct Downloads {
     dir: PathBuf,
     max_height: u32,
     cache: Option<Arc<ChunkCache>>,
-    running: Mutex<HashMap<VideoId, oneshot::Sender<()>>>,
+    /// `None` while a cancelled download still cleans up.
+    running: Mutex<HashMap<VideoId, Option<oneshot::Sender<()>>>>,
     done: Mutex<HashMap<VideoId, LocalVideo>>,
 }
 
@@ -308,11 +310,17 @@ impl Downloads {
         }
         let cancel_rx = {
             let mut running = lock(&self.running);
-            if running.contains_key(id) {
-                return Ok(());
+            match running.get(id) {
+                Some(Some(_)) => return Ok(()),
+                Some(None) => return Err("Der Download wird gerade abgebrochen. Versuch es gleich nochmal.".into()),
+                None => {}
+            }
+            let max = self.ytdlp.limits.as_ref().map_or(usize::MAX, |l| l.get(Limit::Downloads) as usize);
+            if running.len() >= max {
+                return Err("Es laufen schon genug Downloads. Versuch es später nochmal.".into());
             }
             let (tx, rx) = oneshot::channel();
-            running.insert(id.clone(), tx);
+            running.insert(id.clone(), Some(tx));
             rx
         };
         let me = self.clone();
@@ -320,13 +328,16 @@ impl Downloads {
         tokio::spawn(async move {
             let vdir = me.dir.join(vid.as_str());
             let res = me.run(&vid, &vdir, &on, cancel_rx).await;
+            if res.is_err() {
+                let _ = tokio::fs::remove_dir_all(&vdir).await;
+            }
+            // only now may the same video start again in this folder
             lock(&me.running).remove(&vid);
             match res {
                 Ok(v) => {
                     let _ = on.send(DownloadEvent::Done(v.tracks));
                 }
                 Err(e) => {
-                    let _ = tokio::fs::remove_dir_all(&vdir).await;
                     let _ = on.send(DownloadEvent::Failed(e));
                 }
             }
@@ -335,7 +346,7 @@ impl Downloads {
     }
 
     pub fn cancel(&self, id: &VideoId) {
-        if let Some(tx) = lock(&self.running).remove(id) {
+        if let Some(tx) = lock(&self.running).get_mut(id).and_then(Option::take) {
             let _ = tx.send(());
         }
     }

@@ -51,6 +51,19 @@ pub const OPTIONS: &[ConfOption] = &[
     opt("RT_LOG_KEEP_DAYS", "log-keep-days", "DAYS", "Log-Archive löschen nach so vielen Tagen, 0 = nie (Standard 14)"),
     opt("RT_LOG_CHAT", "log-chat", "BOOL", "Chatnachrichten ins Log schreiben (Standard true)"),
     opt("RT_AUTO_UPDATE", "auto-update", "BOOL", "Beim Start neue Version von GitHub installieren (Standard: unter Pterodactyl true, sonst false)"),
+    opt("RT_TRUSTED_PROXIES", "trusted-proxies", "LIST", "Reverse-Proxys, denen X-Forwarded-For geglaubt wird: private, none, IPs oder Netze (Standard private)"),
+    opt("RT_CLOUDFLARED", "cloudflared", "BOOL", "Der Server ist nur über einen cloudflared-Tunnel erreichbar: Besucher-IP von Cloudflare nehmen (Standard false; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_JOIN", "limit-join", "N", "Raumbeitritte pro Minute und IP, 0 = aus (Standard 20; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_PASSWORD", "limit-password", "N", "Falsche Raumpasswörter pro 10 Minuten und IP, 0 = aus (Standard 10; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_CODE", "limit-code", "N", "Joincode-Eingaben pro Minute und IP, 0 = aus (Standard 20; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_GUEST_ROOMS", "limit-guest-rooms", "N", "Neue Räume ohne Login pro Stunde und IP, 0 = aus (Standard 5; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_SEARCH", "limit-search", "N", "YouTube-Suchen pro Minute und Gast, 0 = aus (Standard 10; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_ADD", "limit-add", "N", "Eingereihte Videos und Links pro Minute und IP, 0 = aus (Standard 30; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_COMMANDS", "limit-commands", "N", "Befehle im Raum pro Sekunde und Gast, 0 = aus (Standard 10; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_CHAT", "limit-chat", "N", "Chatnachrichten pro 5 Sekunden und Gast, 0 = aus (Standard 5; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_REACTIONS", "limit-reactions", "N", "Reaktionen pro 3 Sekunden und Gast, 0 = aus (Standard 5; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_LOOKUPS", "limit-lookups", "N", "Gleichzeitige yt-dlp-Abfragen, 1 bis 64 (Standard 4; gesetzt = unter /admin gesperrt)"),
+    opt("RT_LIMIT_DOWNLOADS", "limit-downloads", "N", "Gleichzeitige Video-Downloads, 1 bis 64 (Standard 2; gesetzt = unter /admin gesperrt)"),
     opt("RUST_LOG", "log-level", "FILTER", "Ausführlichkeit: error, warn, info, debug (Standard info)"),
     hidden("RT_DISCORD_API_BASE", "discord-api-base", "URL", "Discord-API (Standard https://discord.com/api/v10)"),
     hidden("RT_DISCORD_AUTHORIZE_URL", "discord-authorize-url", "URL", "Discord-Anmeldeseite (Standard https://discord.com/oauth2/authorize)"),
@@ -128,6 +141,11 @@ pub struct Config {
     pub emotes: EmoteConfig,
     /// Rooms nobody joined for this many days are deleted (0 = keep); the admin page can change it.
     pub room_idle_days: u64,
+    /// Rate limits set here are fixed, in the order of `limits::DEFS`.
+    pub limits: [Option<u32>; crate::limits::COUNT],
+    pub trusted_proxies: crate::proxy::TrustedProxies,
+    /// Behind a cloudflared tunnel; `None`: the admin page decides.
+    pub cloudflared: Option<bool>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -266,6 +284,15 @@ impl Config {
             return Err(ConfigError::Invalid("RT_7TV_EMOTE_SETS", format!("„{bad}“ ist keine 7TV-Emote-Set-ID")));
         }
         let ttl_minutes: u64 = v.parse("RT_CACHE_TTL_MINUTES", 60)?;
+        let mut limits = [None; crate::limits::COUNT];
+        for (slot, d) in limits.iter_mut().zip(&crate::limits::DEFS) {
+            *slot = v.opt(d.var)?;
+            if slot.is_some_and(|n| !d.valid(n)) {
+                return Err(ConfigError::Invalid(d.var, format!("muss zwischen {} und {} liegen", d.min, d.max)));
+            }
+        }
+        let trusted_proxies = crate::proxy::TrustedProxies::parse(&v.list("RT_TRUSTED_PROXIES", "private"))
+            .map_err(|bad| ConfigError::Invalid("RT_TRUSTED_PROXIES", format!("„{bad}“ ist weder private noch none noch eine IP oder ein Netz")))?;
 
         Ok(Config {
             bind,
@@ -311,6 +338,9 @@ impl Config {
                 cdn_base: v.string("RT_7TV_CDN", "https://cdn.7tv.app").trim_end_matches('/').to_string(),
             },
             room_idle_days: v.parse("RT_ROOM_IDLE_DAYS", 30)?,
+            limits,
+            trusted_proxies,
+            cloudflared: v.get("RT_CLOUDFLARED").map(|_| v.flag("RT_CLOUDFLARED", false)).transpose()?,
         })
     }
 
@@ -620,6 +650,21 @@ mod tests {
         assert_eq!(c.emotes.sets, vec!["01ABC", "01DEF"]);
         assert_eq!(c.room_idle_days, 0);
         assert!(Config::from_vars(&vars(&[("RT_PUBLIC_URL", "https://w.example"), ("RT_7TV_EMOTE_SETS", "../x")]), None).is_err());
+    }
+
+    #[test]
+    fn rate_limits_and_proxies() {
+        let c = Config::from_vars(&vars(&[]), None).unwrap();
+        assert!(c.limits.iter().all(Option::is_none));
+        assert_eq!(c.cloudflared, None);
+        let c = Config::from_vars(&vars(&[("RT_CLOUDFLARED", "false")]), None).unwrap();
+        assert_eq!(c.cloudflared, Some(false));
+        let c = Config::from_vars(&vars(&[("RT_LIMIT_CHAT", "0"), ("RT_LIMIT_DOWNLOADS", "3")]), None).unwrap();
+        assert_eq!(c.limits[crate::limits::Limit::Chat as usize], Some(0));
+        assert_eq!(c.limits[crate::limits::Limit::Downloads as usize], Some(3));
+        for (k, v) in [("RT_LIMIT_DOWNLOADS", "0"), ("RT_LIMIT_JOIN", "-1"), ("RT_LIMIT_JOIN", "10001"), ("RT_TRUSTED_PROXIES", "private,nix")] {
+            assert!(Config::from_vars(&vars(&[(k, v)]), None).is_err(), "{k}={v}");
+        }
     }
 
     #[test]

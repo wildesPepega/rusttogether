@@ -104,6 +104,34 @@ VARIABLES = [
         "14", "required|integer|min:0|max:3650"),
 ]
 
+LIMITS = [
+    ("JOIN", "Raumbeitritte", "pro Minute und IP", 20),
+    ("PASSWORD", "Falsche Raumpasswörter", "pro 10 Minuten und IP", 10),
+    ("CODE", "Joincode-Eingaben", "pro Minute und IP", 20),
+    ("GUEST_ROOMS", "Neue Räume ohne Login", "pro Stunde und IP", 5),
+    ("SEARCH", "YouTube-Suchen", "pro Minute und Gast", 10),
+    ("ADD", "Videos und Links einreihen", "pro Minute und IP", 30),
+    ("COMMANDS", "Befehle im Raum", "pro Sekunde und Gast", 10),
+    ("CHAT", "Chatnachrichten", "pro 5 Sekunden und Gast", 5),
+    ("REACTIONS", "Reaktionen", "pro 3 Sekunden und Gast", 5),
+    ("LOOKUPS", "yt-dlp-Abfragen", "gleichzeitig", 4),
+    ("DOWNLOADS", "Video-Downloads", "gleichzeitig", 2),
+]
+for key, title, unit, default in LIMITS:
+    low, high = (1, 64) if unit == "gleichzeitig" else (0, 10000)
+    VARIABLES.append(var(f"Limit: {title}", f"RT_LIMIT_{key}",
+        f"Optional: {title} {unit}, {low} bis {high}{'' if low else ' (0 = aus)'}. Leer lassen: einstellbar unter /admin "
+        f"(Standard {default}). Eine Zahl hier gilt fest und ist dort gesperrt.",
+        "", f"nullable|integer|min:{low}|max:{high}"))
+VARIABLES.append(var("Vertrauenswürdige Proxys", "RT_TRUSTED_PROXIES",
+    "Reverse-Proxys, deren X-Forwarded-For für die Limits zählt: private (dieser Rechner und private Netze), none, "
+    "IPs oder Netze, durch Komma getrennt. Kommt dein Proxy von einer öffentlichen IP, trag sie hier ein: private,203.0.113.7",
+    "private", "nullable|string|max:1000"))
+VARIABLES.append(var("cloudflared-Tunnel", "RT_CLOUDFLARED",
+    "Optional: true, wenn der Server nur über einen cloudflared-Tunnel erreichbar ist. Die Besucher-IP für die Limits "
+    "kommt dann von Cloudflare. Leer lassen: einstellbar unter /admin. Ein Wert hier gilt fest und ist dort gesperrt.",
+    "", "nullable|in:true,false"))
+
 egg = {
     "_comment": "DO NOT EDIT: FILE GENERATED AUTOMATICALLY BY PTERODACTYL PANEL - PTERODACTYL.IO",
     "meta": {

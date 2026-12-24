@@ -231,6 +231,18 @@ impl Db {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        // Sessions, Discord tokens and the Jellyfin key are in there. SQLite gives its -wal and -shm
+        // files the same permissions; ones left from an earlier start may still be open to all.
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(suffix);
+            let p = Path::new(&p);
+            if (suffix.is_empty() || p.exists())
+                && let Err(e) = crate::util::make_private(p)
+            {
+                tracing::warn!("{} ist für andere lesbar: {e}", p.display());
+            }
+        }
         let mut c = Connection::open(path)?;
         c.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000;")?;
         migrate(&mut c)?;
@@ -679,6 +691,24 @@ mod tests {
             role_checked_at: 5,
             expires_at: exp,
         }
+    }
+
+    #[test]
+    fn only_the_owner_can_read_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.db");
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let db = Db::open(&path).unwrap();
+        db.call_blocking(|c| set_setting(c, "k", "v")).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&dir.path().join("a.db-wal")), 0o600);
+        drop(db);
+        // one from an older version
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let db = Db::open(&path).unwrap();
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(db.call_blocking(|c| setting(c, "k")).unwrap().as_deref(), Some("v"));
     }
 
     fn entry(v: &str) -> StoredEntry {

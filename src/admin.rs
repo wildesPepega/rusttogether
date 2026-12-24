@@ -16,6 +16,8 @@ use serde_json::{Value, json};
 use crate::app::AppState;
 use crate::auth::session::{CurrentUser, json_error};
 use crate::db::q;
+use crate::settings::KEY_CLOUDFLARED;
+use crate::limits::{DEFS, LimitDef};
 use crate::settings::{JellyfinSettings, KEY_JF_AUDIO, KEY_JF_BITRATE, KEY_JF_KEY, KEY_JF_URL, KEY_JF_USER, KEY_JF_USER_NAME, MAX_JF_BITRATE};
 use crate::settings::{KEY_APP_NAME, KEY_EMOTE_SETS, KEY_KLIPY, KEY_ROOM_CREATION, MAX_EMOTE_SETS, RoomCreation, KEY_CACHE_TTL, KEY_ROOM_IDLE, MAX_CACHE_TTL_MINUTES, MAX_ROOM_IDLE_DAYS};
 use crate::util::now_unix;
@@ -117,6 +119,10 @@ pub(crate) async fn payload(st: &AppState) -> anyhow::Result<Value> {
             "room_creation": text.room_creation,
             "klipy_key": text.klipy_key,
             "app_name": text.app_name,
+            "rate_limits": rate_limits(st),
+            "cloudflared": st.live.cloudflared(),
+            // set in the configuration under this name
+            "cloudflared_fixed": st.cfg.cloudflared.map(|_| "RT_CLOUDFLARED"),
             "jellyfin": {
                 "url": jf.url,
                 "key_set": !jf.key.is_empty(),
@@ -130,6 +136,36 @@ pub(crate) async fn payload(st: &AppState) -> anyhow::Result<Value> {
         "limits": { "cache_ttl_minutes": MAX_CACHE_TTL_MINUTES, "room_idle_days": MAX_ROOM_IDLE_DAYS },
         "rooms": rooms,
     }))
+}
+
+fn rate_limits(st: &AppState) -> Vec<Value> {
+    DEFS.iter()
+        .map(|d| {
+            json!({
+                "key": d.key, "title": d.title, "unit": d.unit, "value": st.limits.get(d.limit),
+                "default": d.default, "min": d.min, "max": d.max,
+                // set in the configuration under this name
+                "fixed": st.limits.is_fixed(d.limit).then_some(d.var),
+            })
+        })
+        .collect()
+}
+
+/// Checks the wanted rate limits; `None` means back to the default.
+fn parse_limits(st: &AppState, wanted: &HashMap<String, Option<u32>>) -> Result<Vec<(&'static LimitDef, Option<u32>)>, String> {
+    wanted
+        .iter()
+        .map(|(key, v)| {
+            let d = DEFS.iter().find(|d| d.key == key).ok_or("Dieses Limit gibt es nicht")?;
+            if st.limits.is_fixed(d.limit) {
+                return Err(format!("„{}“ ist in der Serverkonfiguration festgelegt ({})", d.title, d.var));
+            }
+            if v.is_some_and(|v| !d.valid(v)) {
+                return Err(format!("„{}“ muss zwischen {} und {} liegen", d.title, d.min, d.max));
+            }
+            Ok((d, *v))
+        })
+        .collect()
 }
 
 async fn reply(st: &AppState) -> Response {
@@ -217,6 +253,11 @@ struct UpdateSettings {
     jellyfin_audio: Option<String>,
     /// Mbit/s.
     jellyfin_bitrate: Option<u64>,
+    /// Only reachable through a cloudflared tunnel.
+    cloudflared: Option<bool>,
+    /// Key of the limit to its new value, null for the default.
+    #[serde(default)]
+    rate_limits: HashMap<String, Option<u32>>,
 }
 
 /// Jellyfin address: http(s) with a host, stored without a trailing slash; empty = not set.
@@ -385,6 +426,14 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
         Some(Some(n)) => Some(n),
         None => None,
     };
+    let tunnel = body.cloudflared;
+    if tunnel.is_some() && st.cfg.cloudflared.is_some() {
+        return json_error(StatusCode::BAD_REQUEST, "Der Tunnel ist in der Serverkonfiguration festgelegt (RT_CLOUDFLARED)");
+    }
+    let limits = match parse_limits(&st, &body.rate_limits) {
+        Ok(l) => l,
+        Err(m) => return json_error(StatusCode::BAD_REQUEST, &m),
+    };
     // checked last among the inputs, so a rejected request changes nothing
     if let Err(r) = update_jellyfin(&st, &body).await {
         return r;
@@ -414,6 +463,8 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
     }
     let (ttl, idle) = (body.cache_ttl_minutes, body.room_idle_days);
     let live = st.live.clone();
+    let live_limits = st.limits.clone();
+    let changed: Vec<String> = limits.iter().map(|(d, v)| format!("{} {}", d.title, v.unwrap_or(d.default))).collect();
     let res = st
         .db
         .call(move |c| {
@@ -424,7 +475,22 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
             if let Some(d) = idle {
                 q::set_setting(&tx, KEY_ROOM_IDLE, &d.to_string())?;
             }
+            if let Some(on) = tunnel {
+                q::set_setting(&tx, KEY_CLOUDFLARED, if on { "true" } else { "false" })?;
+            }
+            for (d, v) in &limits {
+                match v {
+                    Some(v) => q::set_setting(&tx, &d.db_key(), &v.to_string())?,
+                    None => q::delete_setting(&tx, &d.db_key())?,
+                }
+            }
             tx.commit()?;
+            if let Some(on) = tunnel {
+                live.set_cloudflared(on);
+            }
+            for (d, v) in limits {
+                live_limits.set(d.limit, v.unwrap_or(d.default));
+            }
             if let Some(m) = ttl {
                 live.set_cache_ttl_minutes(m);
             }
@@ -436,6 +502,12 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
         .await;
     if let Err(e) = res {
         return internal(e);
+    }
+    if let Some(on) = tunnel {
+        tracing::info!("cloudflared-Tunnel: {}", if on { "an" } else { "aus" });
+    }
+    if !changed.is_empty() {
+        tracing::info!("Limits geändert: {}", changed.join(", "));
     }
     if let Some(m) = ttl {
         tracing::info!("Videos werden jetzt nach {m} min gelöscht (0 = nie)");

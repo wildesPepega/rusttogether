@@ -524,11 +524,18 @@ impl Drop for YtdlpRun {
 #[derive(Clone)]
 pub struct Ytdlp {
     pub cfg: YtdlpConfig,
+    /// How many lookups and downloads may run at once; without it there is no limit.
+    pub limits: Option<std::sync::Arc<crate::limits::Limits>>,
 }
 
 impl Ytdlp {
     pub fn new(cfg: YtdlpConfig) -> Self {
-        Ytdlp { cfg }
+        Ytdlp { cfg, limits: None }
+    }
+
+    pub fn with_limits(mut self, limits: std::sync::Arc<crate::limits::Limits>) -> Self {
+        self.limits = Some(limits);
+        self
     }
 
     /// A yt-dlp command in its own process group with a private TMPDIR below `tmp_dir`.
@@ -562,6 +569,10 @@ impl Ytdlp {
     }
 
     async fn run_json(&self, args: Vec<String>, timeout: Duration) -> Result<String, YtdlpError> {
+        let _turn = match &self.limits {
+            Some(l) => Some(l.lookup().await),
+            None => None,
+        };
         let (mut cmd, mut run) = self.command();
         cmd.args(&args)
             .stdin(std::process::Stdio::null())

@@ -12,6 +12,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::app::AppState;
+use crate::limits::Limit;
 use crate::auth::session::{
     GUEST_COOKIE, MaybeUser, effective_can_create, guest_key, json_error, same_origin, set_cookie,
 };
@@ -212,7 +213,7 @@ async fn search(State(st): State<AppState>, axum::extract::Query(sq): axum::extr
     if q.chars().count() > 100 {
         return json_error(StatusCode::BAD_REQUEST, "Der Suchbegriff ist zu lang (höchstens 100 Zeichen)");
     }
-    if !st.search_allowed(&claims.sid) {
+    if !st.limits.allow(Limit::Search, claims.sid.as_str()) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Zu viele Suchen – warte kurz");
     }
     match st.media.search(&q).await {
@@ -264,12 +265,12 @@ impl Owner {
 }
 
 /// Client IP behind the reverse proxy; 127.0.0.1 when the request did not come over TCP (tests).
-fn request_ip(parts_headers: &axum::http::HeaderMap, ext: &axum::http::Extensions) -> std::net::IpAddr {
+fn request_ip(st: &AppState, parts_headers: &axum::http::HeaderMap, ext: &axum::http::Extensions) -> std::net::IpAddr {
     let peer = ext
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0)
         .unwrap_or_else(|| std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
-    crate::room::ws::client_ip(parts_headers, peer)
+    st.client_ip(parts_headers, peer)
 }
 
 pub struct PeerIp(pub std::net::IpAddr);
@@ -277,8 +278,8 @@ pub struct PeerIp(pub std::net::IpAddr);
 impl axum::extract::FromRequestParts<AppState> for PeerIp {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut axum::http::request::Parts, _: &AppState) -> Result<Self, Self::Rejection> {
-        Ok(PeerIp(request_ip(&parts.headers, &parts.extensions)))
+    async fn from_request_parts(parts: &mut axum::http::request::Parts, st: &AppState) -> Result<Self, Self::Rejection> {
+        Ok(PeerIp(request_ip(st, &parts.headers, &parts.extensions)))
     }
 }
 
@@ -380,9 +381,9 @@ async fn public_rooms(State(st): State<AppState>) -> Response {
     }
 }
 
-/// Join code to room link. 20 lookups per minute and IP, so codes cannot be tried out.
+/// Join code to room link. Limited per IP, so codes cannot be tried out.
 async fn code_lookup(State(st): State<AppState>, PeerIp(ip): PeerIp, Path(code): Path<String>) -> Response {
-    if !st.ip_allowed("code", ip, 20, Duration::from_secs(60)) {
+    if !st.limits.allow(Limit::Code, ip) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Zu viele Versuche – warte kurz");
     }
     let Some(code) = crate::db::normalize_join_code(&code) else {
@@ -413,7 +414,6 @@ fn clean_room_name(raw: &str) -> Option<String> {
 }
 
 /// Rooms without login: 5 per hour and IP, 10 per browser.
-const GUEST_ROOMS_PER_HOUR: u32 = 5;
 const GUEST_ROOMS_MAX: usize = 10;
 
 async fn create_room(State(st): State<AppState>, PeerIp(ip): PeerIp, mut owner: Owner, Json(body): Json<CreateRoom>) -> Response {
@@ -451,7 +451,7 @@ async fn create_room(State(st): State<AppState>, PeerIp(ip): PeerIp, mut owner: 
         Ok(_) => {}
         Err(e) => return internal(e),
     }
-    if !st.ip_allowed("create", ip, GUEST_ROOMS_PER_HOUR, Duration::from_secs(3600)) {
+    if !st.limits.allow(Limit::GuestRooms, ip) {
         return json_error(StatusCode::TOO_MANY_REQUESTS, "Zu viele neue Räume – versuch es später nochmal");
     }
     let k = key.clone();

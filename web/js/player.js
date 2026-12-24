@@ -4,7 +4,7 @@ import { el, clear } from './api.js';
 import { formatTime } from './sync.js';
 import { icon } from './icons.js';
 import { mediaUrl } from './jellyfin.js';
-import { controlsHidden, storyboardTile, chapterAt } from './ui.js';
+import { controlsHidden, storyboardTile, chapterAt, videoRatio } from './ui.js';
 
 export const CATEGORY_COLORS = {
   sponsor: '#00d400',
@@ -113,6 +113,8 @@ export class Player {
     this.segments = [];
     this.loaded = null;
     this.loadSeq = 0;
+    /** Nothing was loaded since the last unload. */
+    this.empty = true;
     this.autoMuted = false;
     this.trickRate = 1;
     this.userMuted = localStorage.getItem('rt_muted') === '1';
@@ -159,10 +161,26 @@ export class Player {
       this.video.addEventListener(ev, () => this.updateUi());
     }
     this.video.addEventListener('timeupdate', () => this.applyMuteSegments());
+    // the box takes the shape of the video; 'resize' also fires when the quality changes
+    for (const ev of ['loadedmetadata', 'resize']) this.video.addEventListener(ev, () => this.fitVideo());
     this.video.addEventListener('ended', () => this.emit('ended'));
     this.video.addEventListener('canplay', () => this.emit('canplay'));
     document.addEventListener('fullscreenchange', () => this.updateUi(), { signal: this.events.signal });
     this.uiTimer = setInterval(() => this.updateUi(), 250);
+  }
+
+  fitVideo() {
+    const { videoWidth: w, videoHeight: h } = this.video;
+    if (!w || !h) return;
+    const ratio = videoRatio(w, h);
+    // 854x480 and 1920x1080 differ by a hair: no jump for that
+    if (Math.abs(ratio / (this.ratio || 16 / 9) - 1) < 0.005) return;
+    this.setRatio(ratio);
+  }
+
+  setRatio(ratio) {
+    this.ratio = ratio;
+    this.root.style.setProperty('--ratio', ratio.toFixed(4));
   }
 
   destroy() {
@@ -648,6 +666,7 @@ export class Player {
   /** `track`: the viewer's Jellyfin audio track, if they picked one. */
   async load(videoId, token, codecs, start, duration, track = null) {
     const seq = ++this.loadSeq;
+    this.empty = false;
     this.token = token;
     this.duration = duration || 0;
     this.loaded = null;
@@ -667,6 +686,8 @@ export class Player {
 
   async unload() {
     this.loadSeq++;
+    this.empty = true;
+    this.setRatio(16 / 9);
     this.loaded = null;
     this.closeReact();
     this.trickRate = 1;

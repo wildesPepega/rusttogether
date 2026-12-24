@@ -5,6 +5,9 @@ use argon2::Argon2;
 
 pub const MAX_LEN: usize = 100;
 
+/// Every hash takes ~19 MB and a CPU core for a moment: at most this many at once, the others wait.
+static HASHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 /// 1 to 100 characters; surrounding whitespace counts like any other character.
 pub fn valid(pw: &str) -> bool {
     (1..=MAX_LEN).contains(&pw.chars().count())
@@ -12,6 +15,7 @@ pub fn valid(pw: &str) -> bool {
 
 /// Hashes on a blocking thread (Argon2 is deliberately slow).
 pub async fn hash(pw: String) -> anyhow::Result<String> {
+    let _turn = HASHING.acquire().await?;
     tokio::task::spawn_blocking(move || {
         let salt = SaltString::generate(&mut OsRng);
         Argon2::default().hash_password(pw.as_bytes(), &salt).map(|h| h.to_string()).map_err(|e| anyhow::anyhow!("{e}"))
@@ -20,6 +24,7 @@ pub async fn hash(pw: String) -> anyhow::Result<String> {
 }
 
 pub async fn verify(hash: String, pw: String) -> bool {
+    let Ok(_turn) = HASHING.acquire().await else { return false };
     tokio::task::spawn_blocking(move || {
         PasswordHash::new(&hash).is_ok_and(|h| Argon2::default().verify_password(pw.as_bytes(), &h).is_ok())
     })

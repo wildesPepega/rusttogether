@@ -74,6 +74,10 @@ struct Env {
 const OWNER: u64 = 4242;
 
 async fn env() -> Env {
+    env_idle(None).await
+}
+
+async fn env_idle(ws_idle: Option<Duration>) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Arc::new(test_config(dir.path(), &[]));
     let db = support::ready_db();
@@ -85,6 +89,7 @@ async fn env() -> Env {
             media: Some(Arc::new(FakeMedia { tx, prepares: AtomicUsize::new(0) })),
             segments: Some(Arc::new(FakeSegments)),
             ready_timeout: Some(Duration::from_millis(200)),
+            ws_idle,
             ..Default::default()
         },
     )
@@ -786,9 +791,10 @@ async fn password_protected_rooms() {
     let m = a.expect(1000, is("password_required")).await;
     assert_eq!(m["wrong"], false);
     assert!(a.closed(1000).await);
+    // the slow hashing of debug builds is shared with the other tests
     let mut a = Client::connect_pw(&e, "Anna", "ca", "popcorn!").await;
-    assert_eq!(a.expect(2000, is("password_required")).await["wrong"], true);
-    Client::connect_pw(&e, "Anna", "ca", "Popcorn!").await.welcome().await;
+    assert_eq!(a.expect(20_000, is("password_required")).await["wrong"], true);
+    Client::connect_pw(&e, "Anna", "ca", "Popcorn!").await.expect(20_000, is("welcome")).await;
 }
 
 #[tokio::test]
@@ -800,7 +806,7 @@ async fn password_guessing_is_limited() {
     let mut limited = false;
     for i in 0..12 {
         let mut a = Client::connect_pw(&e, "Anna", &format!("c{i}"), "falsch").await;
-        let m = a.expect(3000, |v| v["t"] == "password_required" || v["t"] == "error").await;
+        let m = a.expect(20_000, |v| v["t"] == "password_required" || v["t"] == "error").await;
         if m["t"] == "error" {
             assert_eq!(m["message"], "Zu viele falsche Passwörter. Warte ein paar Minuten.");
             limited = true;
@@ -811,6 +817,115 @@ async fn password_guessing_is_limited() {
     // even the right password waits now
     let mut a = Client::connect_pw(&e, "Anna", "cz", "richtig").await;
     assert_eq!(a.expect(3000, is("error")).await["t"], "error");
+}
+
+#[tokio::test]
+async fn parallel_guesses_count_too() {
+    let e = env().await;
+    let hash = rusttogether::password::hash("richtig".into()).await.unwrap();
+    let id = e.room_id;
+    e.state.db.call(move |c| q::set_password_hash(c, id, Some(&hash))).await.unwrap();
+    let tries = futures::future::join_all((0..16).map(|i| {
+        let e = &e;
+        async move {
+            let mut a = Client::connect_pw(e, "Anna", &format!("c{i}"), "falsch").await;
+            a.expect(20_000, |v| v["t"] == "password_required" || v["t"] == "error").await["t"] == "password_required"
+        }
+    }))
+    .await;
+    assert_eq!(tries.iter().filter(|checked| **checked).count(), 10);
+}
+
+#[tokio::test]
+async fn right_passwords_are_not_counted() {
+    let e = env().await;
+    let hash = rusttogether::password::hash("richtig".into()).await.unwrap();
+    let id = e.room_id;
+    e.state.db.call(move |c| q::set_password_hash(c, id, Some(&hash))).await.unwrap();
+    for i in 0..12 {
+        Client::connect_pw(&e, "Anna", &format!("c{i}"), "richtig").await.expect(20_000, is("welcome")).await;
+    }
+}
+
+#[tokio::test]
+async fn silent_connections_are_dropped() {
+    let e = env_idle(Some(Duration::from_millis(600))).await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    // never read again, so its pings stay unanswered
+    let dead = Client::connect(&e, &e.token, "Tot", "cd").await;
+    let left = |v: &Value| v["t"] == "members" && v["members"].as_array().unwrap().len() == 1;
+    a.expect(2000, |v| v["t"] == "members" && v["members"].as_array().unwrap().len() == 2).await;
+    a.expect(3000, left).await;
+    drop(dead);
+    // Anna says nothing either, but her side answers the pings
+    assert!(a.try_expect(1500, |_| false).await.is_none());
+    a.send(json!({"t": "chat", "text": "noch da"})).await;
+    a.expect(1000, is("chat")).await;
+}
+
+#[tokio::test]
+async fn a_member_that_lost_messages_is_disconnected() {
+    let e = env().await;
+    let (handle, owner, _rx) = join_owner(&e).await;
+    let (tx, mut slow) = mpsc::channel::<ServerMsg>(4);
+    let info = JoinInfo {
+        name: "Lahm".into(),
+        client_id: "cl".into(),
+        tab_id: "t".into(),
+        discord: None,
+        ip: "127.0.0.1".parse().unwrap(),
+        guest_key: None,
+        admin: false,
+    };
+    handle.join(info, tx).await.unwrap();
+    assert_eq!(handle.online(), 2);
+    for _ in 0..4 {
+        handle.send(owner, ClientMsg::Chat { text: "hallo".into() }).await;
+    }
+    for _ in 0..100 {
+        if handle.online() == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(handle.online(), 1);
+    // what fit into the buffer, then the end: the connection closes
+    let end = tokio::time::timeout(Duration::from_secs(1), async { while slow.recv().await.is_some() {} }).await;
+    assert!(end.is_ok());
+}
+
+#[tokio::test]
+async fn chat_limit_follows_the_admin() {
+    use rusttogether::limits::Limit;
+    let e = env().await;
+    e.state.limits.set(Limit::Chat, 2);
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    let mut say = async |ok: bool| {
+        a.send(json!({"t": "chat", "text": "hallo"})).await;
+        let m = a.expect(1000, |v| v["t"] == "chat" || v["t"] == "error").await;
+        assert_eq!(m["t"] == "chat", ok, "{m}");
+    };
+    say(true).await;
+    say(true).await;
+    say(false).await;
+    e.state.limits.set(Limit::Chat, 0);
+    for _ in 0..8 {
+        say(true).await;
+    }
+}
+
+#[tokio::test]
+async fn adding_videos_is_limited() {
+    let e = env().await;
+    e.state.limits.set(rusttogether::limits::Limit::Add, 1);
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    let add = json!({"t": "add", "url": "https://youtu.be/jNQXAC9IVRw"});
+    a.send(add.clone()).await;
+    a.send(add).await;
+    assert_eq!(a.expect(1000, is("error")).await["message"], "Zu viele neue Videos – warte kurz");
 }
 
 #[tokio::test]

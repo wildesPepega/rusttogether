@@ -1,6 +1,7 @@
 import { api, el, clear, copyText, toast, brand, confirmDialog, avatar, leave } from './api.js';
 import { icon } from './icons.js';
 import { footer } from './footer.js';
+import { keepInputs } from './ui.js';
 
 const NOTE_COLORS = ['mint', 'peach', 'rose', 'green'];
 
@@ -66,7 +67,7 @@ function noPermissionView(me) {
 }
 
 function linkRow(room) {
-  const link = el('input', { class: 'link-field', readonly: true, value: room.invite_url, 'aria-label': 'Einladungslink' });
+  const link = el('input', { class: 'link-field', readonly: true, value: room.invite_url, 'aria-label': 'Einladungslink', dataset: { keep: `link-${room.id}` } });
   link.addEventListener('focus', () => link.select());
   return el('div', { class: 'room-link' },
     link,
@@ -122,11 +123,12 @@ function listedSwitch(room, reload) {
 
 function passwordRow(room, reload) {
   const input = el('input', { type: 'password', maxlength: 100, autocomplete: 'new-password',
-    placeholder: room.password ? 'Neues Passwort' : 'Passwort (optional)', 'aria-label': `Passwort für ${room.name}` });
+    placeholder: room.password ? 'Neues Passwort' : 'Passwort (optional)', 'aria-label': `Passwort für ${room.name}`, dataset: { keep: `password-${room.id}` } });
   const save = async (password) => {
     try {
       await api(`api/rooms/${room.id}`, { method: 'PATCH', body: { password } });
       toast(password ? 'Passwort gespeichert' : 'Passwort entfernt');
+      input.value = '';
       reload();
     } catch (e) { toast(e.message, { kind: 'error' }); }
   };
@@ -238,11 +240,15 @@ async function roomsView(me, signal, connection) {
         if (!previous.has(room.id)) item.classList.add('enter');
         target.append(item);
       };
-      clear(list);
-      if (!mine.length) list.append(el('li', { class: 'muted center' }, 'Noch keine Räume – leg oben einen an.'));
-      mine.forEach((r, i) => append(list, r, roomNote(r, i, reload, me)));
-      clear(sharedList);
-      others.forEach((r, i) => append(sharedList, r, sharedNote(r, i)));
+      keepInputs(list, () => {
+        clear(list);
+        if (!mine.length) list.append(el('li', { class: 'muted center' }, 'Noch keine Räume – leg oben einen an.'));
+        mine.forEach((r, i) => append(list, r, roomNote(r, i, reload, me)));
+      });
+      keepInputs(sharedList, () => {
+        clear(sharedList);
+        others.forEach((r, i) => append(sharedList, r, sharedNote(r, i)));
+      });
       previous = new Set(rooms.map((r) => r.id));
       sharedBox.classList.toggle('hidden', !others.length);
     } catch (e) {

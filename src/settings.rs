@@ -3,13 +3,14 @@
 
 use std::collections::HashSet;
 use std::sync::RwLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::config::Config;
 use crate::db::{Db, q};
 
 pub const KEY_CACHE_TTL: &str = "cache_ttl_minutes";
 pub const KEY_ROOM_IDLE: &str = "room_idle_days";
+pub const KEY_CLOUDFLARED: &str = "cloudflared";
 pub const KEY_ROOM_CREATION: &str = "room_creation";
 pub const KEY_KLIPY: &str = "klipy_key";
 /// Shown instead of "rusttogether" in the page; empty = the default.
@@ -114,6 +115,7 @@ pub const MAX_ROOM_IDLE_DAYS: u64 = 365;
 pub struct LiveSettings {
     cache_ttl_secs: AtomicU64,
     room_idle_days: AtomicU64,
+    cloudflared: AtomicBool,
     watchmasters: RwLock<HashSet<u64>>,
     text: RwLock<TextSettings>,
     admins: RwLock<Vec<u64>>,
@@ -136,7 +138,7 @@ fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
 impl LiveSettings {
     /// Database values where present, else the configured defaults.
     pub async fn load(cfg: &Config, db: &Db) -> anyhow::Result<LiveSettings> {
-        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret, app_name), jf) = db
+        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret, app_name, tunnel), jf) = db
             .call(|c| {
                 Ok((
                     (
@@ -152,6 +154,7 @@ impl LiveSettings {
                         q::setting(c, KEY_DISCORD_ID)?,
                         q::setting(c, KEY_DISCORD_SECRET)?,
                         q::setting(c, KEY_APP_NAME)?,
+                        q::setting(c, KEY_CLOUDFLARED)?,
                     ),
                     (
                         q::setting(c, KEY_JF_URL)?,
@@ -175,6 +178,7 @@ impl LiveSettings {
         Ok(LiveSettings {
             cache_ttl_secs: AtomicU64::new(ttl_minutes.saturating_mul(60)),
             room_idle_days: AtomicU64::new(idle_days),
+            cloudflared: AtomicBool::new(cfg.cloudflared.unwrap_or(tunnel.as_deref() == Some("true"))),
             watchmasters: RwLock::new(wm.into_iter().map(|(id, _, _)| id).collect()),
             text: RwLock::new(text),
             admins: RwLock::new(admins.as_deref().map(parse_ids).unwrap_or_default()),
@@ -243,6 +247,15 @@ impl LiveSettings {
     /// Rooms nobody joined for this many days are deleted (0 = keep).
     pub fn room_idle_days(&self) -> u64 {
         self.room_idle_days.load(Ordering::Relaxed)
+    }
+
+    /// Visitors come through a cloudflared tunnel.
+    pub fn cloudflared(&self) -> bool {
+        self.cloudflared.load(Ordering::Relaxed)
+    }
+
+    pub fn set_cloudflared(&self, on: bool) {
+        self.cloudflared.store(on, Ordering::Relaxed);
     }
 
     pub fn set_cache_ttl_minutes(&self, minutes: u64) {
