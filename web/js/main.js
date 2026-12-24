@@ -3,6 +3,7 @@ import { lightButtons } from './buttons.js';
 import { monitorServer } from './connection.js';
 import { flappy } from './flappy.js';
 import { icon } from './icons.js';
+import { initSnow } from './snow.js';
 import { routeFor } from './ui.js';
 
 const base = new URL(document.baseURI);
@@ -177,4 +178,5 @@ document.addEventListener('click', (event) => {
 });
 window.addEventListener('popstate', () => navigate(new URL(location.href)));
 navigate(new URL(location.href), { animate: false });
+initSnow();
 lightButtons().catch((error) => console.warn('3D-Schaltflächen nicht verfügbar', error));

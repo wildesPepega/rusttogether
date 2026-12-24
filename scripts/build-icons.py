@@ -24,6 +24,7 @@ ICONS = {
     "check": ("check", "bold"),
     "github": ("github-logo", "bold"),
     "dice": ("dice-five", "bold"),
+    "snowflake": ("snowflake", "bold"),
     "up": ("arrow-up", "bold"),
     "down": ("arrow-down", "bold"),
     "close": ("x", "bold"),
