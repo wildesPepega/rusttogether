@@ -1,6 +1,7 @@
 // A small game for the wait on the "server unavailable" screen. main.js imports it up front:
 // once the server is gone, nothing can be loaded any more.
 import { el } from './api.js';
+import { batShape } from './shapes.js';
 
 export const W = 320;
 export const H = 260;
@@ -67,7 +68,7 @@ function readBest() {
 }
 
 /** `node` goes on the page, `stop()` ends the game and removes the key handler. */
-export function flappy() {
+export function flappy(look = null) {
   const scale = 3;
   const canvas = el('canvas', { class: 'flappy', width: W * scale, height: H * scale, tabindex: 0, role: 'img',
     'aria-label': 'Minispiel: Mit Tippen oder Leertaste durch die Lücken fliegen' });
@@ -95,6 +96,72 @@ export function flappy() {
     ctx.fillStyle = theme.ink;
     ctx.fillText(value, W / 2, y);
   }
+
+  function wing() {
+    ctx.fillStyle = theme.paper;
+    box(-R - 3, game.vy < 0 ? 0 : -6, 12, 7, 4);
+  }
+
+  function bird() {
+    ctx.fillStyle = theme.pin;
+    box(R - 4, -2, 10, 6, 2);
+    ctx.fillStyle = theme.lime;
+    ctx.beginPath();
+    ctx.arc(0, 0, R, 0, 7);
+    ctx.fill();
+    ctx.stroke();
+    wing();
+    ctx.fillStyle = theme.ink;
+    ctx.beginPath();
+    ctx.arc(4, -4, 2, 0, 7);
+    ctx.fill();
+  }
+
+  /** The same round body for the game, only drawn differently. */
+  const FLYERS = {
+    sleigh() {
+      ctx.fillStyle = '#b98a4e'; // the sack
+      ctx.beginPath();
+      ctx.arc(-4, -5, 8, 0, 7);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = theme.pin;
+      ctx.beginPath();
+      ctx.moveTo(-15, -6);
+      ctx.quadraticCurveTo(-14, 7, -6, 7);
+      ctx.lineTo(9, 7);
+      ctx.quadraticCurveTo(15, 5, 15, -4);
+      ctx.quadraticCurveTo(9, -1, 3, -1);
+      ctx.lineTo(-9, -1);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.beginPath(); // the runner
+      ctx.moveTo(-14, 12);
+      ctx.lineTo(11, 12);
+      ctx.quadraticCurveTo(18, 11, 17, 5);
+      ctx.stroke();
+    },
+    bat() {
+      ctx.fillStyle = theme.ink;
+      batShape(ctx, 19, game.vy < 0 ? -0.7 : 0.8);
+    },
+    egg() {
+      ctx.fillStyle = '#ffd166';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, R + 1, R - 1.5, 0, 0, 7);
+      ctx.fill();
+      ctx.save();
+      ctx.clip();
+      ctx.fillStyle = theme.pin;
+      ctx.fillRect(-4, -R, 4, 2 * R);
+      ctx.fillStyle = theme.petrol;
+      ctx.fillRect(4, -R, 3, 2 * R);
+      ctx.restore();
+      ctx.stroke();
+      wing();
+    },
+  };
 
   function draw() {
     if (!theme) {
@@ -127,19 +194,7 @@ export function flappy() {
     ctx.rotate(Math.max(-0.45, Math.min(1, game.vy / 500)));
     ctx.strokeStyle = theme.ink;
     ctx.lineWidth = 2.5;
-    ctx.fillStyle = theme.pin;
-    box(R - 4, -2, 10, 6, 2);
-    ctx.fillStyle = theme.lime;
-    ctx.beginPath();
-    ctx.arc(0, 0, R, 0, 7);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = theme.paper;
-    box(-R - 3, game.vy < 0 ? 0 : -6, 12, 7, 4);
-    ctx.fillStyle = theme.ink;
-    ctx.beginPath();
-    ctx.arc(4, -4, 2, 0, 7);
-    ctx.fill();
+    (FLYERS[look] || bird)();
     ctx.restore();
     if (game.state === 'playing') text(String(game.score), 36, 28);
     else if (game.state === 'ready') text('Tippen oder Leertaste', H - 40, 19);

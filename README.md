@@ -39,6 +39,7 @@ It is a single Linux binary with the web interface and SQLite built in. It runs 
 - **Guests need no account.** They type or roll a name. Creating rooms needs a Discord login by default; the admin can change that.
 - **Admin page** (`/admin`). Manage who may create rooms, emote sets, GIFs, cleanup times and the site name without a restart.
 - **Your own name.** Optionally replace "rusttogether" in the logo, the window title and the footer with a name of your choice.
+- **Seasonal events.** Snow at Christmas, lights in Advent, a New Year countdown with fireworks, hidden Easter eggs and more. Admins switch and try them on the admin page, every visitor can turn them off in the footer.
 - **Jellyfin (admins).** Connect a Jellyfin server on the admin page. Admins then browse and search its movies and series in the room and add them to the queue; everyone in the room watches.
 - **Fallback download.** If a video cannot be streamed, a download button fetches it to the server first.
 - **Console in Log4j style** (`[12:00:00] [Room/INFO]: …`), also written to `logs/latest.log`.
@@ -266,6 +267,8 @@ With "Only WatchMasters", these ways add room creators and can be combined:
 - **Discord role:** `RT_GUILD_ID` and `RT_ROLE_ID`. The login then also asks for the `guilds.members.read` permission; the role is checked again every 10 minutes.
 
 Losing the permission keeps existing rooms.
+
+**Who may log in.** By default only people who may create rooms can log in with Discord; other accounts are turned away on the start page. Inside a room everybody can log in for the visit: leaving the room logs them out (at once with the leave button, five minutes after the last connection otherwise). A switch on the admin page opens the login for all Discord accounts. Join codes and invite links never need a login.
 
 ## Reverse proxy (HTTPS)
 

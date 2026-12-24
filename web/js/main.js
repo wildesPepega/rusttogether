@@ -3,7 +3,9 @@ import { lightButtons } from './buttons.js';
 import { monitorServer } from './connection.js';
 import { flappy } from './flappy.js';
 import { icon } from './icons.js';
-import { initSnow } from './snow.js';
+import { gameLook } from './events.js';
+import { initParty } from './party.js';
+import { initScenery } from './scenery.js';
 import { routeFor } from './ui.js';
 
 const base = new URL(document.baseURI);
@@ -75,7 +77,7 @@ function outageScreen(signal) {
   return async (unavailable) => {
     if (unavailable) {
       remove();
-      game = flappy();
+      game = flappy(gameLook());
       cover = el('dialog', { class: 'curtain outage', closedby: 'none', 'aria-labelledby': 'outage-title',
         onkeydown: (event) => { if (event.key === 'Escape') event.preventDefault(); },
         oncancel: (event) => event.preventDefault() },
@@ -178,5 +180,6 @@ document.addEventListener('click', (event) => {
 });
 window.addEventListener('popstate', () => navigate(new URL(location.href)));
 navigate(new URL(location.href), { animate: false });
-initSnow();
+initScenery();
+initParty();
 lightButtons().catch((error) => console.warn('3D-Schaltflächen nicht verfügbar', error));

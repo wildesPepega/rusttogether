@@ -12,6 +12,8 @@ from pathlib import Path
 # name used in the code -> (phosphor icon, weight)
 ICONS = {
     "play": ("play", "fill"),
+    "moon": ("moon", "bold"),
+    "sun": ("sun", "bold"),
     "pause": ("pause", "fill"),
     "next": ("skip-forward", "fill"),
     "volume": ("speaker-high", "bold"),
@@ -24,7 +26,6 @@ ICONS = {
     "check": ("check", "bold"),
     "github": ("github-logo", "bold"),
     "dice": ("dice-five", "bold"),
-    "snowflake": ("snowflake", "bold"),
     "up": ("arrow-up", "bold"),
     "down": ("arrow-down", "bold"),
     "close": ("x", "bold"),

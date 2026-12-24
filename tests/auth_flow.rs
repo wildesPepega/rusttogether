@@ -66,6 +66,13 @@ async fn env(extra: &[(&str, &str)], user: &str) -> Env {
     env_db(extra, user, support::ready_db()).await
 }
 
+/// The admin lets every Discord account log in.
+async fn env_open(extra: &[(&str, &str)], user: &str) -> Env {
+    let e = env(extra, user).await;
+    e.state.live.update_text(|t| t.login_watchmasters_only = false);
+    e
+}
+
 async fn env_db(extra: &[(&str, &str)], user: &str, db: Db) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let fd = Arc::new(FakeDiscord::default());
@@ -189,7 +196,7 @@ async fn callback_rejects_bad_state() {
 
 #[tokio::test]
 async fn disallowed_user_cannot_create() {
-    let e = env(&[], "222").await;
+    let e = env_open(&[], "222").await;
     let cookie = login(&e).await;
     let me = call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json();
     assert_eq!(me["can_create"], false);
@@ -205,7 +212,7 @@ async fn role_grants_permission() {
     let cookie = login(&e).await;
     let me = call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json();
     assert_eq!(me["can_create"], true);
-    let e = env(&[("RT_GUILD_ID", "5"), ("RT_ROLE_ID", "6")], "333").await;
+    let e = env_open(&[("RT_GUILD_ID", "5"), ("RT_ROLE_ID", "6")], "333").await;
     *e.fd.roles.lock().unwrap() = None; // not a member of the guild
     let cookie = login(&e).await;
     let me = call(&e, "GET", "/api/me", Some(&cookie), None, None).await.json();
@@ -214,7 +221,7 @@ async fn role_grants_permission() {
 
 #[tokio::test]
 async fn room_crud_api() {
-    let e = env(&[], "111").await;
+    let e = env_open(&[], "111").await;
     let cookie = login(&e).await;
     let r = call(&e, "POST", "/api/rooms", Some(&cookie), Some(ORIGIN), Some(json!({"name": "  Filmabend  "}))).await;
     assert_eq!(r.status, StatusCode::CREATED, "{}", String::from_utf8_lossy(&r.body));
@@ -316,7 +323,7 @@ async fn role_rechecked_after_ten_minutes() {
 
 #[tokio::test]
 async fn shared_rooms_visible_to_other_watchmasters() {
-    let e = env(&[("RT_ALLOWED_USER_IDS", "111,222")], "111").await;
+    let e = env_open(&[("RT_ALLOWED_USER_IDS", "111,222")], "111").await;
     let owner = login(&e).await;
     let r = call(&e, "POST", "/api/rooms", Some(&owner), Some(ORIGIN), Some(json!({"name": "Filmabend"}))).await;
     let room = r.json();
@@ -384,7 +391,7 @@ async fn login_via(e: &Env, login_uri: &str) -> (String, String) {
 
 #[tokio::test]
 async fn login_returns_to_the_room() {
-    let e = env(&[], "222").await;
+    let e = env_open(&[], "222").await;
     let (loc, cookie) = login_via(&e, "/auth/login?next=r/Ab_c-9").await;
     assert_eq!(loc, "http://localhost:8080/r/Ab_c-9");
     // a guest with Discord is logged in but no WatchMaster
@@ -397,12 +404,63 @@ async fn login_returns_to_the_room() {
     }
 }
 
+#[tokio::test]
+async fn only_watchmasters_log_in_except_for_a_room() {
+    let e = env(&[], "111").await;
+    let owner = login(&e).await;
+    let mut rooms = Vec::new();
+    for name in ["A", "B"] {
+        let r = call(&e, "POST", "/api/rooms", Some(&owner), Some(ORIGIN), Some(json!({"name": name}))).await.json();
+        rooms.push(r["invite_url"].as_str().unwrap().rsplit('/').next().unwrap().to_string());
+    }
+    *e.fd.user_id.lock().unwrap() = "222".into();
+    // from the start page, and with a room that does not exist: turned away without a session
+    for uri in ["/auth/login", "/auth/login?next=r/gibtsnicht", "/auth/login?next=setup"] {
+        let state = call(&e, "GET", uri, None, None, None).await.cookie("rt_oauth").unwrap();
+        let r = call(&e, "GET", &format!("/auth/callback?code=abc&state={state}"), Some(&format!("rt_oauth={state}")), None, None).await;
+        assert_eq!(r.header("location"), "http://localhost:8080/?login_denied=222", "{uri}");
+        assert_eq!(r.cookie("rt_session"), None, "{uri}");
+    }
+    // from a room: logged in there and nowhere else
+    let (loc, guest) = login_via(&e, &format!("/auth/login?next=r/{}", rooms[0])).await;
+    assert!(loc.ends_with(&rooms[0]));
+    let me = async |q: &str, cookie: &str| call(&e, "GET", &format!("/api/me{q}"), Some(cookie), None, None).await.json();
+    let there = me(&format!("?room={}", rooms[0]), &guest).await;
+    assert_eq!((&there["logged_in"], &there["room_only"], &there["can_create"]), (&json!(true), &json!(true), &json!(false)));
+    assert_eq!(me(&format!("?room={}", rooms[1]), &guest).await["logged_in"], false);
+    assert_eq!(me("", &guest).await["logged_in"], false);
+    assert_eq!(call(&e, "GET", "/api/rooms", Some(&guest), None, None).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(call(&e, "POST", "/api/rooms", Some(&guest), Some(ORIGIN), Some(json!({"name": "X"}))).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(me(&format!("?room={}", rooms[0]), &owner).await["room_only"], false);
+    // the leave button
+    assert_eq!(call(&e, "POST", "/auth/logout", Some(&guest), Some(ORIGIN), None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(me(&format!("?room={}", rooms[0]), &guest).await["logged_in"], false);
+}
+
+#[tokio::test]
+async fn admin_opens_and_closes_the_login() {
+    let e = env(&[], ADMIN).await;
+    let admin = login(&e).await;
+    let set = async |v: bool| call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"login_watchmasters_only": v}))).await;
+    assert_eq!(call(&e, "GET", "/api/admin", Some(&admin), None, None).await.json()["settings"]["login_watchmasters_only"], true);
+    assert_eq!(set(false).await.json()["settings"]["login_watchmasters_only"], false);
+    let again = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    assert!(!again.text().login_watchmasters_only);
+    *e.fd.user_id.lock().unwrap() = FRIEND.into();
+    let friend = login(&e).await;
+    let logged_in = async |c: &str| call(&e, "GET", "/api/me", Some(c), None, None).await.json()["logged_in"].clone();
+    assert_eq!(logged_in(&friend).await, true);
+    // switched on again: ends the login of everybody else at once
+    set(true).await;
+    assert_eq!((logged_in(&friend).await, logged_in(&admin).await), (json!(false), json!(true)));
+}
+
 const ADMIN: &str = "479277901171392532";
 const FRIEND: &str = "222222222222222222";
 
 #[tokio::test]
 async fn admin_manages_watchmasters_without_restart() {
-    let e = env(&[], FRIEND).await;
+    let e = env_open(&[], FRIEND).await;
     let friend = login(&e).await;
     let me = call(&e, "GET", "/api/me", Some(&friend), None, None).await.json();
     assert_eq!((me["can_create"].as_bool(), me["admin"].as_bool()), (Some(false), Some(false)));
@@ -570,6 +628,22 @@ async fn cloudflared_from_the_configuration_is_fixed() {
 }
 
 #[tokio::test]
+async fn admin_switches_events() {
+    let e = env(&[], ADMIN).await;
+    let admin = login(&e).await;
+    let page = async || String::from_utf8(call(&e, "GET", "/", None, None, None).await.body).unwrap();
+    let all = r#"<meta name="events" content="advent,easter,halloween,newyear,snow,valentine">"#;
+    assert!(page().await.contains(all), "everything but the April joke");
+    let set = async |v: Value| call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({"events": v}))).await;
+    let r = set(json!({"snow": false, "april": true})).await;
+    assert_eq!((&r.json()["settings"]["events"]["snow"], &r.json()["settings"]["events"]["april"]), (&json!(false), &json!(true)));
+    assert!(page().await.contains(r#"content="advent,april,easter,halloween,newyear,valentine""#));
+    assert_eq!(set(json!({"easter": false, "quatsch": true})).await.status, StatusCode::BAD_REQUEST);
+    let again = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    assert_eq!(rusttogether::events::enabled(&again.text().events), "advent,april,easter,halloween,newyear,valentine");
+}
+
+#[tokio::test]
 async fn unused_rooms_are_deleted() {
     let e = env(&[], "111").await;
     let cookie = login(&e).await;
@@ -678,7 +752,7 @@ async fn join_codes_cannot_be_guessed_fast() {
 
 #[tokio::test]
 async fn admin_decides_who_creates_rooms() {
-    let e = env(&[], FRIEND).await;
+    let e = env_open(&[], FRIEND).await;
     let friend = login(&e).await;
     *e.fd.user_id.lock().unwrap() = ADMIN.into();
     let admin = login(&e).await;
@@ -1035,7 +1109,7 @@ async fn admin_connects_jellyfin_and_the_key_never_comes_back() {
 
 #[tokio::test]
 async fn only_admins_change_jellyfin() {
-    let e = env(&[], FRIEND).await;
+    let e = env_open(&[], FRIEND).await;
     let friend = login(&e).await;
     let r = call(&e, "PATCH", "/api/admin/settings", Some(&friend), Some(ORIGIN), Some(json!({"jellyfin_url": "https://jf.example.de"}))).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN);

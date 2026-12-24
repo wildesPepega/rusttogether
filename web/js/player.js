@@ -3,6 +3,7 @@
 import { el, clear } from './api.js';
 import { formatTime } from './sync.js';
 import { icon } from './icons.js';
+import { hearts } from './party.js';
 import { mediaUrl } from './jellyfin.js';
 import { controlsHidden, storyboardTile, chapterAt, videoRatio } from './ui.js';
 
@@ -365,10 +366,10 @@ export class Player {
   /** An emote that floats up over the video for a few seconds, with the sender's name. */
   react(src, label) {
     while (this.reactions.childElementCount >= 24) this.reactions.firstElementChild.remove();
-    const item = el('div', { class: 'reaction' }, el('img', { src, alt: '' }), el('span', {}, label));
+    const item = el('div', { class: 'reaction' }, el('img', { src, alt: '' }), el('span', {}, label), ...hearts());
     item.style.left = `${6 + Math.random() * 82}%`;
     item.style.setProperty('--sway', `${Math.round((Math.random() * 2 - 1) * 28)}px`);
-    item.addEventListener('animationend', () => item.remove());
+    item.addEventListener('animationend', (ev) => { if (ev.target === item) item.remove(); });
     this.reactions.append(item);
   }
 

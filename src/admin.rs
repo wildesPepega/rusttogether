@@ -117,8 +117,10 @@ pub(crate) async fn payload(st: &AppState) -> anyhow::Result<Value> {
             "cache_ttl_minutes": st.live.cache_ttl_secs() / 60,
             "room_idle_days": st.live.room_idle_days(),
             "room_creation": text.room_creation,
+            "login_watchmasters_only": text.login_watchmasters_only,
             "klipy_key": text.klipy_key,
             "app_name": text.app_name,
+            "events": crate::events::states(&text.events),
             "rate_limits": rate_limits(st),
             "cloudflared": st.live.cloudflared(),
             // set in the configuration under this name
@@ -240,6 +242,7 @@ struct UpdateSettings {
     cache_ttl_minutes: Option<u64>,
     room_idle_days: Option<u64>,
     room_creation: Option<RoomCreation>,
+    login_watchmasters_only: Option<bool>,
     /// Empty turns GIFs off.
     klipy_key: Option<String>,
     /// Empty: "rusttogether".
@@ -253,6 +256,9 @@ struct UpdateSettings {
     jellyfin_audio: Option<String>,
     /// Mbit/s.
     jellyfin_bitrate: Option<u64>,
+    /// Seasonal events to switch on or off.
+    #[serde(default)]
+    events: HashMap<String, bool>,
     /// Only reachable through a cloudflared tunnel.
     cloudflared: Option<bool>,
     /// Key of the limit to its new value, null for the default.
@@ -358,10 +364,13 @@ pub(crate) fn valid_klipy_key(k: &str) -> bool {
 async fn store_text(st: &AppState) -> anyhow::Result<()> {
     let t = st.live.text();
     let sets = serde_json::to_string(&t.emote_sets)?;
+    let events = serde_json::to_string(&t.events)?;
     st.db
         .call(move |c| {
             q::set_setting(c, KEY_ROOM_CREATION, t.room_creation.as_str())?;
+            q::set_setting(c, crate::settings::KEY_LOGIN_RESTRICTED, if t.login_watchmasters_only { "1" } else { "0" })?;
             q::set_setting(c, KEY_KLIPY, &t.klipy_key)?;
+            q::set_setting(c, crate::settings::KEY_EVENTS, &events)?;
             q::set_setting(c, KEY_APP_NAME, &t.app_name)?;
             q::set_setting(c, KEY_EMOTE_SETS, &sets)
         })
@@ -426,6 +435,9 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
         Some(Some(n)) => Some(n),
         None => None,
     };
+    if !body.events.keys().all(|id| crate::events::exists(id)) {
+        return json_error(StatusCode::BAD_REQUEST, "Dieses Event gibt es nicht");
+    }
     let tunnel = body.cloudflared;
     if tunnel.is_some() && st.cfg.cloudflared.is_some() {
         return json_error(StatusCode::BAD_REQUEST, "Der Tunnel ist in der Serverkonfiguration festgelegt (RT_CLOUDFLARED)");
@@ -438,7 +450,7 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
     if let Err(r) = update_jellyfin(&st, &body).await {
         return r;
     }
-    if body.room_creation.is_some() || key.is_some() || name.is_some() {
+    if body.room_creation.is_some() || key.is_some() || name.is_some() || body.login_watchmasters_only.is_some() || !body.events.is_empty() {
         let (creation, key) = (body.room_creation, key.map(str::to_string));
         if let Some(n) = &name {
             tracing::info!("Name der Seite: {}", if n.is_empty() { crate::settings::DEFAULT_APP_NAME } else { n });
@@ -453,6 +465,10 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
             if let Some(k) = key {
                 t.klipy_key = k;
             }
+            if let Some(v) = body.login_watchmasters_only {
+                t.login_watchmasters_only = v;
+            }
+            t.events.extend(body.events);
         });
         if let Err(e) = store_text(&st).await {
             return internal(e);

@@ -303,6 +303,7 @@ pub fn session_cookie(db: &rusttogether::db::Db, discord_id: u64) -> String {
         can_create: true,
         role_checked_at: i64::MAX / 2,
         expires_at: i64::MAX / 2,
+        room_id: None,
     };
     db.call_blocking(move |c| rusttogether::db::q::insert_session(c, &row)).unwrap();
     format!("rt_session={id}")

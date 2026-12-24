@@ -29,6 +29,8 @@ async fn env(configured: bool) -> Env {
         store(&state, &base, false);
     }
     let addr = spawn_app(state.clone()).await;
+    // a logged-in account that is no admin
+    state.live.update_text(|t| t.login_watchmasters_only = false);
     Env { base, app: format!("http://{addr}"), admin: session_cookie(&db, TEST_ADMIN), friend: session_cookie(&db, 222222222222222222), state, _dir: dir }
 }
 

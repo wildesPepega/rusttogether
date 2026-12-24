@@ -46,9 +46,12 @@ async fn ws_handler(
     }
     // Cookies only count when the page itself is ours (no cross-site WebSocket hijacking).
     let ours = crate::auth::session::same_origin(&st.cfg, &headers);
-    let discord = if ours { crate::auth::session::discord_identity(&st, &headers).await } else { None };
+    let (discord, room_only) = if ours { crate::auth::session::discord_identity(&st, &headers, room.id).await } else { (None, None) };
     let guest = if ours { crate::auth::session::guest_key(&headers) } else { None };
-    ws.max_message_size(64 * 1024).on_upgrade(move |socket| run_socket(st, room, socket, ip, discord, guest))
+    ws.max_message_size(64 * 1024).on_upgrade(move |socket| async move {
+        let _login = room_only.map(|id| crate::auth::session::RoomLogin::open(&st, id));
+        run_socket(st, room, socket, ip, discord, guest).await
+    })
 }
 
 const TOO_MANY_PASSWORDS: &str = "Zu viele falsche Passwörter. Warte ein paar Minuten.";

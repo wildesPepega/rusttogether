@@ -14,7 +14,7 @@ use serde_json::json;
 use crate::app::AppState;
 use crate::limits::Limit;
 use crate::auth::session::{
-    GUEST_COOKIE, MaybeUser, effective_can_create, guest_key, json_error, same_origin, set_cookie,
+    GUEST_COOKIE, any_session, effective_can_create, may_log_in, session_in_room, guest_key, json_error, same_origin, set_cookie,
 };
 use crate::settings::RoomCreation;
 use crate::db::{RoomRow, q};
@@ -105,6 +105,7 @@ fn page(st: &AppState, file: &str) -> Response {
     let html = String::from_utf8_lossy(&f.data)
         .replace("%BASE%", &format!("{}/", st.cfg.base_path()))
         .replace("%APP_NAME%", &escape_html(&st.live.app_name()))
+        .replace("%EVENTS%", &crate::events::enabled(&st.live.text().events))
         .replace("%VERSION%", env!("CARGO_PKG_VERSION"))
         .replace("%BUILD%", build_id());
     (
@@ -245,6 +246,8 @@ fn avatar_url(st: &AppState, user: u64, hash: Option<&str>) -> Option<String> {
 /// Who manages rooms in this request: a Discord session and/or the browser's guest key.
 pub struct Owner {
     pub session: Option<crate::db::SessionRow>,
+    /// A login that only counts in one room: (room, Discord id).
+    room_login: Option<(i64, u64)>,
     pub guest: Option<String>,
 }
 
@@ -252,14 +255,22 @@ impl axum::extract::FromRequestParts<AppState> for Owner {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(parts: &mut axum::http::request::Parts, st: &AppState) -> Result<Self, Self::Rejection> {
-        let MaybeUser(session) = MaybeUser::from_request_parts(parts, st).await?;
-        Ok(Owner { session, guest: guest_key(&parts.headers) })
+        let guest = guest_key(&parts.headers);
+        Ok(match any_session(st, &parts.headers).await {
+            Some(s) if may_log_in(st, &s) => Owner { session: Some(s), room_login: None, guest },
+            s => Owner { session: None, room_login: s.and_then(|s| Some((s.room_id?, s.discord_id))), guest },
+        })
     }
 }
 
 impl Owner {
+    /// The Discord account as it counts in this room.
+    fn discord_in(&self, room: i64) -> Option<u64> {
+        self.session.as_ref().map(|s| s.discord_id).or(self.room_login.filter(|(r, _)| *r == room).map(|(_, id)| id))
+    }
+
     fn owns(&self, r: &RoomRow) -> bool {
-        self.session.as_ref().is_some_and(|s| s.discord_id == r.owner_id && r.owner_id != 0)
+        self.discord_in(r.id).is_some_and(|d| d == r.owner_id && d != 0)
             || (r.owner_guest.is_some() && r.owner_guest == self.guest)
     }
 }
@@ -283,7 +294,18 @@ impl axum::extract::FromRequestParts<AppState> for PeerIp {
     }
 }
 
-async fn me(State(st): State<AppState>, MaybeUser(s): MaybeUser) -> Response {
+#[derive(Deserialize)]
+struct MeQuery {
+    /// Invite token: asks how the visitor is logged in there.
+    room: Option<String>,
+}
+
+async fn me(State(st): State<AppState>, headers: axum::http::HeaderMap, axum::extract::Query(qs): axum::extract::Query<MeQuery>) -> Response {
+    let room = match qs.room {
+        Some(token) => st.db.call(move |c| q::room_by_token(c, &token)).await.ok().flatten().map_or(0, |r| r.id),
+        None => 0,
+    };
+    let (s, room_only) = session_in_room(&st, &headers, room).await.map_or((None, false), |(s, only)| (Some(s), only));
     match s {
         None => Json(json!({
             "logged_in": false,
@@ -297,6 +319,8 @@ async fn me(State(st): State<AppState>, MaybeUser(s): MaybeUser) -> Response {
         .into_response(),
         Some(s) => Json(json!({
             "logged_in": true,
+            // ends when the visitor leaves the room
+            "room_only": room_only,
             "name": s.name,
             "avatar": avatar_url(&st, s.discord_id, s.avatar.as_deref()),
             "can_create": effective_can_create(&st, &s),
@@ -590,7 +614,7 @@ async fn join_info(State(st): State<AppState>, owner: Owner, Path(token): Path<S
         Ok(Some(r)) => {
             let key = st.live.text().klipy_key;
             // only a hint for the name form; the socket checks again
-            let discord = owner.session.as_ref().map(|s| s.discord_id);
+            let discord = owner.discord_in(r.id);
             let admin = discord.is_some_and(|d| st.live.is_admin(d));
             let skips = crate::room::ws::skips_password(&r, discord, owner.guest.as_deref(), admin);
             Json(json!({

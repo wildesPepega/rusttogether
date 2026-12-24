@@ -2,7 +2,8 @@
 import { appName, appVersion, el } from './api.js';
 import { icon } from './icons.js';
 import { openPrivacy } from './privacy.js';
-import { snowButton } from './snow.js';
+import { eventSwitch } from './party.js';
+import { themeSwitch } from './theme.js';
 
 export const REPO_URL = 'https://github.com/wildesPepega/rusttogether';
 
@@ -15,6 +16,7 @@ export function footer({ compact = false } = {}) {
       el('button', { class: 'link', type: 'button', onclick: openPrivacy }, 'Datenschutz'),
       el('a', { class: 'footer-icon', href: REPO_URL, target: '_blank', rel: 'noopener', title: 'Quellcode auf GitHub',
         'aria-label': 'Quellcode auf GitHub' }, icon('github')),
-      snowButton(),
+      themeSwitch(),
+      eventSwitch(),
       el('span', { class: 'version', title: 'Version' }, `v${appVersion()}`)));
 }

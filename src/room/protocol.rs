@@ -25,6 +25,8 @@ pub enum ClientMsg {
         password: Option<String>,
     },
     Ping { c: f64 },
+    /// This viewer found all Easter eggs.
+    Egg,
     Play,
     Pause,
     Seek { pos: f64 },
@@ -92,6 +94,8 @@ pub struct MemberInfo {
     pub owner: bool,
     pub discord: bool,
     pub admin: bool,
+    /// Found all Easter eggs.
+    pub egg: bool,
     /// There is no playback status while the room has no video.
     pub state: Option<MemberState>,
 }

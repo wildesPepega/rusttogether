@@ -4,6 +4,7 @@ pub mod auth;
 pub mod config;
 pub mod db;
 pub mod emotes;
+pub mod events;
 pub mod jellyfin;
 pub mod limits;
 pub mod logging;

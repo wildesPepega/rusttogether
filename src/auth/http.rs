@@ -6,11 +6,14 @@ use axum::routing::{get, post};
 use serde::Deserialize;
 
 use super::discord::{DiscordApi, authorize_url};
-use super::session::{OAUTH_COOKIE, SESSION_COOKIE, SESSION_DAYS, cookie, set_cookie};
+use super::session::{OAUTH_COOKIE, SESSION_COOKIE, SESSION_DAYS, cookie, may_log_in, set_cookie};
 use crate::app::AppState;
 use crate::db::{SessionRow, q};
 use crate::tokens::random_token;
 use crate::util::now_unix;
+
+/// A login for one room ends with the visit; this is for those the server lost track of (a restart).
+const ROOM_LOGIN_SECS: i64 = 86_400;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -98,11 +101,11 @@ async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(qs): Que
         let tok = api.exchange_code(&code, &redirect_uri(&st)).await?;
         let user = api.me(&tok.access_token).await?;
         let id: u64 = user.id.parse()?;
-        let allowed = api.check(id, &tok.access_token).await.unwrap_or(false);
+        let allowed = api.check(id, &tok.access_token).await;
         anyhow::Ok((tok, user, id, allowed))
     }
     .await;
-    let (tok, user, id, allowed) = match result {
+    let (tok, user, id, role) = match result {
         Ok(v) => v,
         Err(e) => {
             tracing::warn!("Discord-Anmeldung fehlgeschlagen: {e:#}");
@@ -110,7 +113,7 @@ async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(qs): Que
         }
     };
     let now = now_unix() as i64;
-    let session = SessionRow {
+    let mut session = SessionRow {
         id: random_token(),
         discord_id: id,
         name: user.display_name().to_string(),
@@ -118,10 +121,32 @@ async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(qs): Que
         access_token: tok.access_token,
         refresh_token: tok.refresh_token,
         token_expires: now + tok.expires_in,
-        can_create: allowed,
+        can_create: *role.as_ref().unwrap_or(&false),
         role_checked_at: now,
         expires_at: now + SESSION_DAYS * 86_400,
+        room_id: None,
     };
+    let mut lifetime = SESSION_DAYS * 86_400;
+    if !may_log_in(&st, &session) {
+        let room = match next.as_deref().and_then(|n| n.strip_prefix("r/")).map(str::to_string) {
+            Some(token) => st.db.call(move |c| q::room_by_token(c, &token)).await.ok().flatten(),
+            None => None,
+        };
+        let Some(room) = room else {
+            if let Err(e) = role {
+                tracing::warn!("Discord-Rollenprüfung fehlgeschlagen: {e:#}");
+                return text_error(StatusCode::BAD_GATEWAY, "Discord konnte deine Rolle gerade nicht prüfen. Bitte versuche es erneut.");
+            }
+            tracing::info!("Discord-Login abgelehnt: {} ({id}) ist kein WatchMaster", session.name);
+            // the start page explains it
+            let mut resp = see_other(&st.cfg.url(&format!("/?login_denied={id}")));
+            resp.headers_mut().append(header::SET_COOKIE, set_cookie(&st.cfg, OAUTH_COOKIE, "", "/auth", 0));
+            return resp;
+        };
+        session.room_id = Some(room.id);
+        lifetime = ROOM_LOGIN_SECS;
+        session.expires_at = now + lifetime;
+    }
     let sid = session.id.clone();
     if let Err(e) = st.db.call(move |c| q::insert_session(c, &session)).await {
         tracing::error!("Session speichern: {e:#}");
@@ -130,7 +155,7 @@ async fn callback(State(st): State<AppState>, headers: HeaderMap, Query(qs): Que
     let back = next.map(|n| format!("/{n}")).unwrap_or_else(|| "/".into());
     let mut resp = see_other(&st.cfg.url(&back));
     let h = resp.headers_mut();
-    h.append(header::SET_COOKIE, set_cookie(&st.cfg, SESSION_COOKIE, &sid, "/", SESSION_DAYS * 86_400));
+    h.append(header::SET_COOKIE, set_cookie(&st.cfg, SESSION_COOKIE, &sid, "/", lifetime));
     h.append(header::SET_COOKIE, set_cookie(&st.cfg, OAUTH_COOKIE, "", "/auth", 0));
     resp
 }

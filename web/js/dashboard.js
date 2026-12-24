@@ -35,11 +35,22 @@ function intro(title, text) {
   return el('div', { class: 'intro' }, el('h1', {}, title), el('p', {}, text));
 }
 
+/** After a login that was turned away; the id helps the admin to add the account. */
+function deniedNote() {
+  const id = new URLSearchParams(location.search).get('login_denied');
+  if (id === null) return null;
+  history.replaceState(history.state, '', location.pathname);
+  return el('div', { class: 'stack', role: 'alert' }, note('rose', 'tilt-r',
+    el('span', { class: 'doodle' }, icon('lock')),
+    el('h2', {}, 'Anmeldung nicht möglich'),
+    el('p', {}, 'Dein Discord-Konto ist kein WatchMaster, deshalb wurdest du nicht angemeldet. '
+      + 'Zum Mitschauen brauchst du kein Konto: Der Joincode oder Einladungslink reicht.'),
+    /^\d{1,20}$/.test(id) ? el('p', { class: 'small muted' }, `Du solltest WatchMaster sein? Gib dem Admin deine Discord-ID: ${id}`) : null));
+}
+
 function loginView(me) {
   const anyone = me.room_creation === 'discord';
   return [
-    intro('Was schauen wir heute?',
-      'YouTube zusammen schauen – synchron, ohne Werbung und mit SponsorBlock. Zum Mitschauen brauchst du nur einen Einladungslink oder Joincode.'),
     el('div', { class: 'stack' },
       note('green', 'tilt-l',
         el('span', { class: 'doodle' }, icon('popcorn')),
@@ -47,7 +58,7 @@ function loginView(me) {
         el('p', {}, anyone
           ? 'Melde dich mit Discord an, dann kannst du eigene Räume erstellen. Zum Zuschauen brauchst du kein Konto.'
           : 'Dieser Login ist nur für WatchMaster – also für Leute, die Räume erstellen dürfen. '
-            + 'Zum Zuschauen brauchst du ihn nicht: Öffne einfach den Einladungslink, den du bekommen hast.'),
+            + 'Zum Zuschauen brauchst du ihn nicht: Gib oben den Joincode ein oder öffne den Einladungslink, den du bekommen hast.'),
         el('p', { class: 'small muted' }, 'Für die Anmeldung speichern wir deine Discord-ID, deinen Anzeigenamen, dein Profilbild und die Sitzungsdaten.'),
         el('a', { class: 'button primary big wide', href: 'auth/login' }, icon('discord'), 'Mit Discord anmelden'))),
   ];
@@ -339,11 +350,20 @@ export async function mount(app, { signal, refresh, connection }) {
   }
   if (signal.aborted) return;
   const parts = [header(me, refresh)];
+  const denied = deniedNote();
+  // whoever is here to watch needs the join code first, not the login
+  const join = () => el('div', { class: 'stack join-stack' }, joinNote(), publicSection(signal, connection));
+  const visitor = !me.can_create && !me.logged_in;
+  if (visitor) {
+    parts.push(intro('Was schauen wir heute?',
+      'YouTube zusammen schauen – synchron, ohne Werbung und mit SponsorBlock. Zum Mitschauen brauchst du nur einen Einladungslink oder Joincode.'));
+  }
+  if (denied) parts.push(denied);
   if (me.can_create) parts.push(...await roomsView(me, signal, connection));
-  else if (!me.logged_in) parts.push(...loginView(me));
+  else if (visitor) parts.push(join(), ...loginView(me));
   else parts.push(...noPermissionView(me));
   if (signal.aborted) return;
-  parts.push(el('div', { class: 'stack join-stack' }, joinNote(), publicSection(signal, connection)));
+  if (!visitor) parts.push(join());
   parts.push(footer());
   clear(app).append(...parts);
 }

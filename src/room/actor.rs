@@ -211,6 +211,7 @@ struct Member {
     discord_id: Option<u64>,
     admin: bool,
     owner: bool,
+    egg: bool,
     sid: String,
     exp: u64,
     state: MemberState,
@@ -239,6 +240,7 @@ impl Member {
             owner: self.owner,
             discord: self.discord,
             admin: self.admin,
+            egg: self.egg,
             state: has_video.then_some(self.state),
         }
     }
@@ -858,6 +860,7 @@ impl Actor {
             discord_id: uid,
             admin,
             owner,
+            egg: false,
             sid,
             exp,
             state: MemberState::Loading,
@@ -991,6 +994,11 @@ impl Actor {
         let name = self.name_of(id);
         match msg {
             ClientMsg::Hello { .. } | ClientMsg::Ping { .. } => {}
+            ClientMsg::Egg => {
+                if self.members.get_mut(&id).is_some_and(|m| !std::mem::replace(&mut m.egg, true)) {
+                    self.broadcast_members();
+                }
+            }
             ClientMsg::Play => {
                 if self.pb.video.is_some() && !self.pb.playing {
                     self.start_pending = false;

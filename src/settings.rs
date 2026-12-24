@@ -11,6 +11,10 @@ use crate::db::{Db, q};
 pub const KEY_CACHE_TTL: &str = "cache_ttl_minutes";
 pub const KEY_ROOM_IDLE: &str = "room_idle_days";
 pub const KEY_CLOUDFLARED: &str = "cloudflared";
+/// "0": every Discord account may log in, not only WatchMasters.
+pub const KEY_LOGIN_RESTRICTED: &str = "login_watchmasters_only";
+/// JSON: event id to on/off, as far as the admin changed it.
+pub const KEY_EVENTS: &str = "events";
 pub const KEY_ROOM_CREATION: &str = "room_creation";
 pub const KEY_KLIPY: &str = "klipy_key";
 /// Shown instead of "rusttogether" in the page; empty = the default.
@@ -107,6 +111,10 @@ pub struct TextSettings {
     pub emote_sets: Vec<crate::emotes::EmoteSource>,
     /// Empty: `DEFAULT_APP_NAME`.
     pub app_name: String,
+    /// Only people who may create rooms can log in; others only for the visit to one room.
+    pub login_watchmasters_only: bool,
+    /// Seasonal events the admin switched on or off.
+    pub events: std::collections::BTreeMap<String, bool>,
 }
 /// Upper bounds the admin page accepts: one week for videos, one year for rooms.
 pub const MAX_CACHE_TTL_MINUTES: u64 = 7 * 24 * 60;
@@ -138,7 +146,7 @@ fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
 impl LiveSettings {
     /// Database values where present, else the configured defaults.
     pub async fn load(cfg: &Config, db: &Db) -> anyhow::Result<LiveSettings> {
-        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret, app_name, tunnel), jf) = db
+        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret, app_name, tunnel, events, restricted), jf) = db
             .call(|c| {
                 Ok((
                     (
@@ -155,6 +163,8 @@ impl LiveSettings {
                         q::setting(c, KEY_DISCORD_SECRET)?,
                         q::setting(c, KEY_APP_NAME)?,
                         q::setting(c, KEY_CLOUDFLARED)?,
+                        q::setting(c, KEY_EVENTS)?,
+                        q::setting(c, KEY_LOGIN_RESTRICTED)?,
                     ),
                     (
                         q::setting(c, KEY_JF_URL)?,
@@ -172,6 +182,8 @@ impl LiveSettings {
             klipy_key: klipy.unwrap_or_default(),
             emote_sets: sets.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
             app_name: app_name.as_deref().and_then(clean_app_name).unwrap_or_default(),
+            login_watchmasters_only: restricted.as_deref() != Some("0"),
+            events: events.and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(),
         };
         let ttl_minutes = stored(ttl, cfg.cache_ttl_secs / 60, MAX_CACHE_TTL_MINUTES.max(cfg.cache_ttl_secs / 60));
         let idle_days = stored(idle, cfg.room_idle_days, MAX_ROOM_IDLE_DAYS.max(cfg.room_idle_days));

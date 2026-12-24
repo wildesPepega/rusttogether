@@ -1,6 +1,7 @@
 import { animateEscape, api, avatar, brand, clear, closeDialog, confirmDialog, el, leave, setAppName, toast } from './api.js';
 import { footer } from './footer.js';
 import { icon } from './icons.js';
+import { EVENTS, setEnabledEvents, testEvent, testedEvent } from './events.js';
 
 function card(color, symbol, title, ...content) {
   return el('section', { class: `note ${color}` },
@@ -164,7 +165,22 @@ function rooms({ settings }) {
       toast(e.message, { kind: 'error' });
     }
   });
-  return card('green', 'door', 'Wer darf Räume erstellen?', form);
+  const only = el('input', { type: 'checkbox', checked: settings.login_watchmasters_only });
+  only.addEventListener('change', async () => {
+    only.disabled = true;
+    try {
+      const result = await api('api/admin/settings', { method: 'PATCH', body: { login_watchmasters_only: only.checked } });
+      settings.login_watchmasters_only = result.settings.login_watchmasters_only;
+      toast('Gespeichert');
+    } catch (e) {
+      only.checked = settings.login_watchmasters_only;
+      toast(e.message, { kind: 'error' });
+    } finally { only.disabled = false; }
+  });
+  return card('green', 'door', 'Wer darf Räume erstellen?', form,
+    el('h3', {}, 'Discord-Login'),
+    el('label', { class: 'check top' }, only, el('span', {}, 'Nur wer Räume erstellen darf',
+      el('small', { class: 'muted block' }, 'Andere Konten werden auf der Startseite abgewiesen. In einem Raum können sie sich anmelden, aber nur für diesen Besuch: Beim Verlassen werden sie abgemeldet.'))));
 }
 
 function rateLimits({ settings }) {
@@ -374,6 +390,36 @@ function jellyfin({ settings }) {
       + 'Als Jellyfin-Admin kannst du stattdessen unter Dashboard › API-Schlüssel einen Schlüssel erstellen.'));
 }
 
+function events({ settings }) {
+  const list = el('ul', { class: 'people' });
+  const render = () => clear(list).append(...EVENTS.map((e) => {
+    const box = el('input', { type: 'checkbox', checked: settings.events[e.id] });
+    box.addEventListener('change', async () => {
+      box.disabled = true;
+      try {
+        settings = (await api('api/admin/settings', { method: 'PATCH', body: { events: { [e.id]: box.checked } } })).settings;
+        setEnabledEvents(EVENTS.filter((x) => settings.events[x.id]).map((x) => x.id));
+        toast(`${e.title} ${box.checked ? 'an' : 'aus'}`);
+      } catch (err) {
+        box.checked = !box.checked;
+        toast(err.message, { kind: 'error' });
+      } finally { box.disabled = false; }
+    });
+    const testing = testedEvent() === e.id;
+    return el('li', { class: 'person' },
+      el('div', {}, el('label', { class: 'check top' }, box, el('span', {}, el('strong', {}, e.title),
+        el('small', { class: 'muted block' }, `${e.when}: ${e.text}`)))),
+      el('button', { class: testing ? 'small accent' : 'small', type: 'button', onclick: () => {
+        testEvent(testing ? null : e.id);
+        toast(testing ? 'Test beendet' : `${e.title} läuft jetzt nur in diesem Tab. Geh in einen Raum, um alles zu sehen.`);
+        render();
+      } }, icon(testing ? 'close' : 'eye'), testing ? 'Beenden' : 'Testen'));
+  }));
+  render();
+  return card('rose', 'sparkle', 'Events', el('p', {}, 'Kleine Effekte an besonderen Tagen. Jeder kann sie im Footer für sich ausschalten.'), list,
+    el('p', { class: 'small muted' }, 'Änderungen sehen andere, sobald sie die Seite neu laden. Es zählt die Uhr des Besuchers, nur Silvester läuft nach deutscher Zeit.'));
+}
+
 function siteName({ settings }) {
   const name = el('input', { name: 'app_name', maxlength: 40, autocomplete: 'off', value: settings.app_name, placeholder: 'rusttogether' });
   const save = el('button', { class: 'primary', type: 'submit' }, icon('check'), 'Speichern');
@@ -433,7 +479,7 @@ function emotes(data) {
 async function fill(container, read = api) {
   try {
     const data = await read('api/admin');
-    clear(container).append(watchmasters(data), rooms(data), cleanup(data), rateLimits(data), siteName(data), jellyfin(data), emotes(data), gifs(data));
+    clear(container).append(watchmasters(data), rooms(data), cleanup(data), rateLimits(data), siteName(data), events(data), jellyfin(data), emotes(data), gifs(data));
   } catch (e) {
     clear(container).append(el('p', { class: 'error center' }, e.message));
   }

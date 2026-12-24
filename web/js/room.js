@@ -10,6 +10,8 @@ import { footer } from './footer.js';
 import { isLink, formatViews, waitingText, guestAvatar, SearchQueue, Seen, keepInputs, retryDelay } from './ui.js';
 import { jellyfinBrowser, baseVideo, isJellyfin } from './jellyfin.js';
 import { updatePage } from './update.js';
+import { eventOn, setClockOffset } from './events.js';
+import { allEggsFound } from './party.js';
 
 /** Same limit as the server. */
 const MAX_NAME = 20;
@@ -37,7 +39,13 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
   let reconnectTimer;
   let socketTimeout;
   let lastPongAt = 0;
-  signal.addEventListener('abort', teardown, { once: true });
+  signal.addEventListener('abort', () => {
+    teardown();
+    // the address changes right after this; a reload of the same room keeps the login
+    queueMicrotask(() => {
+      if (!location.pathname.endsWith(`/r/${st.token}`)) endRoomLogin();
+    });
+  }, { once: true });
 
   const st = {
     token: location.pathname.split('/').filter(Boolean).pop(),
@@ -179,17 +187,28 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         el('a', { class: 'button primary', href: './' }, 'Zur Startseite'))));
   }
 
+  /** A login that was only for this room ends with the visit. */
+  async function endRoomLogin() {
+    if (!st.me?.room_only) return;
+    st.me = { logged_in: false };
+    // if this fails, the server ends it a few minutes later
+    try { await api('auth/logout', { method: 'POST' }); } catch { /* see above */ }
+  }
+
   function leaveRoom() {
     const name = (st.room && st.room.name) || st.roomName;
+    const loggedOut = !!st.me?.room_only;
     teardown();
+    const ended = endRoomLogin();
     const watchMaster = st.me && st.me.can_create;
     clear(app).append(pageShell(
       el('section', { class: 'note mint tilt-l center' },
         el('span', { class: 'doodle' }, icon('door')),
         el('h2', {}, 'Du hast den Raum verlassen'),
         el('p', {}, name ? `„${name}“ läuft ohne dich weiter. ` : '', 'Mit dem Einladungslink kommst du jederzeit zurück.'),
+        loggedOut ? el('p', { class: 'small muted' }, 'Deine Discord-Anmeldung galt nur für diesen Raum. Du bist jetzt abgemeldet.') : null,
         el('div', { class: 'row center-row' },
-          el('button', { class: 'primary', onclick: refresh }, icon('door'), 'Wieder beitreten'),
+          el('button', { class: 'primary', onclick: () => ended.then(refresh) }, icon('door'), 'Wieder beitreten'),
           watchMaster ? el('a', { class: 'button', href: './' }, 'Zu meinen Räumen') : null))));
   }
 
@@ -306,7 +325,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     ws.onopen = () => {
       ws.send(JSON.stringify({
         t: 'hello',
-        name: st.me && st.me.logged_in ? null : savedName(),
+        // the login may have ended meanwhile: then the visitor stays as a guest with this name
+        name: st.me?.logged_in ? [...st.me.name].slice(0, MAX_NAME).join('') : savedName(),
         client_id: clientId(),
         tab_id: tabId(),
         password: sessionStorage.getItem(passwordKey()),
@@ -405,6 +425,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         st.samples.push({ c0: m.c, s: m.s, c1: Date.now() / 1000 });
         if (st.samples.length > 15) st.samples.shift();
         st.offset = estimateOffset(st.samples);
+        setClockOffset(st.offset);
         return;
       }
       case 'playback':
@@ -532,9 +553,15 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     st.segVideo = m.current ? m.current.video : null;
     st.invite = m.invite || st.invite;
     st.offset = m.server_time - Date.now() / 1000;
+    setClockOffset(st.offset);
     st.samples = [];
     st.reported = null;
     st.loadFailed = null;
+    // the login ended while the connection was gone
+    if (st.me?.logged_in && !m.members.find((x) => x.id === m.you)?.discord) {
+      st.me = { logged_in: false };
+      st.ui?.discordHint.replaceWith(st.ui.discordHint = discordHint());
+    }
     if (!st.ui) buildUi();
     st.ui.search.resetPending();
     if (st.player) st.player.token = st.mediaToken;
@@ -546,6 +573,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     renderTitle();
     renderAll();
     connection.socket(true);
+    if (allEggsFound()) send({ t: 'egg' });
     startPings();
     scheduleTokenRefresh();
     if (st.player && st.player.loaded) st.player.loaded = null; // reload with the new token/state
@@ -906,6 +934,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
 
   // ---------- layout ----------
 
+  function discordHint() {
+    return st.me?.logged_in
+      ? el('p', { class: 'discord-hint muted small' }, icon('discord'), st.me.room_only ? 'Mit Discord angemeldet, nur für diesen Raum. ' : 'Mit Discord angemeldet. ',
+        el('button', { class: 'link', type: 'button', onclick: discordLogout }, 'Abmelden'))
+      : el('p', { class: 'discord-hint muted small' }, icon('discord'),
+        el('a', { href: discordLoginUrl() }, 'Mit Discord anmelden'), ' – optional, für Namen und Profilbild.');
+  }
+
   function buildUi() {
     view = new AbortController();
     const playerRoot = el('div', { class: 'player' });
@@ -953,18 +989,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       send({ t: 'rename', name: ui.renameInput.value });
     });
     ui.historyList = el('ul', { class: 'history' });
-    const discordHint = () => (st.me && st.me.logged_in
-      ? el('p', { class: 'discord-hint muted small' }, icon('discord'), 'Mit Discord angemeldet. ',
-        el('button', { class: 'link', type: 'button', onclick: discordLogout }, 'Abmelden'))
-      : el('p', { class: 'discord-hint muted small' }, icon('discord'),
-        el('a', { href: discordLoginUrl() }, 'Mit Discord anmelden'), ' – optional, für Namen und Profilbild.'));
+    ui.discordHint = discordHint();
 
     ui.tabs = el('nav', { class: 'tabs', role: 'tablist' }, TABS.map(tabButton));
     ui.panels = el('div', { class: 'panels' },
       el('div', { dataset: { panel: 'queue' } }, ui.queueList),
       el('div', { class: 'chat-panel', dataset: { panel: 'chat' } }, ui.chatList, picker.picker, gifs ? gifs.picker : null, chatForm),
       el('div', { dataset: { panel: 'log' } }, ui.logList),
-      el('div', { dataset: { panel: 'members' } }, renameForm, discordHint(), ui.memberList),
+      el('div', { dataset: { panel: 'members' } }, renameForm, ui.discordHint, ui.memberList),
       el('div', { dataset: { panel: 'history' } }, ui.historyList));
 
     ui.dialog = animateEscape(el('dialog', { class: 'settings' }));
@@ -1034,6 +1066,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       }
     });
     syncTimer = setInterval(() => syncPlayer(false), 500);
+    document.addEventListener('rt-eggs', () => send({ t: 'egg' }), { signal: view.signal });
     document.addEventListener('keydown', onKey, { signal: view.signal });
     // Phones freeze background tabs: on return, check the socket, measure the clock again and catch up.
     const onVisible = () => {
@@ -1249,6 +1282,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
             el('span', { class: `member-name c${nameColor(m.name)}`, title: m.name }, m.name),
             m.id === st.you ? el('span', { class: 'muted small' }, '(du)') : null),
           el('div', { class: 'member-tags' },
+            m.egg && eventOn('easter') ? el('span', { class: 'egg small-egg', role: 'img', 'aria-label': 'Hat alle Ostereier gefunden', title: 'Hat alle Ostereier gefunden' }) : null,
             m.owner ? el('span', { class: 'badge owner-badge', title: 'Raumbesitzer' }, icon('crown'), 'Besitzer') : null,
             m.admin ? el('span', { class: 'badge admin-badge' }, icon('shield'), 'Admin') : null,
             st.current && m.state ? el('span', { class: `state state-${m.state}` },
@@ -1686,7 +1720,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       return;
     }
     try {
-      st.me = await connection.read('api/me');
+      st.me = await connection.read(`api/me?room=${encodeURIComponent(st.token)}`);
     } catch {
       st.me = { logged_in: false };
     }

@@ -27,6 +27,8 @@ pub struct AppState {
     /// A room connection that says nothing for this long is dead.
     pub ws_idle: Duration,
     pub oauth_states: Arc<crate::auth::discord::OAuthStates>,
+    pub room_logins: Arc<crate::auth::session::RoomLogins>,
+    pub room_login_grace: Duration,
     pub emotes: Arc<crate::emotes::Emotes>,
     pub live: Arc<crate::settings::LiveSettings>,
     pub setup: Arc<crate::setup::Setup>,
@@ -42,6 +44,7 @@ pub struct Overrides {
     pub segments: Option<Arc<dyn SegmentSource>>,
     pub ready_timeout: Option<Duration>,
     pub ws_idle: Option<Duration>,
+    pub room_login_grace: Option<Duration>,
 }
 
 impl AppState {
@@ -95,6 +98,8 @@ impl AppState {
             limits,
             ws_idle: ov.ws_idle.unwrap_or(Duration::from_secs(90)),
             oauth_states: Arc::default(),
+            room_logins: Arc::default(),
+            room_login_grace: ov.room_login_grace.unwrap_or(crate::auth::session::ROOM_LOGIN_GRACE),
         })
     }
 

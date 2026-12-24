@@ -18,6 +18,8 @@ pub struct SessionRow {
     pub can_create: bool,
     pub role_checked_at: i64,
     pub expires_at: i64,
+    /// Logged in for this room only (see `auth::session::may_log_in`).
+    pub room_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -179,6 +181,10 @@ INSERT INTO bans (room_id, client_id, name, reason, created_at)
 UPDATE rooms SET banned = '[]';
 ";
 
+const SCHEMA_V5: &str = "
+ALTER TABLE sessions ADD COLUMN room_id INTEGER;
+";
+
 /// Gives every room without a join code a fresh unique one.
 fn fill_join_codes(c: &Connection) -> rusqlite::Result<()> {
     let ids: Vec<i64> = c.prepare("SELECT id FROM rooms WHERE join_code IS NULL")?.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?;
@@ -221,6 +227,12 @@ fn migrate(c: &mut Connection) -> rusqlite::Result<()> {
         tx.execute_batch(SCHEMA_V4)?;
         fill_join_codes(&tx)?;
         tx.execute_batch("PRAGMA user_version = 4;")?;
+        tx.commit()?;
+    }
+    if v < 5 {
+        let tx = c.transaction()?;
+        tx.execute_batch(SCHEMA_V5)?;
+        tx.execute_batch("PRAGMA user_version = 5;")?;
         tx.commit()?;
     }
     Ok(())
@@ -287,7 +299,7 @@ pub mod q {
         serde_json::from_str(&s).unwrap_or_default()
     }
 
-    const SESSION_COLS: &str = "id, discord_id, name, avatar, access_token, refresh_token, token_expires, can_create, role_checked_at, expires_at";
+    const SESSION_COLS: &str = "id, discord_id, name, avatar, access_token, refresh_token, token_expires, can_create, role_checked_at, expires_at, room_id";
     const ROOM_COLS: &str =
         "id, owner_id, name, invite_token, categories, current_video, current_title, current_duration, current_added_by, position, banned, shared, owner_name, listed, password_hash, \
          COALESCE(join_code, ''), owner_guest";
@@ -304,6 +316,7 @@ pub mod q {
             can_create: r.get(7)?,
             role_checked_at: r.get(8)?,
             expires_at: r.get(9)?,
+            room_id: r.get(10)?,
         })
     }
 
@@ -340,7 +353,7 @@ pub mod q {
 
     pub fn insert_session(c: &Connection, s: &SessionRow) -> rusqlite::Result<()> {
         c.execute(
-            &format!("INSERT INTO sessions ({SESSION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"),
+            &format!("INSERT INTO sessions ({SESSION_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)"),
             params![
                 s.id,
                 s.discord_id as i64,
@@ -351,7 +364,8 @@ pub mod q {
                 s.token_expires,
                 s.can_create,
                 s.role_checked_at,
-                s.expires_at
+                s.expires_at,
+                s.room_id
             ],
         )?;
         Ok(())
@@ -690,6 +704,7 @@ mod tests {
             can_create: true,
             role_checked_at: 5,
             expires_at: exp,
+            room_id: None,
         }
     }
 
@@ -931,6 +946,7 @@ mod tests {
             can_create: false,
             role_checked_at: 0,
             expires_at: exp,
+            room_id: None,
         };
         q::insert_session(&c, &s("a", 1, "Alt", 100)).unwrap();
         q::insert_session(&c, &s("b", 1, "Neu", 300)).unwrap();

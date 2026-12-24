@@ -1,3 +1,7 @@
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -49,6 +53,12 @@ pub fn effective_can_create(st: &AppState, s: &SessionRow) -> bool {
         || (uses_roles(&cfg.discord) && s.can_create)
 }
 
+/// Whether this account may be logged in everywhere. Others (when the admin restricts the login, which is
+/// the default) can only log in for the visit to one room. During the setup nobody has any rights yet.
+pub fn may_log_in(st: &AppState, s: &SessionRow) -> bool {
+    !st.setup.done() || !st.live.text().login_watchmasters_only || effective_can_create(st, s)
+}
+
 /// Re-checks the Discord role every 10 minutes (refreshing the token when needed).
 /// When Discord cannot be asked, the last known value stays and the next check is in 10 minutes.
 async fn recheck_role(st: &AppState, mut s: SessionRow) -> SessionRow {
@@ -82,8 +92,8 @@ async fn recheck_role(st: &AppState, mut s: SessionRow) -> SessionRow {
     s
 }
 
-/// The logged-in session for these request headers, if any.
-pub async fn session_from_headers(st: &AppState, headers: &HeaderMap) -> Option<SessionRow> {
+/// The session of these request headers, also one that is good for a single room only.
+pub async fn any_session(st: &AppState, headers: &HeaderMap) -> Option<SessionRow> {
     let id = cookie(headers, SESSION_COOKIE)?;
     if id.is_empty() || id.len() > 64 {
         return None;
@@ -93,9 +103,77 @@ pub async fn session_from_headers(st: &AppState, headers: &HeaderMap) -> Option<
     Some(recheck_role(st, s).await)
 }
 
-/// Discord identity for a WebSocket join: (user id, display name, avatar hash).
-pub async fn discord_identity(st: &AppState, headers: &HeaderMap) -> Option<DiscordIdentity> {
-    session_from_headers(st, headers).await.map(|s| (s.discord_id, s.name, s.avatar))
+/// The logged-in session for these request headers, if it counts everywhere.
+pub async fn session_from_headers(st: &AppState, headers: &HeaderMap) -> Option<SessionRow> {
+    any_session(st, headers).await.filter(|s| may_log_in(st, s))
+}
+
+/// The session as it counts in this room, and whether it ends when the visit does.
+pub async fn session_in_room(st: &AppState, headers: &HeaderMap, room: i64) -> Option<(SessionRow, bool)> {
+    let s = any_session(st, headers).await?;
+    if may_log_in(st, &s) {
+        return Some((s, false));
+    }
+    (s.room_id == Some(room)).then_some((s, true))
+}
+
+/// Discord identity for a WebSocket join, and the session to end after the visit.
+pub async fn discord_identity(st: &AppState, headers: &HeaderMap, room: i64) -> (Option<DiscordIdentity>, Option<String>) {
+    match session_in_room(st, headers, room).await {
+        Some((s, room_only)) => (Some((s.discord_id, s.name, s.avatar)), room_only.then_some(s.id)),
+        None => (None, None),
+    }
+}
+
+/// How long a room login survives without a connection: a reload or a phone that lost its network
+/// must not log anybody out. The leave button logs out at once.
+pub const ROOM_LOGIN_GRACE: Duration = Duration::from_secs(300);
+
+/// Open connections of room logins: session id to their number and when the last one closed.
+#[derive(Default)]
+pub struct RoomLogins(Mutex<HashMap<String, (usize, Instant)>>);
+
+/// One open connection of a room login. When the last one is gone for a while, the session ends.
+pub struct RoomLogin {
+    st: AppState,
+    id: String,
+}
+
+impl RoomLogin {
+    pub fn open(st: &AppState, id: String) -> RoomLogin {
+        let mut map = st.room_logins.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(id.clone()).or_insert((0, Instant::now())).0 += 1;
+        drop(map);
+        RoomLogin { st: st.clone(), id }
+    }
+}
+
+impl Drop for RoomLogin {
+    fn drop(&mut self) {
+        let mut map = self.st.room_logins.0.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = map.get_mut(&self.id) else { return };
+        *entry = (entry.0.saturating_sub(1), Instant::now());
+        if entry.0 > 0 {
+            return;
+        }
+        drop(map);
+        let (st, id) = (self.st.clone(), std::mem::take(&mut self.id));
+        let Ok(rt) = tokio::runtime::Handle::try_current() else { return };
+        rt.spawn(async move {
+            tokio::time::sleep(st.room_login_grace).await;
+            {
+                let mut map = st.room_logins.0.lock().unwrap_or_else(|e| e.into_inner());
+                // back in the room, or left again later: that connection has its own timer
+                if !map.get(&id).is_some_and(|(open, left)| *open == 0 && left.elapsed() >= st.room_login_grace) {
+                    return;
+                }
+                map.remove(&id);
+            }
+            if let Err(e) = st.db.call(move |c| q::delete_session(c, &id)).await {
+                tracing::warn!("Raum-Anmeldung beenden: {e:#}");
+            }
+        });
+    }
 }
 
 /// The guest owner key from the cookie, if it has the right shape.

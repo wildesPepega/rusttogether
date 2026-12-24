@@ -78,6 +78,10 @@ async fn env() -> Env {
 }
 
 async fn env_idle(ws_idle: Option<Duration>) -> Env {
+    env_with(Overrides { ws_idle, ..Default::default() }).await
+}
+
+async fn env_with(ov: Overrides) -> Env {
     let dir = tempfile::tempdir().unwrap();
     let cfg = Arc::new(test_config(dir.path(), &[]));
     let db = support::ready_db();
@@ -89,8 +93,7 @@ async fn env_idle(ws_idle: Option<Duration>) -> Env {
             media: Some(Arc::new(FakeMedia { tx, prepares: AtomicUsize::new(0) })),
             segments: Some(Arc::new(FakeSegments)),
             ready_timeout: Some(Duration::from_millis(200)),
-            ws_idle,
-            ..Default::default()
+            ..ov
         },
     )
     .await
@@ -633,6 +636,7 @@ async fn connect_owner(e: &Env) -> Client {
         can_create: true,
         role_checked_at: now,
         expires_at: now + 3600,
+        room_id: Some(e.room_id),
     };
     e.state.db.call(move |c| q::insert_session(c, &s)).await.unwrap();
     connect_with(e, "rt_session=sess123", "http://localhost:8080").await
@@ -674,6 +678,31 @@ async fn discord_session_identifies_owner() {
 }
 
 #[tokio::test]
+async fn room_login_ends_after_the_visit() {
+    let e = env_with(Overrides { room_login_grace: Some(Duration::from_millis(400)), ..Default::default() }).await;
+    let alive = async || e.state.db.call(|c| q::get_session(c, "sess123", 0)).await.unwrap().is_some();
+    let mut a = connect_owner(&e).await;
+    assert_eq!(a.welcome().await["name"], "Paul");
+    // a reload: gone and back within the grace period
+    drop(a);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut a = connect_with(&e, "rt_session=sess123", "http://localhost:8080").await;
+    assert_eq!(a.welcome().await["name"], "Paul");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(alive().await, "still in the room");
+    drop(a);
+    for _ in 0..40 {
+        if !alive().await {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!alive().await, "left for good");
+    let mut a = connect_with(&e, "rt_session=sess123", "http://localhost:8080").await;
+    assert_eq!(a.welcome().await["name"], "Gast");
+}
+
+#[tokio::test]
 async fn admin_badge_comes_only_from_the_discord_session() {
     let e = env().await;
     let now = rusttogether::util::now_unix() as i64;
@@ -688,6 +717,7 @@ async fn admin_badge_comes_only_from_the_discord_session() {
         can_create: true,
         role_checked_at: now,
         expires_at: now + 3600,
+        room_id: None,
     };
     e.state.db.call(move |c| q::insert_session(c, &session)).await.unwrap();
     let mut guest = Client::connect(&e, &e.token, "Admin", "ca").await;
@@ -926,6 +956,19 @@ async fn adding_videos_is_limited() {
     a.send(add.clone()).await;
     a.send(add).await;
     assert_eq!(a.expect(1000, is("error")).await["message"], "Zu viele neue Videos – warte kurz");
+}
+
+#[tokio::test]
+async fn everyone_sees_who_found_the_eggs() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    assert_eq!(a.welcome().await["members"][0]["egg"], false);
+    let mut b = Client::connect(&e, &e.token, "Ben", "cb").await;
+    b.welcome().await;
+    a.send(json!({"t": "egg"})).await;
+    let m = b.expect(1000, is("members")).await;
+    let egg = |name: &str| m["members"].as_array().unwrap().iter().find(|x| x["name"] == name).unwrap()["egg"].clone();
+    assert_eq!((egg("Anna"), egg("Ben")), (json!(true), json!(false)));
 }
 
 #[tokio::test]
