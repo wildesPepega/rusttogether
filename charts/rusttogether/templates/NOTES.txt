@@ -1,0 +1,19 @@
+{{- $fullname := include "rusttogether.fullname" . -}}
+{{- $url := include "rusttogether.publicUrl" . -}}
+{{- if $url }}
+rusttogether will be at {{ $url }}
+{{- else }}
+No public address is set, so rusttogether assumes http://localhost:8080. To try it:
+
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ $fullname }} 8080:8080
+
+Set publicUrl or ingress.host for everything else.
+{{- end }}
+
+On the first start the log shows the setup link:
+
+  kubectl -n {{ .Release.Namespace }} logs deploy/{{ $fullname }} | grep /setup
+{{- if not .Values.data.persistent }}
+
+WARNING: data.persistent is false. Rooms and settings are lost when the pod is replaced.
+{{- end }}

@@ -1,0 +1,116 @@
+{{- $fullname := include "rusttogether.fullname" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}
+  labels:
+    {{- include "rusttogether.labels" . | nindent 4 }}
+spec:
+  # One server owns the rooms and the SQLite database, so there is never a second pod, not even during an update.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "rusttogether.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "rusttogether.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      automountServiceAccountToken: false
+      # Service links set variables such as SERVER_PORT=tcp://… for a service called "server".
+      enableServiceLinks: false
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: rusttogether
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          env:
+            {{- with include "rusttogether.publicUrl" . }}
+            - name: RT_PUBLIC_URL
+              value: {{ . | quote }}
+            {{- end }}
+            - name: RT_CACHE_MAX_GB
+              value: {{ .Values.cache.maxGb | quote }}
+            {{- range $name, $value := .Values.env }}
+            {{- /* Helm reads numbers as floats, which would turn a Discord id into 1.2345678901234568e+17 */}}
+            {{- if contains "e+" (toString $value) }}
+            {{- fail (printf "env.%s: put the number in quotes" $name) }}
+            {{- end }}
+            - name: {{ $name }}
+              value: {{ $value | toString | quote }}
+            {{- end }}
+          {{- with .Values.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ . }}
+          {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+          # yt-dlp may update for up to a minute before the server starts
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 3
+            failureThreshold: 60
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            timeoutSeconds: 5
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: /app/data
+            - name: cache
+              mountPath: /app/cache
+      volumes:
+        - name: data
+          {{- if .Values.data.persistent }}
+          persistentVolumeClaim:
+            claimName: {{ .Values.data.existingClaim | default (printf "%s-data" $fullname) }}
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
+        - name: cache
+          {{- if .Values.cache.persistent }}
+          persistentVolumeClaim:
+            claimName: {{ $fullname }}-cache
+          {{- else }}
+          emptyDir:
+            sizeLimit: {{ .Values.cache.size }}
+          {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

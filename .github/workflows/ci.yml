@@ -1,0 +1,69 @@
+name: CI
+
+on:
+  pull_request:
+  workflow_dispatch:
+  # release.yml runs these jobs on main and publishes the packages they built
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  # pinned, so that a new clippy lint cannot block a release
+  RUST_VERSION: 1.101.0
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --component clippy && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: node --test web/tests/*.test.mjs
+      - name: Egg is up to date
+        run: |
+          python3 -I egg/build-egg.py
+          git diff --exit-code egg/ || { echo "::error::Run python3 -I egg/build-egg.py and commit the result."; exit 1; }
+
+  chart:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: helm lint --strict charts/rusttogether
+      - name: Render with defaults and with everything on
+        run: |
+          helm template rt charts/rusttogether
+          helm template rt charts/rusttogether -f charts/rusttogether/ci/full-values.yaml
+
+  package:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install "$RUST_VERSION" --profile minimal --target x86_64-unknown-linux-musl && rustup default "$RUST_VERSION"
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-zigbuild and zig
+        run: |
+          python3 -m venv "$RUNNER_TEMP/zig"
+          "$RUNNER_TEMP/zig/bin/pip" install --quiet cargo-zigbuild==0.25.1 ziglang==0.17.1
+          echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+      - run: scripts/build-release.sh
+      - run: docker build --pull -t rusttogether:ci .
+      - run: scripts/test-image.sh rusttogether:ci
+      - uses: actions/upload-artifact@v7
+        with:
+          name: packages
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            dist/rusttogether
+            dist/rusttogether-linux-x86_64
+            dist/rusttogether-linux-x86_64.sha256
+            dist/egg-rusttogether.json
+            rusttogether-linux-x86_64.tar.gz
+            rusttogether-pterodactyl.zip

@@ -1,0 +1,21 @@
+env:
+  RT_MAX_HEIGHT: 1440
+  RT_LOG_CHAT: false
+existingSecret: rusttogether
+imagePullSecrets: [{name: ghcr}]
+data:
+  storageClass: fast
+cache:
+  persistent: true
+  storageClass: slow
+ingress:
+  enabled: true
+  className: nginx
+  host: watch.example.com
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  tls:
+    - secretName: watch-tls
+      hosts: [watch.example.com]
+podLabels: {team: movies}
+tolerations: [{key: media, operator: Exists}]

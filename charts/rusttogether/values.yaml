@@ -1,0 +1,87 @@
+image:
+  repository: ghcr.io/wildespepega/rusttogether
+  # Default: the version of the chart
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Address people type into the browser, e.g. https://watch.example.com
+# Default: the ingress host, with https if ingress.tls is set
+publicUrl: ""
+
+# Every other setting from the README. Put ids and other long numbers in quotes.
+#   RT_MAX_HEIGHT: "1440"
+#   RT_ALLOWED_USER_IDS: "123456789012345678"
+env: {}
+
+# Name of an existing Secret whose keys are settings, e.g. RT_DISCORD_CLIENT_ID, RT_DISCORD_CLIENT_SECRET, RT_SECRET
+existingSecret: ""
+
+# Rooms, settings and secrets (SQLite). Back this up.
+data:
+  # false: everything is lost when the pod is replaced
+  persistent: true
+  # Use this PersistentVolumeClaim instead of creating one
+  existingClaim: ""
+  storageClass: ""
+  size: 2Gi
+  # Extra annotations for the claim. The default keeps it on `helm uninstall`.
+  annotations:
+    helm.sh/resource-policy: keep
+
+# Downloaded videos. Losing them is harmless.
+cache:
+  # RT_CACHE_MAX_GB
+  maxGb: 20
+  # Size of the volume. Leave room above maxGb: Kubernetes evicts the pod when an emptyDir is full.
+  size: 25Gi
+  # false: an emptyDir on the node's disk
+  persistent: false
+  storageClass: ""
+
+service:
+  type: ClusterIP
+  port: 80
+  annotations: {}
+
+ingress:
+  enabled: false
+  className: ""
+  # The proxy must allow WebSockets with long read timeouts, for ingress-nginx:
+  #   nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  annotations: {}
+  host: ""
+  # e.g. [{secretName: watch-tls, hosts: [watch.example.com]}]
+  tls: []
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 256Mi
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+# No readOnlyRootFilesystem: yt-dlp updates itself in the container.
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop: [ALL]
+
+# The image exists for x86_64 only.
+nodeSelector:
+  kubernetes.io/arch: amd64
+tolerations: []
+affinity: {}
+
+nameOverride: ""
+fullnameOverride: ""

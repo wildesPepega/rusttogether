@@ -1,0 +1,92 @@
+name: Release
+
+# Every push to main is tested. If Cargo.toml then names a version without a GitHub release, it is released.
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+
+jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
+  version:
+    # a fork that syncs main must not publish releases of its own
+    if: ${{ !github.event.repository.fork }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          test -n "$version"
+          released=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+          if grep -Fxq "v$version" <<< "$released"; then new=false; else new=true; fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "new=$new" >> "$GITHUB_OUTPUT"
+          echo "::notice::version $version, new: $new"
+
+  publish:
+    needs: [ci, version]
+    if: needs.version.outputs.new == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      packages: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: packages
+      - name: Check the version of the binary
+        run: |
+          chmod 755 dist/rusttogether dist/rusttogether-linux-x86_64
+          test "$(dist/rusttogether --version)" = "rusttogether $VERSION"
+          (cd dist && sha256sum -c rusttogether-linux-x86_64.sha256)
+      - name: Build the image
+        run: |
+          # image names must be lower case
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "CHARTS=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/charts" >> "$GITHUB_ENV"
+          docker build --pull -t rusttogether:release \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$VERSION" .
+          scripts/test-image.sh rusttogether:release
+      - name: Push the image and the chart
+        run: |
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          helm registry login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          docker tag rusttogether:release "$IMAGE:$VERSION"
+          docker push "$IMAGE:$VERSION"
+          helm package charts/rusttogether --version "$VERSION" --app-version "$VERSION"
+          helm push "rusttogether-$VERSION.tgz" "oci://$CHARTS"
+      # Pterodactyl servers install the latest release at their next start, so it comes after the image and the chart.
+      # The tag must be "v" plus the Cargo version: the egg compares it with `rusttogether --version`.
+      - name: Publish the GitHub release
+        run: |
+          gh release create "v$VERSION" --target "$GITHUB_SHA" --title "rusttogether v$VERSION" --generate-notes --latest \
+            dist/rusttogether-linux-x86_64 \
+            dist/rusttogether-linux-x86_64.sha256 \
+            rusttogether-linux-x86_64.tar.gz \
+            rusttogether-pterodactyl.zip \
+            dist/egg-rusttogether.json
+      - name: Move the latest tag of the image
+        run: |
+          docker tag rusttogether:release "$IMAGE:latest"
+          docker push "$IMAGE:latest"
