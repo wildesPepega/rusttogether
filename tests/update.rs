@@ -12,6 +12,9 @@ use sha2::{Digest, Sha256};
 
 const NEW: &str = "#!/bin/sh\necho \"rusttogether 9.9.9\"\n";
 
+/// A child forked by one test briefly inherits the binary another is still writing; starting that one then fails with ETXTBSY.
+static STARTS_BINARY: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Serves releases/latest -> tag v9.9.9 and its assets; `bin` and `sum` override what is served.
 async fn fake_github(bin: &'static str, sum: Option<String>) -> String {
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -39,6 +42,7 @@ fn leftovers(dir: &Path) -> Vec<String> {
 
 #[tokio::test]
 async fn a_newer_release_replaces_the_binary() {
+    let _guard = STARTS_BINARY.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let exe = old_exe(dir.path());
     let base = fake_github(NEW, None).await;
@@ -70,6 +74,7 @@ async fn a_wrong_checksum_keeps_the_old_binary() {
 
 #[tokio::test]
 async fn a_binary_that_does_not_report_the_release_version_is_not_installed() {
+    let _guard = STARTS_BINARY.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let exe = old_exe(dir.path());
     let base = fake_github("#!/bin/sh\necho \"rusttogether 1.0.0\"\n", None).await;
