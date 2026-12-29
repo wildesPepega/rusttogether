@@ -4,7 +4,7 @@ A self-hosted server for watching YouTube together: one shared, synchronized pla
 
 > **The whole user interface is in German.** Buttons, messages, the setup wizard, the admin page and the server console are German. This README is in English.
 
-It is a single Linux binary with the web interface and SQLite built in. It runs natively on any Linux machine or as a [Pterodactyl](https://pterodactyl.io) server.
+It is a single Linux binary with the web interface and SQLite built in. It runs natively on any Linux machine, as a container, on Kubernetes or as a [Pterodactyl](https://pterodactyl.io) server.
 
 ## Contents
 
@@ -13,19 +13,21 @@ It is a single Linux binary with the web interface and SQLite built in. It runs 
 3. [Requirements](#requirements)
 4. [Quick start (Linux, without Pterodactyl)](#quick-start-linux-without-pterodactyl)
 5. [Running on Pterodactyl](#running-on-pterodactyl)
-6. [First start: the setup](#first-start-the-setup)
-7. [Configuration](#configuration)
-8. [Discord application and room permissions](#discord-application-and-room-permissions)
-9. [Reverse proxy (HTTPS)](#reverse-proxy-https)
-10. [When YouTube blocks the server](#when-youtube-blocks-the-server)
-11. [Emotes, GIFs and subtitles](#emotes-gifs-and-subtitles)
-12. [Jellyfin](#jellyfin)
-13. [Housekeeping and logs](#housekeeping-and-logs)
-14. [Files and folders](#files-and-folders)
-15. [Commands](#commands)
-16. [Updating](#updating)
-17. [Privacy and third-party services](#privacy-and-third-party-services)
-18. [Development](#development)
+6. [Running with Docker](#running-with-docker)
+7. [Running on Kubernetes (Helm)](#running-on-kubernetes-helm)
+8. [First start: the setup](#first-start-the-setup)
+9. [Configuration](#configuration)
+10. [Discord application and room permissions](#discord-application-and-room-permissions)
+11. [Reverse proxy (HTTPS)](#reverse-proxy-https)
+12. [When YouTube blocks the server](#when-youtube-blocks-the-server)
+13. [Emotes, GIFs and subtitles](#emotes-gifs-and-subtitles)
+14. [Jellyfin](#jellyfin)
+15. [Housekeeping and logs](#housekeeping-and-logs)
+16. [Files and folders](#files-and-folders)
+17. [Commands](#commands)
+18. [Updating](#updating)
+19. [Privacy and third-party services](#privacy-and-third-party-services)
+20. [Development](#development)
 
 ## Features
 
@@ -62,7 +64,7 @@ Helper programs the server calls:
 ## Requirements
 
 - Linux. The release binary (x86_64) is static (musl) and needs no libraries. On other architectures such as aarch64, build from source; `install-tools.sh` supports x86_64 and aarch64.
-- `yt-dlp`, `deno` (or `node`) and `ffmpeg`. `install-tools.sh` downloads all three into `bin/` without root, and the Pterodactyl egg does the same.
+- `yt-dlp`, `deno` (or `node`) and `ffmpeg`. `install-tools.sh` downloads all three into `bin/` without root, and the Pterodactyl egg does the same. The container image contains them.
 - A Discord application (free, takes two minutes, see [below](#discord-application-and-room-permissions)).
 - For use beyond your own machine: a domain or public IP, ideally behind a [reverse proxy with HTTPS](#reverse-proxy-https).
 
@@ -119,6 +121,54 @@ Egg variables that only exist on Pterodactyl:
 yt-dlp updates itself at every start and once a day while running. The release asset `rusttogether-pterodactyl.zip` is only needed for panels without internet access: unpack it into the server's main folder.
 
 `deploy/ANLEITUNG.txt` contains the same steps in German for the people who run the panel.
+
+## Running with Docker
+
+The image `ghcr.io/wildespepega/rusttogether` (x86_64) contains the server, yt-dlp, deno and ffmpeg. Each release has a tag such as `0.3.8`; `latest` is the newest one.
+
+```sh
+docker run -d --name rusttogether --restart unless-stopped -p 8080:8080 \
+  -e RT_PUBLIC_URL=https://watch.example.com \
+  -v rusttogether-data:/app/data -v rusttogether-cache:/app/cache \
+  ghcr.io/wildespepega/rusttogether:latest
+docker logs rusttogether      # shows the setup link
+```
+
+Pass every other [setting](#configuration) with `-e` or put them into a file for `--env-file`. The server runs as user 1000, so a host folder mounted instead of a volume must be writable for that user. yt-dlp updates itself whenever the container starts and once a day after that.
+
+## Running on Kubernetes (Helm)
+
+The chart has the same version as the program:
+
+```sh
+helm install rusttogether oci://ghcr.io/wildespepega/charts/rusttogether \
+  --namespace rusttogether --create-namespace -f values.yaml
+kubectl -n rusttogether logs deploy/rusttogether | grep /setup      # the setup link
+```
+
+A `values.yaml` for ingress-nginx with cert-manager:
+
+```yaml
+ingress:
+  enabled: true
+  className: nginx
+  host: watch.example.com
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+  tls:
+    - secretName: watch-tls
+      hosts: [watch.example.com]
+env:
+  RT_MAX_HEIGHT: "1440"
+existingSecret: rusttogether      # optional, with keys such as RT_DISCORD_CLIENT_SECRET
+```
+
+- `RT_PUBLIC_URL` follows from the ingress host. Without an ingress, set `publicUrl`.
+- `data/` is on a 2 GiB volume that stays after `helm uninstall`. The video cache is on the node's disk unless you set `cache.persistent=true`.
+- There is always exactly one pod, because the rooms live in the server's memory and its SQLite database. An update therefore interrupts playback for a moment.
+
+All values are in [`charts/rusttogether/values.yaml`](charts/rusttogether/values.yaml).
 
 ## First start: the setup
 
@@ -391,6 +441,8 @@ Back up `data/` first. The database is migrated automatically.
 
 - **Pterodactyl:** a restart is enough. From v0.2.3 on, rusttogether updates itself at start (checked against the release's `.sha256`), whatever the server's startup command looks like. Turn it off with `AUTO_UPDATE=false` or `RT_AUTO_UPDATE=false`; a pinned `RUSTTOGETHER_VERSION` is never replaced.
   Servers running an older version need the new binary once: *Reinstall Server* in the panel, or upload `rusttogether-linux-x86_64` from the release as `rusttogether`.
+- **Docker:** `docker pull ghcr.io/wildespepega/rusttogether:latest`, remove the container and run it again. The volumes keep the data.
+- **Kubernetes:** `helm upgrade` with the same chart address and your `values.yaml`.
 - **Native:** set `RT_AUTO_UPDATE=true` to do the same (the program file must be writable), or stop the server, replace the `rusttogether` binary with the one from the new release and start again.
 
 **Updating the egg itself:** import the new `egg-rusttogether.json` over the old one (or use the panel's egg update). Pterodactyl keeps a copy of the startup command per server, so existing servers keep the old one: copy the startup command from the egg into Admin → Servers → *your server* → Startup. Servers that still use the old upload-the-binary egg need this once.
@@ -418,12 +470,13 @@ cargo run
 cargo run -- --port 9000 --log-level debug
 
 scripts/build-release.sh      # static binary, egg, Pterodactyl zip and Linux tarball (needs cargo-zigbuild and zig)
-scripts/publish-release.sh    # build and publish GitHub release v<Cargo version> (needs gh; commit and push first)
+docker build -t rusttogether .          # container image with the binary from build-release.sh
+scripts/test-image.sh rusttogether      # start that image and check that it works
 python3 -I egg/build-egg.py   # regenerate the egg from egg/install.sh
 python3 -I scripts/build-icons.py <@phosphor-icons/core>/assets   # regenerate web/js/icons.js
 ```
 
-**Releasing:** raise `version` in `Cargo.toml`, commit and push, then run `scripts/publish-release.sh`. The release tag is always `v` plus that version (`v0.2.0`), because the egg compares the tag with `rusttogether --version` to decide whether to update.
+**Releasing:** raise `version` in `Cargo.toml` (and `Cargo.lock`, which `cargo build` updates), commit and push to `main`. When the tests pass, GitHub Actions publishes the container image, the Helm chart and then the GitHub release. A push that leaves the version alone releases nothing. If a run fails halfway, start it again on GitHub with *Re-run failed jobs*. The release tag is always `v` plus that version (`v0.2.0`), because the egg compares the tag with `rusttogether --version` to decide whether to update.
 
 Layout:
 
@@ -440,6 +493,9 @@ Layout:
 | `src/logging.rs` | Console and log files |
 | `web/` | The (German) web interface, embedded into the binary |
 | `egg/` | Pterodactyl egg and its install script |
+| `Dockerfile`, `docker/` | Container image |
+| `charts/rusttogether/` | Helm chart |
+| `.github/workflows/` | Tests for pull requests (`ci.yml`) and releases (`release.yml`) |
 | `tests/` | Integration tests, including a check that this README and `.env.example` list every setting |
 
 Third-party code in `web/vendor/`: shaka-player (Apache-2.0), Three.js (MIT), the Fredoka font (OFL-1.1) and Phosphor Icons (MIT, as `web/js/icons.js`).

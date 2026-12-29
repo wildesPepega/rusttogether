@@ -1,0 +1,10 @@
+apiVersion: v2
+name: rusttogether
+description: Self-hosted server for watching YouTube together, with synchronized rooms, a chat and SponsorBlock
+type: application
+# The release workflow replaces both with the version from Cargo.toml.
+version: 0.0.0
+appVersion: latest
+home: https://github.com/wildesPepega/rusttogether
+sources:
+  - https://github.com/wildesPepega/rusttogether

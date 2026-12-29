@@ -1,0 +1,4 @@
+*
+!dist/rusttogether
+!docker/entrypoint.sh
+!scripts/install-tools.sh

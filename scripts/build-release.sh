@@ -41,5 +41,7 @@ tar -C dist/native --owner=0 --group=0 -czf rusttogether-linux-x86_64.tar.gz rus
 
 # einzelnes Binary unter dem Namen, den das Egg von GitHub Releases lädt
 cp dist/rusttogether dist/rusttogether-linux-x86_64
+# the self-update only installs a binary whose checksum matches
+(cd dist && sha256sum rusttogether-linux-x86_64 > rusttogether-linux-x86_64.sha256)
 
 ls -lh deploy/ rusttogether-pterodactyl.zip rusttogether-linux-x86_64.tar.gz dist/rusttogether-linux-x86_64
