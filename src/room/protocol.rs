@@ -156,6 +156,8 @@ pub struct ShortsInfo {
     pub loading: bool,
     /// There is one before the current one.
     pub back: bool,
+    /// Ready to be loaded ahead.
+    pub next: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

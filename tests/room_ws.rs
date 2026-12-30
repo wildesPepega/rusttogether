@@ -1321,7 +1321,7 @@ async fn shorts_without_results_leave_the_room_alone() {
 }
 
 #[tokio::test]
-async fn broken_shorts_are_skipped_but_not_forever() {
+async fn broken_shorts_are_skipped_and_a_dead_topic_changes_nothing() {
     let e = env().await;
     let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
     a.welcome().await;
@@ -1333,9 +1333,39 @@ async fn broken_shorts_are_skipped_but_not_forever() {
     shorts(&mut a, "#defekt").await;
     let err = a.expect(2000, is("error")).await;
     assert!(err["message"].as_str().unwrap().contains("keine Shorts"), "{err}");
-    a.expect(1000, |v| v["t"] == "playback" && v["current"].is_null()).await;
-    let tried = a.seen.iter().filter(|v| v["t"] == "playback" && v["playback"]["video"].as_str().is_some_and(|v| v.starts_with("defekt"))).count();
-    assert!(tried <= 5, "{tried}");
+    next_step().await;
+    swipe(&mut a, "short000001", false).await;
+    a.expect(1500, plays("short000002")).await;
+    assert!(!a.seen.iter().any(|v| v["playback"]["video"].as_str().is_some_and(|v| v.starts_with("defekt"))));
+}
+
+#[tokio::test]
+async fn browsers_may_load_the_next_short_ahead_and_finish_the_previous_one() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    shorts(&mut a, "").await;
+    a.expect(1500, plays("short000001")).await;
+    a.expect(1500, |v| v["t"] == "shorts" && v["shorts"]["next"] == "short000002").await;
+    let allows = |id: &str| e.state.access.allows(e.room_id, &VideoId::parse(id).unwrap());
+    assert!(allows("short000002"));
+    next_step().await;
+    swipe(&mut a, "short000001", false).await;
+    a.expect(1500, plays("short000002")).await;
+    assert!(allows("short000001"));
+}
+
+#[tokio::test]
+async fn a_second_start_goes_on_with_the_unwatched_shorts() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    shorts(&mut a, "").await;
+    a.expect(1500, plays("short000001")).await;
+    a.send(json!({"t": "shorts_end"})).await;
+    a.expect(1000, |v| v["t"] == "shorts" && v["shorts"].is_null()).await;
+    shorts(&mut a, "").await;
+    a.expect(1500, plays("short000002")).await;
 }
 
 #[tokio::test]

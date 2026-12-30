@@ -71,7 +71,13 @@ impl AppState {
             Some(cache.clone()),
         );
         downloads.scan_existing().await;
-        let media = MediaManager::new(resolver, http.clone(), cache.clone(), downloads);
+        // over HTTP/2 the retry of a stalled request would go through the same stalled connection
+        let media_http = reqwest::Client::builder()
+            .http1_only()
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .user_agent(concat!("rusttogether/", env!("CARGO_PKG_VERSION")))
+            .build()?;
+        let media = MediaManager::new(resolver, media_http, cache.clone(), downloads);
         let segments: Arc<dyn SegmentSource> = match ov.segments {
             Some(s) => s,
             None => Arc::new(SponsorBlock { http: http.clone(), base: cfg.sponsorblock_api.clone(), db: db.clone() }),

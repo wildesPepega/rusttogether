@@ -694,15 +694,37 @@ export class Player {
     await this.ready;
     if (seq !== this.loadSeq) return false;
     this.audioTrack = track;
+    const ahead = this.ahead;
+    this.ahead = null;
+    const manager = ahead?.video === videoId ? await ahead.manager : null;
+    if (seq !== this.loadSeq) {
+      manager?.destroy();
+      return false;
+    }
+    if (!manager) this.dropAhead(ahead);
     const url = new URL(mediaUrl(videoId, { token, codecs, track }), document.baseURI).toString();
-    await this.shaka.load(url, start || 0);
+    await this.shaka.load(manager || url, start || 0);
     if (seq !== this.loadSeq) return false;
     this.loaded = videoId;
     this.updateQualities();
     return true;
   }
 
+  /** Fetches the manifest and the first seconds of a video that probably comes next. */
+  preload(video, codecs) {
+    if (this.ahead?.video === video || this.loaded === video) return;
+    this.dropAhead(this.ahead);
+    const url = new URL(mediaUrl(video, { token: this.token, codecs, track: null }), document.baseURI).toString();
+    this.ahead = { video, manager: this.shaka.preload(url, 0).catch(() => null) };
+  }
+
+  dropAhead(ahead) {
+    if (ahead === this.ahead) this.ahead = null;
+    ahead?.manager.then((m) => m?.destroy());
+  }
+
   async unload() {
+    this.dropAhead(this.ahead);
     this.loadSeq++;
     this.empty = true;
     this.setRatio(this.portrait ? 9 / 16 : 16 / 9);

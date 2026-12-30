@@ -9,21 +9,19 @@ use crate::media::VideoMeta;
 use crate::youtube::VideoId;
 use crate::youtube::shorts::ShortsTopic;
 
-/// Entries per yt-dlp run; YouTube itself delivers pages of about this size.
+/// YouTube itself delivers pages of about this size.
 pub const PAGE: usize = 30;
 /// yt-dlp walks through all pages before the wanted one: from here on it starts over.
 const LAST_START: usize = 300;
-/// Shorts that are looked up before anybody gets to them.
-pub const AHEAD: usize = 2;
-/// Fewer left than this: get more.
-const LOW: usize = 6;
+/// One yt-dlp run takes 3 s and more, people scroll faster than that.
+const READY_AHEAD: usize = 5;
+/// Leaves one of the four default lookups to searches and links.
+const PARALLEL: usize = 3;
+const LOW: usize = 12;
 /// Two people who swipe at the same moment move the room by one.
 const STEP_GAP: Duration = Duration::from_millis(500);
-/// A Short that is still being prepared can be skipped after this long. Every skipped one still costs a
-/// yt-dlp run, and too many of those get the server blocked by YouTube.
-const STUCK: Duration = Duration::from_secs(5);
 /// So many broken ones in a row mean that YouTube refuses, not that the videos are bad.
-pub const MAX_FAILURES: u32 = 5;
+const MAX_FAILURES: u32 = 5;
 
 pub struct Resume {
     pub entry: QueueEntry,
@@ -36,43 +34,50 @@ pub struct Shorts {
     /// Results of older requests carry another number.
     pub run: u64,
     pub by: String,
-    pub feed: Vec<VideoMeta>,
-    pub pos: usize,
+    feed: Vec<VideoMeta>,
+    /// Where the current one is, or was before it turned out to be broken.
+    pos: usize,
+    has_current: bool,
+    ready: HashSet<VideoId>,
+    preparing: HashSet<VideoId>,
+    failures: u32,
     next_start: usize,
     /// Pages in a row without anything new.
     dry: u32,
-    pub fetching: bool,
-    /// At the end of the feed: goes on when more arrive.
+    fetching: bool,
     pub waiting: bool,
     stepped: Instant,
-    pub failures: u32,
     pub resume: Option<Resume>,
 }
 
 impl Shorts {
-    pub fn new(topic: ShortsTopic, run: u64, by: String, resume: Option<Resume>) -> Shorts {
+    pub fn new(topic: ShortsTopic, run: u64, by: String) -> Shorts {
         Shorts {
             topic,
             run,
             by,
             feed: Vec::new(),
             pos: 0,
+            has_current: false,
+            ready: HashSet::new(),
+            preparing: HashSet::new(),
+            failures: 0,
             next_start: 1,
             dry: 0,
             fetching: false,
-            waiting: false,
+            waiting: true,
             stepped: Instant::now(),
-            failures: 0,
-            resume,
+            resume: None,
         }
     }
 
-    pub fn next_start(&self) -> usize {
-        self.next_start
+    fn after(&self) -> usize {
+        (self.pos + usize::from(self.has_current)).min(self.feed.len())
     }
 
     /// Adds a page without what this room has seen. When nothing new comes any more, the old ones come again.
     pub fn append(&mut self, page: Vec<VideoMeta>, seen: &mut HashSet<VideoId>) {
+        self.fetching = false;
         let start = self.next_start;
         let full = page.len() >= PAGE;
         let before = self.feed.len();
@@ -85,38 +90,119 @@ impl Shorts {
         self.next_start = if full && start + PAGE < LAST_START { start + PAGE } else { 1 };
     }
 
-    pub fn needs_more(&self) -> bool {
-        !self.fetching && self.feed.len().saturating_sub(self.pos + 1) < LOW
+    pub fn is_empty(&self) -> bool {
+        self.feed.is_empty()
     }
 
-    pub fn may_step(&self, playable: bool) -> bool {
-        !self.waiting && self.stepped.elapsed() >= if playable { STEP_GAP } else { STUCK }
+    pub fn fetch_failed(&mut self) {
+        self.fetching = false;
     }
 
-    /// Moves on (or back); false when there is nothing there (yet).
-    pub fn step(&mut self, back: bool) -> bool {
-        if back {
-            if self.pos == 0 {
-                return false;
+    pub fn page_to_fetch(&mut self) -> Option<usize> {
+        if self.fetching || self.feed.len() - self.after() >= LOW {
+            return None;
+        }
+        self.fetching = true;
+        Some(self.next_start)
+    }
+
+    pub fn start_preparing(&mut self) -> Vec<VideoId> {
+        if self.failures >= MAX_FAILURES {
+            return Vec::new();
+        }
+        // when YouTube starts to refuse, more requests only make it refuse for longer
+        let parallel = if self.failures < 2 { PARALLEL } else { 1 };
+        let mut out = Vec::new();
+        for m in self.feed[self.after()..].iter().take(READY_AHEAD) {
+            if self.preparing.len() >= parallel {
+                break;
             }
-            self.pos -= 1;
-        } else if self.pos + 1 < self.feed.len() {
-            self.pos += 1;
-        } else {
-            self.waiting = true;
-            return false;
+            if !self.ready.contains(&m.id) && self.preparing.insert(m.id.clone()) {
+                out.push(m.id.clone());
+            }
         }
-        self.stepped = Instant::now();
-        true
+        out
     }
 
-    /// Takes the broken current one out; the next one moves up to its place.
-    pub fn drop_current(&mut self) -> bool {
-        if self.pos < self.feed.len() {
-            self.feed.remove(self.pos);
+    /// `duration` is `None` for one that does not play.
+    pub fn prepared(&mut self, id: &VideoId, duration: Option<f64>) {
+        self.preparing.remove(id);
+        match duration {
+            Some(d) => {
+                self.failures = 0;
+                self.ready.insert(id.clone());
+                for m in self.feed.iter_mut().filter(|m| m.id == *id) {
+                    m.duration = d;
+                }
+            }
+            None => {
+                self.failures += 1;
+                let after = self.after();
+                let mut i = 0;
+                self.feed.retain(|m| {
+                    i += 1;
+                    i <= after || m.id != *id
+                });
+            }
         }
-        self.waiting = self.pos >= self.feed.len();
-        !self.waiting
+    }
+
+    pub fn unwatched(&self) -> impl Iterator<Item = &VideoId> {
+        self.feed[self.after()..].iter().map(|m| &m.id)
+    }
+
+    pub fn refused(&self) -> bool {
+        self.failures >= MAX_FAILURES && self.next().is_none()
+    }
+
+    fn next_index(&self) -> Option<usize> {
+        let after = self.after();
+        self.feed[after..].iter().position(|m| self.ready.contains(&m.id)).map(|i| after + i)
+    }
+
+    pub fn next(&self) -> Option<&VideoMeta> {
+        self.next_index().map(|i| &self.feed[i])
+    }
+
+    pub fn previous(&self) -> Option<&VideoMeta> {
+        self.pos.checked_sub(1).and_then(|i| self.feed.get(i))
+    }
+
+    pub fn may_step(&self) -> bool {
+        !self.waiting && self.stepped.elapsed() >= STEP_GAP
+    }
+
+    /// The next one that is ready, whatever its place in the feed. `None`: `waiting` is set.
+    pub fn step(&mut self) -> Option<VideoMeta> {
+        self.waiting = true;
+        let i = self.next_index()?;
+        let m = self.feed.remove(i);
+        self.pos = self.after();
+        self.feed.insert(self.pos, m.clone());
+        self.arrived();
+        Some(m)
+    }
+
+    pub fn step_back(&mut self) -> Option<VideoMeta> {
+        let m = self.previous()?.clone();
+        self.pos -= 1;
+        self.arrived();
+        Some(m)
+    }
+
+    fn arrived(&mut self) {
+        self.has_current = true;
+        self.waiting = false;
+        self.stepped = Instant::now();
+    }
+
+    pub fn drop_current(&mut self) {
+        if self.has_current {
+            let m = self.feed.remove(self.pos);
+            self.ready.remove(&m.id);
+            self.has_current = false;
+            self.failures += 1;
+        }
     }
 }
 
@@ -125,54 +211,87 @@ mod tests {
     use super::*;
 
     fn page(from: usize, n: usize) -> Vec<VideoMeta> {
-        (from..from + n).map(|i| VideoMeta { id: VideoId::parse(&format!("short{i:06}")).unwrap(), title: String::new(), duration: 0.0 }).collect()
+        (from..from + n).map(|i| VideoMeta { id: id(i), title: String::new(), duration: 0.0 }).collect()
     }
 
-    fn shorts() -> Shorts {
-        Shorts::new(ShortsTopic::parse("").unwrap(), 1, "Anna".into(), None)
+    fn id(i: usize) -> VideoId {
+        VideoId::parse(&format!("short{i:06}")).unwrap()
+    }
+
+    fn shorts(n: usize) -> Shorts {
+        let mut s = Shorts::new(ShortsTopic::parse("").unwrap(), 1, "Anna".into());
+        s.append(page(0, n), &mut HashSet::new());
+        s
     }
 
     #[test]
     fn pages_follow_each_other_without_repeats() {
-        let (mut s, mut seen) = (shorts(), HashSet::new());
+        let mut seen = HashSet::new();
+        let mut s = shorts(0);
         s.append(page(0, PAGE), &mut seen);
-        assert_eq!((s.feed.len(), s.next_start()), (PAGE, 31));
+        assert_eq!((s.feed.len(), s.next_start), (PAGE, 31));
         s.append(page(PAGE - 1, PAGE), &mut seen);
         assert_eq!(s.feed.len(), 2 * PAGE - 1, "the overlapping one comes once");
         for _ in 0..20 {
             s.append(page(0, PAGE), &mut seen);
         }
-        assert!(s.next_start() < LAST_START);
+        assert!(s.next_start < LAST_START);
         assert!(s.feed.len() > 2 * PAGE, "never runs dry");
     }
 
     #[test]
     fn a_small_channel_starts_over() {
-        let (mut s, mut seen) = (shorts(), HashSet::new());
+        let (mut s, mut seen) = (shorts(0), HashSet::new());
         s.append(page(0, 3), &mut seen);
-        assert_eq!((s.feed.len(), s.next_start()), (3, 1));
+        assert_eq!((s.feed.len(), s.next_start), (3, 1));
         s.append(page(0, 3), &mut seen);
         assert_eq!(s.feed.len(), 6);
     }
 
     #[test]
-    fn steps_wait_at_the_end() {
-        let (mut s, mut seen) = (shorts(), HashSet::new());
-        s.append(page(0, 2), &mut seen);
-        assert!(!s.step(true), "nothing before the first");
-        assert!(s.step(false));
-        assert!(!s.may_step(true), "a second swipe right after it does not count");
-        assert!(!s.step(false));
-        assert!(s.waiting);
+    fn a_ready_one_overtakes_a_slow_one() {
+        let mut s = shorts(20);
+        assert_eq!(s.start_preparing(), [id(0), id(1), id(2)]);
+        assert!(s.start_preparing().is_empty(), "only so many at a time");
+        s.prepared(&id(1), Some(9.0));
+        assert_eq!(s.start_preparing(), [id(3)]);
+        let m = s.step().unwrap();
+        assert_eq!((m.id, m.duration), (id(1), 9.0));
+        assert!(!s.may_step(), "a second swipe right after it does not count");
+        assert!(s.step().is_none() && s.waiting);
+        s.prepared(&id(0), Some(5.0));
+        assert_eq!(s.step().unwrap().id, id(0), "the slow one is not lost");
+        assert_eq!(s.step_back().unwrap().id, id(1));
+        assert!(s.step_back().is_none());
+        assert_eq!(s.next().unwrap().id, id(0));
     }
 
     #[test]
-    fn a_broken_one_disappears() {
-        let (mut s, mut seen) = (shorts(), HashSet::new());
-        s.append(page(0, 2), &mut seen);
-        assert!(s.drop_current());
-        assert_eq!(s.feed[s.pos].id.as_str(), "short000001");
-        assert!(!s.drop_current());
-        assert!(s.waiting);
+    fn stops_asking_when_everything_fails() {
+        let mut s = shorts(20);
+        let mut asked = 0;
+        loop {
+            let ids = s.start_preparing();
+            if ids.is_empty() && s.preparing.is_empty() {
+                break;
+            }
+            asked += ids.len();
+            let one = s.preparing.iter().next().unwrap().clone();
+            s.prepared(&one, None);
+        }
+        assert!(s.refused());
+        assert_eq!(asked, 5);
+    }
+
+    #[test]
+    fn a_broken_current_one_disappears() {
+        let mut s = shorts(3);
+        for i in s.start_preparing() {
+            s.prepared(&i, Some(1.0));
+        }
+        s.step();
+        s.drop_current();
+        assert_eq!(s.step().unwrap().id, id(1));
+        assert!(s.previous().is_none());
     }
 }

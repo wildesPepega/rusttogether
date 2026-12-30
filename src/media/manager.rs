@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -14,14 +14,25 @@ use super::download::{CANCELLED, DownloadEvent, Downloads, LocalVideo};
 use super::mpd::{MpdTrack, build_mpd, pick_families};
 use super::probe::{IndexInfo, probe_with};
 use super::{MediaService, MediaStatus, Resolver, VideoMeta};
-use crate::youtube::ytdlp::{SearchItem, StreamFormat, TrackKind, VideoInfo, YtdlpError};
+use crate::youtube::ytdlp::{PlaylistItem, SearchItem, StreamFormat, TrackKind, VideoInfo, YtdlpError};
 use crate::youtube::shorts::ShortsTopic;
 use rand::seq::SliceRandom;
 use crate::youtube::{VideoId, YtRef};
 
 pub const NOT_STREAMABLE: &str = "Dieses Video kann gerade nicht gestreamt werden.";
 const READ_AHEAD: u64 = 2;
+/// YouTube normally answers within half a second; a connection that is silent for longer stays silent.
+const UPSTREAM_STALL: Duration = Duration::from_millis(2500);
+const UPSTREAM_ATTEMPTS: u32 = 3;
+const NO_ANSWER: &str = "Upstream antwortet nicht";
 const PROBE_PARALLEL: usize = 8;
+/// Once every codec has a track that works, the other qualities get this long.
+const PROBE_GRACE: Duration = Duration::from_millis(700);
+/// Longer than one retry of a stalled request.
+const PROBE_MISSING_CODEC: Duration = Duration::from_secs(3);
+
+/// Feed URL, first item, number of items.
+type PageKey = (String, usize, usize);
 
 pub struct RangeBody {
     pub start: u64,
@@ -40,6 +51,7 @@ pub enum RangeError {
 
 enum FetchError {
     Expired,
+    Stalled,
     Other(String),
 }
 
@@ -75,10 +87,13 @@ pub struct MediaManager {
     preparing: Mutex<HashMap<VideoId, SharedStatus>>,
     statuses: Mutex<HashMap<VideoId, MediaStatus>>,
     searches: Mutex<SearchCache>,
+    shorts_pages: Mutex<HashMap<PageKey, (std::time::Instant, Vec<PlaylistItem>)>>,
     tx: broadcast::Sender<(VideoId, MediaStatus)>,
 }
 
 const SEARCH_CACHE_TTL: Duration = Duration::from_secs(600);
+/// These lists hardly change within an hour.
+const SHORTS_CACHE_TTL: Duration = Duration::from_secs(3600);
 
 /// Lower-cased query → (when, hits).
 type SearchCache = HashMap<String, (std::time::Instant, Arc<Vec<SearchItem>>)>;
@@ -99,6 +114,7 @@ impl MediaManager {
             preparing: Mutex::new(HashMap::new()),
             statuses: Mutex::new(HashMap::new()),
             searches: Mutex::new(HashMap::new()),
+            shorts_pages: Mutex::new(HashMap::new()),
             tx,
         })
     }
@@ -186,6 +202,19 @@ impl MediaManager {
                 tokio::time::sleep(Duration::from_secs_f64(wait.min(30.0))).await;
             }
         }
+        for attempt in 1..UPSTREAM_ATTEMPTS {
+            let began = std::time::Instant::now();
+            match self.request_range(f, start, end, UPSTREAM_STALL).await {
+                Err(FetchError::Stalled) => {
+                    tracing::debug!(itag = %f.itag, start, attempt, "YouTube antwortet seit {:.1} s nicht, neuer Versuch", began.elapsed().as_secs_f32());
+                }
+                r => return r,
+            }
+        }
+        self.request_range(f, start, end, Duration::from_secs(30)).await
+    }
+
+    async fn request_range(&self, f: &StreamFormat, start: u64, end: u64, stall: Duration) -> Result<(Bytes, Option<u64>), FetchError> {
         let mut req = self
             .http
             .get(&f.url)
@@ -194,7 +223,8 @@ impl MediaManager {
         for (k, v) in &f.headers {
             req = req.header(k.as_str(), v.as_str());
         }
-        let resp = req.send().await.map_err(|e| FetchError::Other(e.to_string()))?;
+        let other = |e: reqwest::Error| FetchError::Other(e.to_string());
+        let mut resp = tokio::time::timeout(stall, req.send()).await.map_err(|_| FetchError::Stalled)?.map_err(other)?;
         let status = resp.status();
         if status == reqwest::StatusCode::FORBIDDEN || status == reqwest::StatusCode::GONE {
             return Err(FetchError::Expired);
@@ -209,7 +239,11 @@ impl MediaManager {
             .and_then(|v| v.rsplit('/').next())
             .and_then(|t| t.parse().ok());
         let full = status == reqwest::StatusCode::OK;
-        let bytes = resp.bytes().await.map_err(|e| FetchError::Other(e.to_string()))?;
+        let mut body = Vec::new();
+        while let Some(part) = tokio::time::timeout(stall, resp.chunk()).await.map_err(|_| FetchError::Stalled)?.map_err(other)? {
+            body.extend_from_slice(&part);
+        }
+        let bytes = Bytes::from(body);
         if full {
             // server ignored the range
             let s = (start as usize).min(bytes.len());
@@ -230,6 +264,7 @@ impl MediaManager {
         match self.fetch_range(&f, start, end).await {
             Ok(r) => Ok(r),
             Err(FetchError::Other(e)) => anyhow::bail!(e),
+            Err(FetchError::Stalled) => anyhow::bail!(NO_ANSWER),
             Err(FetchError::Expired) => {
                 let info = self.refresh(id, &info).await?;
                 let f = Self::format(&info, itag).ok_or_else(|| anyhow::anyhow!("Spur {itag} nicht mehr vorhanden"))?;
@@ -237,6 +272,7 @@ impl MediaManager {
                     Ok(r) => Ok(r),
                     Err(FetchError::Expired) => anyhow::bail!("Upstream verweigert den Zugriff (403)"),
                     Err(FetchError::Other(e)) => anyhow::bail!(e),
+                    Err(FetchError::Stalled) => anyhow::bail!(NO_ANSWER),
                 }
             }
         }
@@ -269,25 +305,44 @@ impl MediaManager {
                 return s;
             }
         };
-        let results: Vec<(TrackKind, bool)> = stream::iter(info.formats.clone())
-            .map(|f| {
-                let id = id.clone();
-                async move {
-                    let ok = match self.probe_format(&id, &f).await {
-                        Ok(_) => true,
-                        Err(e) => {
-                            tracing::debug!(video = %id, itag = %f.itag, "Probe fehlgeschlagen: {e:#}");
-                            false
+        let (done, mut results) = tokio::sync::mpsc::unbounded_channel();
+        let (me, vid, formats) = (self.me(), id.clone(), info.formats.clone());
+        // goes on after the video counts as ready: later manifests then have the slow tracks too
+        tokio::spawn(async move {
+            stream::iter(formats)
+                .for_each_concurrent(PROBE_PARALLEL, |f| {
+                    let (me, vid, done) = (&me, &vid, &done);
+                    async move {
+                        match me.probe_format(vid, &f).await {
+                            Ok(_) => {
+                                let _ = done.send((f.kind, f.family));
+                            }
+                            Err(e) => tracing::debug!(video = %vid, itag = %f.itag, "Probe fehlgeschlagen: {e:#}"),
                         }
-                    };
-                    (f.kind, ok)
-                }
-            })
-            .buffer_unordered(PROBE_PARALLEL)
-            .collect()
-            .await;
-        let has = |k: TrackKind| results.iter().any(|(kind, ok)| *kind == k && *ok);
-        let s = if has(TrackKind::Video) && has(TrackKind::Audio) {
+                    }
+                })
+                .await;
+        });
+        // browsers differ in the codecs they play, so one track of each has to work
+        let mut missing: HashSet<_> = info.formats.iter().map(|f| (f.kind, f.family)).collect();
+        let mut ok = HashSet::new();
+        let mut deadline = None;
+        loop {
+            let next = match deadline {
+                None => results.recv().await,
+                Some(at) => tokio::time::timeout_at(at, results.recv()).await.unwrap_or(None),
+            };
+            let Some((kind, family)) = next else { break };
+            ok.insert(kind);
+            let was_missing = missing.remove(&(kind, family));
+            let now = tokio::time::Instant::now();
+            if missing.is_empty() && was_missing {
+                deadline = Some(now + PROBE_GRACE);
+            } else if ok.len() == 2 && deadline.is_none() {
+                deadline = Some(now + PROBE_MISSING_CODEC);
+            }
+        }
+        let s = if ok.contains(&TrackKind::Video) && ok.contains(&TrackKind::Audio) {
             MediaStatus::Streamable
         } else {
             MediaStatus::NotStreamable { reason: NOT_STREAMABLE.into() }
@@ -523,10 +578,24 @@ impl MediaService for MediaManager {
     }
 
     async fn shorts(&self, topic: &ShortsTopic, start: usize, count: usize) -> Result<Vec<VideoMeta>, String> {
-        let mut items = self.resolver.shorts(topic, start, count).await.map_err(|e| e.to_string())?;
+        let key = (topic.url(), start, count);
+        let known = lock(&self.shorts_pages).get(&key).filter(|(at, _)| at.elapsed() < SHORTS_CACHE_TTL).map(|(_, items)| items.clone());
+        let mut items = match known {
+            Some(items) => items,
+            None => {
+                let items = self.resolver.shorts(topic, start, count).await.map_err(|e| e.to_string())?;
+                let mut pages = lock(&self.shorts_pages);
+                pages.retain(|_, (at, _)| at.elapsed() < SHORTS_CACHE_TTL);
+                if pages.len() < 200 && !items.is_empty() {
+                    pages.insert(key, (std::time::Instant::now(), items.clone()));
+                }
+                items
+            }
+        };
         // YouTube lists a hashtag in the same order every time; a channel starts with its newest
         if matches!(topic, ShortsTopic::Hashtag(_)) {
             items.shuffle(&mut rand::rng());
+            items.sort_by_key(|i| self.status(&i.id) != MediaStatus::Streamable);
         }
         Ok(items.into_iter().map(|i| VideoMeta { id: i.id, title: i.title, duration: i.duration.unwrap_or(0.0) }).collect())
     }

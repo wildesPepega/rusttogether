@@ -1114,6 +1114,13 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     if (!st.shorts?.topic) st.shortsSeen = [];
     st.ui.shorts.render(st.shorts);
     st.player?.setPortrait(!!st.shorts?.topic);
+    preloadShort();
+  }
+
+  function preloadShort() {
+    const next = st.shorts?.next;
+    // the current one has the connection for itself until it runs
+    if (next && st.codecs && st.player?.loaded && st.player.loaded === st.current?.video) st.player.preload(next, st.codecs);
   }
 
   function renderAll() {
@@ -1549,7 +1556,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     });
   }
 
-  let loading = false;
+  let loading = null;
 
   /** The reaction menu: recently used emotes, a filter and the full list (no zero-width overlays). */
   function buildReactions() {
@@ -1617,13 +1624,14 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       return false;
     }
     if (p.loaded === cur.video) return true;
-    if (!playable(statusOf(cur.video)) || loading) {
+    if (!playable(statusOf(cur.video)) || loading?.video === cur.video) {
       if (p.loaded) p.video.pause();
       return false;
     }
     const failed = st.loadFailed?.video === cur.video ? st.loadFailed : null;
     if (failed && !retry && Date.now() < failed.next) return false;
-    loading = true;
+    const mine = { video: cur.video };
+    loading = mine;
     try {
       if (!st.codecs) st.codecs = await pickCodecs();
       if (st.fatal) return false;
@@ -1641,6 +1649,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       if (ok && st.segVideo === cur.video) p.setSegments(st.segments, cur.duration);
       if (ok) loadExtras(cur.video);
       reportState();
+      preloadShort();
       return ok && st.current && st.current.video === cur.video;
     } catch (err) {
       if (st.fatal) return false;
@@ -1654,7 +1663,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         el('button', { class: 'accent', onclick: () => syncPlayer(true, false, true) }, icon('sync'), 'Erneut versuchen'));
       return false;
     } finally {
-      loading = false;
+      if (loading === mine) loading = null;
     }
   }
 

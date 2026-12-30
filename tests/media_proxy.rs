@@ -118,6 +118,32 @@ async fn range_reresolves_on_403() {
 }
 
 #[tokio::test]
+async fn a_silent_upstream_is_asked_again() {
+    let e = env().await;
+    let t = token(&e, 1, "s1");
+    let vid = VideoId::parse(FIXTURE_ID).unwrap();
+    assert!(matches!(e.state.media.prepare(&vid).await, MediaStatus::Streamable));
+    e.stats.stall_next(1);
+    let began = std::time::Instant::now();
+    let (st, _, body) = get(&e, &format!("/media/{FIXTURE_ID}/251?t={t}"), Some("bytes=10-20")).await;
+    assert_eq!(st, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body, e.files["251"][10..21].to_vec());
+    assert!(began.elapsed().as_secs() < 5, "{:?}", began.elapsed());
+}
+
+#[tokio::test]
+async fn one_silent_quality_does_not_hold_up_the_video() {
+    // 139 is one of two AAC tracks, 395 the only AV1 one
+    for (itag, ms) in [("139", 2000), ("395", 4500)] {
+        let e = env().await;
+        e.stats.stall_itag(itag);
+        let began = std::time::Instant::now();
+        assert!(matches!(e.state.media.prepare(&VideoId::parse(FIXTURE_ID).unwrap()).await, MediaStatus::Streamable));
+        assert!(began.elapsed().as_millis() < ms, "{itag}: {:?}", began.elapsed());
+    }
+}
+
+#[tokio::test]
 async fn bad_ranges_rejected() {
     let e = env().await;
     let t = token(&e, 1, "s1");
