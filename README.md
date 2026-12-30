@@ -43,6 +43,7 @@ It is a single Linux binary with the web interface and SQLite built in. It runs 
 - **Your own name.** Optionally replace "rusttogether" in the logo, the window title and the footer with a name of your choice.
 - **Seasonal events.** Snow at Christmas, lights in Advent, a New Year countdown with fireworks, hidden Easter eggs and more. Admins switch and try them on the admin page, every visitor can turn them off in the footer.
 - **Jellyfin (admins).** Connect a Jellyfin server on the admin page. Admins then browse and search its movies and series in the room and add them to the queue; everyone in the room watches.
+- **Shorts.** Scroll through YouTube Shorts together: one click below the player, then swipe, scroll or use the arrow keys, and everyone sees the next one. Pick a hashtag (`#cats`) or a channel (`@name`). The normal video waits and goes on afterwards.
 - **Fallback download.** If a video cannot be streamed, a download button fetches it to the server first.
 - **Console in Log4j style** (`[12:00:00] [Room/INFO]: …`), also written to `logs/latest.log`.
 
@@ -124,7 +125,7 @@ yt-dlp updates itself at every start and once a day while running. The release a
 
 ## Running with Docker
 
-The image `ghcr.io/wildespepega/rusttogether` (x86_64) contains the server, yt-dlp, deno and ffmpeg. Each release has a tag such as `0.3.9`; `latest` is the newest one.
+The image `ghcr.io/wildespepega/rusttogether` (x86_64) contains the server, yt-dlp, deno and ffmpeg. Each release has a tag such as `0.4.0`; `latest` is the newest one.
 
 ```sh
 docker run -d --name rusttogether --restart unless-stopped -p 8080:8080 \

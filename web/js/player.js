@@ -174,9 +174,26 @@ export class Player {
     const { videoWidth: w, videoHeight: h } = this.video;
     if (!w || !h) return;
     const ratio = videoRatio(w, h);
+    if (this.portrait && w > h) return this.setRatio(9 / 16);
     // 854x480 and 1920x1080 differ by a hair: no jump for that
     if (Math.abs(ratio / (this.ratio || 16 / 9) - 1) < 0.005) return;
     this.setRatio(ratio);
+  }
+
+  /** Shorts: the box stays upright, also between two videos and for the odd wide one. */
+  setPortrait(on) {
+    if (!!this.portrait === on) return;
+    this.portrait = on;
+    this.root.classList.toggle('shorts', on);
+    if (on) this.setRatio(9 / 16);
+    else this.fitVideo();
+  }
+
+  /** The new video slides in from the side it was scrolled from. */
+  slide(back) {
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+    this.video.animate([{ transform: `translateY(${back ? -100 : 100}%)` }, { transform: 'none' }],
+      { duration: 260, easing: 'cubic-bezier(.2, .8, .3, 1)' });
   }
 
   setRatio(ratio) {
@@ -688,7 +705,7 @@ export class Player {
   async unload() {
     this.loadSeq++;
     this.empty = true;
-    this.setRatio(16 / 9);
+    this.setRatio(this.portrait ? 9 / 16 : 16 / 9);
     this.loaded = null;
     this.closeReact();
     this.trickRate = 1;

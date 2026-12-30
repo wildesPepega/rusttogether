@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc, oneshot};
 
 use super::logic::{Playback, Queue, QueueEntry, SkipOutcome, SkipState, skip_outcome};
-use super::protocol::{BanInfo, ChatLine, Gif, ClientMsg, HistoryItem, MediaEntry, MemberInfo, MemberState, RoomInfo, ServerMsg};
+use super::protocol::{BanInfo, ChatLine, Gif, ClientMsg, HistoryItem, MediaEntry, MemberInfo, MemberState, RoomInfo, ServerMsg, ShortsInfo};
+use super::shorts::{AHEAD, MAX_FAILURES, PAGE, Resume, Shorts};
 use crate::config::Config;
 use crate::db::{BanRow, Db, RoomRow, StoredEntry, q};
 use crate::media::{AccessList, MediaService, MediaStatus, VideoMeta};
@@ -16,6 +17,7 @@ use crate::names::{dedupe_name, validate_name};
 use crate::sponsorblock::{ALL_CATEGORIES, Segment, SegmentSource, filter_for_room};
 use crate::tokens::{MediaClaims, MediaTokenKey, random_token};
 use crate::util::{RateLimiter, now_secs, now_unix};
+use crate::youtube::shorts::ShortsTopic;
 use crate::youtube::{VideoId, YtRef, parse_youtube_url};
 
 pub const CLOSED: &str = "Der Raum wird gerade neu gestartet. Bitte lade die Seite neu.";
@@ -76,6 +78,8 @@ enum Cmd {
     Lookup { member: u64, by: String, result: Result<Vec<VideoMeta>, String> },
     Prepared { video: VideoId, status: MediaStatus },
     Segments { video: VideoId, segments: Vec<Segment> },
+    ShortsPage { run: u64, result: Result<Vec<VideoMeta>, String> },
+    ShortsMeta { video: VideoId, duration: f64 },
     InviteChanged { token: String },
     SharedChanged { shared: bool },
     /// Settings changed in the database (listed, password, join code): read the room again.
@@ -296,6 +300,11 @@ struct Actor {
     resume_for: Option<(String, Instant)>,
     exit: bool,
     bans: Vec<BanRow>,
+    shorts: Option<Shorts>,
+    /// Asked for, but the first page is still on its way.
+    shorts_next: Option<Shorts>,
+    shorts_run: u64,
+    shorts_seen: HashSet<VideoId>,
 }
 
 impl Actor {
@@ -336,6 +345,10 @@ impl Actor {
             exit: false,
             row,
             bans,
+            shorts: None,
+            shorts_next: None,
+            shorts_run: 0,
+            shorts_seen: HashSet::new(),
         };
         if let Some(cur) = a.row.current.clone()
             && let Some(video) = VideoId::parse(&cur.video) {
@@ -503,6 +516,7 @@ impl Actor {
 
     fn sync_access(&self) {
         let mut set: HashSet<VideoId> = self.queue.entries.iter().map(|e| e.video.clone()).collect();
+        set.extend(self.shorts.iter().filter_map(|s| s.resume.as_ref()).map(|r| r.entry.video.clone()));
         set.extend(self.current.iter().map(|c| c.video.clone()));
         set.extend(self.history.iter().filter_map(|h| VideoId::parse(&h.video)));
         self.deps.access.set_room(self.row.id, set);
@@ -550,8 +564,11 @@ impl Actor {
 
     async fn persist_playback(&mut self) {
         let id = self.row.id;
-        let cur = self.current.as_ref().map(to_entry);
-        let pos = self.pb.position_at(now_secs());
+        // after a restart the room goes on with its normal video
+        let (cur, pos) = match &self.shorts {
+            Some(s) => (s.resume.as_ref().map(|r| to_entry(&r.entry)), s.resume.as_ref().map_or(0.0, |r| r.position)),
+            None => (self.current.as_ref().map(to_entry), self.pb.position_at(now_secs())),
+        };
         self.last_persist = Instant::now();
         let _ = self.deps.db.call(move |c| q::save_playback(c, id, cur.as_ref(), pos)).await;
     }
@@ -579,8 +596,27 @@ impl Actor {
 
     /// Replaces the current video with `entry` (paused at 0, waiting for everyone to be ready).
     async fn load_entry(&mut self, entry: QueueEntry) {
-        let now = now_secs();
         let prev = self.current.take();
+        let video = entry.video.clone();
+        self.begin(entry);
+        if let Some(p) = prev {
+            if p.video != video {
+                self.deps.media.released(self.row.id, &p.video);
+            }
+            self.push_history(p).await;
+        }
+        self.sync_access();
+        self.persist_playback().await;
+        self.prefetch_next();
+    }
+
+    fn ready_deadline(&self) -> Instant {
+        // Shorts are over before a slow viewer would be ready
+        Instant::now() + if self.shorts.is_some() { self.deps.ready_timeout / 2 } else { self.deps.ready_timeout }
+    }
+
+    fn begin(&mut self, entry: QueueEntry) {
+        let now = now_secs();
         self.pb.load(entry.video.clone(), entry.duration, now);
         let video = entry.video.clone();
         self.current = Some(entry);
@@ -594,21 +630,14 @@ impl Actor {
         self.hold = false;
         self.start_deadline = None;
         if self.status_of(&video).playable() {
-            self.start_deadline = Some(Instant::now() + self.deps.ready_timeout);
+            self.start_deadline = Some(self.ready_deadline());
         }
         self.spawn_prepare(video.clone());
-        self.spawn_segments(video.clone());
-        self.broadcast_playback();
-        if let Some(p) = prev {
-            if p.video != video {
-                self.deps.media.released(self.row.id, &p.video);
-            }
-            self.push_history(p).await;
+        if self.shorts.is_none() {
+            self.spawn_segments(video);
         }
+        self.broadcast_playback();
         self.broadcast_members();
-        self.sync_access();
-        self.persist_playback().await;
-        self.prefetch_next();
     }
 
     async fn advance(&mut self) {
@@ -619,14 +648,8 @@ impl Actor {
                 self.persist_queue().await;
             }
             None => {
-                let now = now_secs();
                 if let Some(prev) = self.current.take() {
-                    self.pb = Playback::new(now);
-                    self.start_pending = false;
-                    self.start_deadline = None;
-                    self.segments.clear();
-                    self.broadcast_playback();
-                    self.broadcast_members();
+                    self.show_nothing();
                     self.deps.media.released(self.row.id, &prev.video);
                     self.push_history(prev).await;
                     self.sync_access();
@@ -634,6 +657,229 @@ impl Actor {
                 }
             }
         }
+    }
+
+    async fn at_end(&mut self) {
+        if self.shorts.is_some() {
+            self.pb.seek(0.0, now_secs());
+            self.broadcast_playback();
+        } else {
+            self.advance().await;
+        }
+    }
+
+    fn show_nothing(&mut self) {
+        self.current = None;
+        self.pb = Playback::new(now_secs());
+        self.start_pending = false;
+        self.start_deadline = None;
+        self.segments.clear();
+        self.broadcast_playback();
+        self.broadcast_members();
+    }
+
+    // ---------- Shorts ----------
+
+    fn shorts_info(&self) -> Option<ShortsInfo> {
+        if self.shorts.is_none() && self.shorts_next.is_none() {
+            return None;
+        }
+        let s = self.shorts.as_ref();
+        Some(ShortsInfo {
+            topic: s.map(|s| s.topic.to_string()),
+            loading: self.shorts_next.is_some() || s.is_some_and(|s| s.waiting),
+            back: s.is_some_and(|s| s.pos > 0),
+        })
+    }
+
+    fn broadcast_shorts(&self) {
+        self.broadcast(ServerMsg::Shorts { shorts: self.shorts_info() });
+    }
+
+    fn fetch_shorts(&self, s: &Shorts) {
+        let (topic, run, start) = (s.topic.clone(), s.run, s.next_start());
+        let media = self.deps.media.clone();
+        let tx = self.self_tx.clone();
+        tokio::spawn(async move {
+            let result = media.shorts(&topic, start, PAGE).await;
+            let _ = tx.send(Cmd::ShortsPage { run, result }).await;
+        });
+    }
+
+    async fn on_shorts_page(&mut self, run: u64, result: Result<Vec<VideoMeta>, String>) {
+        if self.shorts_next.as_ref().is_some_and(|s| s.run == run) {
+            let Some(mut next) = self.shorts_next.take() else { return };
+            match result {
+                Ok(page) if !page.is_empty() => {
+                    next.append(page, &mut self.shorts_seen);
+                    let prev = self.current.take();
+                    let old = self.shorts.take();
+                    if old.is_none() {
+                        self.system(format!("{} hat Shorts gestartet ({})", next.by, next.topic));
+                    } else {
+                        self.system(format!("{} hat die Shorts auf {} umgestellt", next.by, next.topic));
+                    }
+                    next.resume = match old {
+                        Some(old) => old.resume,
+                        None => prev.clone().map(|entry| Resume {
+                            entry,
+                            position: self.pb.position_at(now_secs()),
+                            playing: self.pb.playing || self.start_pending,
+                        }),
+                    };
+                    self.shorts = Some(next);
+                    self.play_short(prev).await;
+                }
+                Ok(_) => {
+                    self.broadcast(ServerMsg::Error { message: format!("Keine Shorts gefunden für {}", next.topic) });
+                    self.broadcast_shorts();
+                }
+                Err(e) => {
+                    self.broadcast(ServerMsg::Error { message: format!("Shorts konnten nicht geladen werden: {e}") });
+                    self.broadcast_shorts();
+                }
+            }
+            return;
+        }
+        let Some(s) = self.shorts.as_mut().filter(|s| s.run == run) else { return };
+        s.fetching = false;
+        match result {
+            Ok(page) => s.append(page, &mut self.shorts_seen),
+            Err(e) if s.waiting => {
+                self.broadcast(ServerMsg::Error { message: format!("Shorts konnten nicht geladen werden: {e}") });
+                self.end_shorts().await;
+                return;
+            }
+            Err(e) => {
+                tracing::warn!("[{}] Weitere Shorts: {e}", self.row.name);
+                return;
+            }
+        }
+        if s.waiting {
+            // after a broken one was taken out, the next one is already at its place
+            let on_last = self.current.as_ref().is_some_and(|c| s.feed.get(s.pos).is_some_and(|m| m.id == c.video));
+            s.waiting = false;
+            if (on_last && !s.step(false)) || s.pos >= s.feed.len() {
+                s.waiting = true;
+                self.want_more_shorts();
+                return;
+            }
+            let prev = self.current.take();
+            self.play_short(prev).await;
+        }
+    }
+
+    fn want_more_shorts(&mut self) {
+        let Some(mut s) = self.shorts.take() else { return };
+        if s.needs_more() {
+            s.fetching = true;
+            self.fetch_shorts(&s);
+        }
+        self.shorts = Some(s);
+    }
+
+    async fn play_short(&mut self, prev: Option<QueueEntry>) {
+        let id = self.queue.new_id();
+        let Some(s) = &self.shorts else { return };
+        let Some(m) = s.feed.get(s.pos) else { return };
+        let entry = QueueEntry { id, video: m.id.clone(), title: m.title.clone(), duration: m.duration, added_by: s.topic.to_string() };
+        let ahead: Vec<VideoId> = s.feed[s.pos..].iter().take(AHEAD + 1).filter(|m| m.duration <= 0.0).map(|m| m.id.clone()).collect();
+        // known from the preparation, but only sent for videos in the room: no "wird vorbereitet" in between
+        self.broadcast(ServerMsg::Media { video: entry.video.as_str().to_string(), status: self.status_of(&entry.video) });
+        if let Some(p) = prev.filter(|p| p.video != entry.video) {
+            self.deps.media.released(self.row.id, &p.video);
+            self.media_status.remove(&p.video);
+        }
+        self.broadcast_shorts();
+        self.begin(entry);
+        self.sync_access();
+        self.persist_playback().await;
+        for video in ahead {
+            let media = self.deps.media.clone();
+            let tx = self.self_tx.clone();
+            tokio::spawn(async move {
+                if let Ok(Some(meta)) = media.lookup(&YtRef::Video(video.clone())).await.map(|m| m.into_iter().next()) {
+                    let _ = tx.send(Cmd::ShortsMeta { video: video.clone(), duration: meta.duration }).await;
+                    media.prepare(&video).await;
+                }
+            });
+        }
+        self.want_more_shorts();
+    }
+
+    fn on_shorts_meta(&mut self, video: VideoId, duration: f64) {
+        let Some(s) = &mut self.shorts else { return };
+        for m in s.feed.iter_mut().filter(|m| m.id == video) {
+            m.duration = duration;
+        }
+        if let Some(c) = self.current.as_mut().filter(|c| c.video == video && c.duration <= 0.0) {
+            c.duration = duration;
+            self.pb.duration = duration;
+            self.broadcast_playback();
+        }
+    }
+
+    async fn step_short(&mut self, back: bool) {
+        let playable = self.current.as_ref().is_some_and(|c| self.status_of(&c.video).playable());
+        let Some(s) = self.shorts.as_mut().filter(|s| s.may_step(playable)) else { return };
+        if s.step(back) {
+            let prev = self.current.take();
+            self.play_short(prev).await;
+        } else if s.waiting {
+            self.broadcast_shorts();
+            self.want_more_shorts();
+        }
+    }
+
+    async fn skip_broken_short(&mut self) {
+        let broken = |s: MediaStatus| matches!(s, MediaStatus::Failed { .. } | MediaStatus::NotStreamable { .. });
+        if self.members.is_empty() || !self.current.as_ref().is_some_and(|c| broken(self.status_of(&c.video))) {
+            return;
+        }
+        let Some(s) = self.shorts.as_mut().filter(|s| !s.waiting) else { return };
+        s.failures += 1;
+        if s.failures >= MAX_FAILURES {
+            self.broadcast(ServerMsg::Error { message: "YouTube liefert gerade keine Shorts. Versuch es später nochmal.".into() });
+            self.end_shorts().await;
+        } else if s.drop_current() {
+            let prev = self.current.take();
+            self.play_short(prev).await;
+        } else {
+            self.broadcast_shorts();
+            self.want_more_shorts();
+        }
+    }
+
+    /// Back to the video that was on before, at the same position.
+    async fn end_shorts(&mut self) {
+        self.shorts_next = None;
+        let Some(s) = self.shorts.take() else {
+            self.broadcast_shorts();
+            return;
+        };
+        self.broadcast_shorts();
+        if let Some(c) = self.current.take() {
+            self.deps.media.released(self.row.id, &c.video);
+            self.media_status.remove(&c.video);
+        }
+        if let Some(r) = s.resume {
+            self.begin(r.entry);
+            self.pb.seek(r.position, now_secs());
+            if !r.playing {
+                self.start_pending = false;
+                self.start_deadline = None;
+            }
+            self.broadcast_playback();
+        } else if let Some(next) = self.queue.pop_front() {
+            self.begin(next);
+            self.broadcast_queue();
+            self.persist_queue().await;
+        } else {
+            self.show_nothing();
+        }
+        self.sync_access();
+        self.persist_playback().await;
+        self.prefetch_next();
     }
 
     fn maybe_start(&mut self) {
@@ -650,6 +896,9 @@ impl Actor {
             self.start_pending = false;
             self.start_deadline = None;
             self.pb.play(now_secs());
+            if let Some(s) = &mut self.shorts {
+                s.failures = 0;
+            }
             self.broadcast_playback();
         }
     }
@@ -723,11 +972,12 @@ impl Actor {
             if let Some(seg) = due {
                 self.do_skip(seg).await;
             } else if self.pb.duration > 0.0 && self.pb.position + (now - self.pb.updated_at) >= self.pb.duration + END_GRACE {
-                self.advance().await;
+                self.at_end().await;
             } else if self.last_persist.elapsed() >= PERSIST_EVERY {
                 self.persist_playback().await;
             }
         }
+        self.skip_broken_short().await;
         self.maybe_start();
         if self.members.is_empty() && self.empty_since.is_some_and(|e| e.elapsed() >= IDLE_SHUTDOWN) {
             self.persist_playback().await;
@@ -745,7 +995,7 @@ impl Actor {
         self.media_status.insert(video.clone(), status.clone());
         let is_current = self.current.as_ref().is_some_and(|c| c.video == video);
         if is_current && status.playable() && self.start_pending && self.start_deadline.is_none() {
-            self.start_deadline = Some(Instant::now() + self.deps.ready_timeout);
+            self.start_deadline = Some(self.ready_deadline());
         }
         self.broadcast(ServerMsg::Media { video: video.as_str().to_string(), status });
         self.maybe_start();
@@ -767,6 +1017,8 @@ impl Actor {
             }
             Cmd::Lookup { member, by, result } => self.on_lookup(member, by, result).await,
             Cmd::Prepared { video, status } => self.on_media(video, status),
+            Cmd::ShortsPage { run, result } => self.on_shorts_page(run, result).await,
+            Cmd::ShortsMeta { video, duration } => self.on_shorts_meta(video, duration),
             Cmd::Segments { video, segments } => {
                 if self.current.as_ref().is_some_and(|c| c.video == video) {
                     self.segments = segments;
@@ -897,6 +1149,7 @@ impl Actor {
             invite: owner.then(|| self.invite_url()),
             bans: (owner || admin).then(|| self.ban_list()),
             join_code: (owner || admin).then(|| self.row.join_code.clone()),
+            shorts: self.shorts_info(),
         };
         self.send_to(id, welcome);
         self.send_jellyfin(id);
@@ -1034,6 +1287,7 @@ impl Actor {
                     self.system(format!("{name} hat auf {} gespult", fmt_time(self.pb.position)));
                 }
             }
+            ClientMsg::Next if self.shorts.is_some() => self.step_short(false).await,
             ClientMsg::Next => {
                 if self.current.is_some() {
                     self.system(format!("{name} hat das Video übersprungen"));
@@ -1043,6 +1297,16 @@ impl Actor {
             ClientMsg::PlayNow { entry } => {
                 if let Some(e) = self.queue.take(entry) {
                     let title = e.title.clone();
+                    self.shorts_next = None;
+                    if let Some(s) = self.shorts.take() {
+                        if let Some(c) = self.current.take() {
+                            self.deps.media.released(self.row.id, &c.video);
+                        }
+                        if let Some(r) = s.resume {
+                            self.push_history(r.entry).await;
+                        }
+                        self.broadcast_shorts();
+                    }
                     self.load_entry(e).await;
                     self.broadcast_queue();
                     self.persist_queue().await;
@@ -1117,6 +1381,32 @@ impl Actor {
                 self.broadcast_members();
                 self.system(format!("{name} wechselt die Tonspur, alle warten kurz"));
             }
+            ClientMsg::Shorts { topic } => {
+                let Some(topic) = ShortsTopic::parse(&topic) else {
+                    self.error(id, "Das geht nicht als Thema. Nimm einen Hashtag wie #katzen oder einen Kanal wie @name.");
+                    return;
+                };
+                if !self.members.get(&id).is_some_and(|m| self.deps.limits.allow(Limit::Add, m.ip)) {
+                    self.error(id, "Zu viele neue Videos – warte kurz");
+                    return;
+                }
+                self.shorts_run += 1;
+                let next = Shorts::new(topic, self.shorts_run, name, None);
+                self.fetch_shorts(&next);
+                self.shorts_next = Some(next);
+                self.broadcast_shorts();
+            }
+            ClientMsg::ShortsStep { from, back } => {
+                if self.current.as_ref().is_some_and(|c| c.video.as_str() == from) {
+                    self.step_short(back).await;
+                }
+            }
+            ClientMsg::ShortsEnd => {
+                if self.shorts.is_some() {
+                    self.system(format!("{name} hat die Shorts beendet"));
+                }
+                self.end_shorts().await;
+            }
             ClientMsg::Status { state, video } => {
                 let cur = self.current.as_ref().map(|c| c.video.clone());
                 let mut changed = false;
@@ -1138,7 +1428,7 @@ impl Actor {
             ClientMsg::Ended { video } => {
                 let matches = self.current.as_ref().is_some_and(|c| c.video.as_str() == video);
                 if matches && self.pb.duration > 0.0 && self.pb.position_at(now) >= self.pb.duration - 1.0 {
-                    self.advance().await;
+                    self.at_end().await;
                 }
             }
             ClientMsg::React { emote } => {

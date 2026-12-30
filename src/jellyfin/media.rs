@@ -10,6 +10,7 @@ use tokio::sync::broadcast;
 use super::{JfError, JfItem, Jellyfin, default_audio};
 use crate::media::{MediaService, MediaStatus, VideoMeta};
 use crate::settings::{JellyfinConn, LiveSettings};
+use crate::youtube::shorts::ShortsTopic;
 use crate::youtube::{VideoId, YtRef};
 
 /// How long item details (media source, tracks) are reused for playlists.
@@ -141,6 +142,9 @@ impl MediaService for RoutedMedia {
             YtRef::Video(v) if !v.is_youtube() => self.jellyfin.lookup(v).await.map(|m| vec![m]).map_err(|e| e.to_string()),
             _ => self.youtube.lookup(r).await,
         }
+    }
+    async fn shorts(&self, topic: &ShortsTopic, start: usize, count: usize) -> Result<Vec<VideoMeta>, String> {
+        self.youtube.shorts(topic, start, count).await
     }
     async fn prepare(&self, id: &VideoId) -> MediaStatus {
         if id.is_youtube() { self.youtube.prepare(id).await } else { self.jellyfin.prepare(id).await }

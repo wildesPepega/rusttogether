@@ -74,9 +74,12 @@ pub struct Queue {
 }
 
 impl Queue {
-    pub fn push(&mut self, video: VideoId, title: String, duration: f64, added_by: String) -> u64 {
+    pub fn new_id(&mut self) -> u64 {
         self.next_id += 1;
-        let id = self.next_id;
+        self.next_id
+    }
+    pub fn push(&mut self, video: VideoId, title: String, duration: f64, added_by: String) -> u64 {
+        let id = self.new_id();
         self.entries.push(QueueEntry { id, video, title, duration, added_by });
         id
     }

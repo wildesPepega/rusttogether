@@ -51,6 +51,7 @@ ICONS = {
     "door": ("door-open", "bold"),
     "popcorn": ("popcorn", "bold"),
     "film": ("film-strip", "bold"),
+    "shorts": ("device-mobile", "bold"),
     "tv": ("television-simple", "bold"),
     "kick": ("user-minus", "bold"),
     "pencil": ("pencil-simple", "bold"),

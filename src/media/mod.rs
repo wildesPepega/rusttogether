@@ -11,6 +11,7 @@ use serde::Serialize;
 use tokio::sync::broadcast;
 
 use crate::youtube::ytdlp::{PlaylistItem, SearchItem, VideoInfo, Ytdlp, YtdlpError};
+use crate::youtube::shorts::ShortsTopic;
 use crate::youtube::{PlaylistId, VideoId, YtRef};
 
 pub use access::AccessList;
@@ -46,6 +47,7 @@ pub trait Resolver: Send + Sync {
     async fn resolve(&self, id: &VideoId) -> Result<VideoInfo, YtdlpError>;
     async fn playlist(&self, id: &PlaylistId) -> Result<Vec<PlaylistItem>, YtdlpError>;
     async fn search(&self, query: &str) -> Result<Vec<SearchItem>, YtdlpError>;
+    async fn shorts(&self, topic: &ShortsTopic, start: usize, count: usize) -> Result<Vec<PlaylistItem>, YtdlpError>;
 }
 
 /// The real resolver: yt-dlp with the configured maximum height.
@@ -68,11 +70,16 @@ impl Resolver for YtdlpResolver {
     async fn search(&self, query: &str) -> Result<Vec<SearchItem>, YtdlpError> {
         self.ytdlp.search(query, SEARCH_LIMIT).await
     }
+    async fn shorts(&self, topic: &ShortsTopic, start: usize, count: usize) -> Result<Vec<PlaylistItem>, YtdlpError> {
+        self.ytdlp.shorts(topic, start, count).await
+    }
 }
 
 #[async_trait]
 pub trait MediaService: Send + Sync {
     async fn lookup(&self, r: &YtRef) -> Result<Vec<VideoMeta>, String>;
+    /// `count` Shorts of a topic from the `start`-th on; their duration is 0 (unknown).
+    async fn shorts(&self, topic: &ShortsTopic, start: usize, count: usize) -> Result<Vec<VideoMeta>, String>;
     async fn prepare(&self, id: &VideoId) -> MediaStatus;
     fn status(&self, id: &VideoId) -> MediaStatus;
     fn subscribe(&self) -> broadcast::Receiver<(VideoId, MediaStatus)>;

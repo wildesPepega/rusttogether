@@ -12,6 +12,7 @@ import { jellyfinBrowser, baseVideo, isJellyfin } from './jellyfin.js';
 import { updatePage } from './update.js';
 import { eventOn, setClockOffset } from './events.js';
 import { allEggsFound } from './party.js';
+import { bindGestures, shortsBar } from './shorts.js';
 
 /** Same limit as the server. */
 const MAX_NAME = 20;
@@ -92,6 +93,9 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     emotes: new Map(),
     emoteNames: [],
     completion: null,
+    shorts: null,
+    /** Shorts seen in this visit, to tell scrolling back from going on. */
+    shortsSeen: [],
   };
   onLeave((duration) => st.player?.fadeOut(duration));
 
@@ -429,7 +433,10 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
         return;
       }
       case 'playback':
-        if (m.current && m.current.id !== st.current?.id) st.ui.search.started(m.current.video);
+        if (m.current && m.current.id !== st.current?.id) {
+          st.ui.search.started(m.current.video);
+          if (st.shorts?.topic) slideShort(m.current.video);
+        }
         st.playback = m.playback;
         st.current = m.current;
         // the room may wait for everyone after a seek: say again when this player is ready
@@ -441,6 +448,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       case 'history': st.history = m.history; renderHistory(); return;
       case 'members': st.members = m.members; renderMembers(); renderNow(); return;
       case 'jellyfin': return onJellyfin(m);
+      case 'shorts': st.shorts = m.shorts; renderShorts(); return;
       case 'chat': addChat(m.line); return;
       case 'log': addLog(m.line); return;
       case 'reaction': {
@@ -544,6 +552,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     st.members = m.members;
     st.playback = m.playback;
     st.current = m.current;
+    st.shorts = m.shorts;
     st.queue = m.queue;
     st.history = m.history;
     st.mediaToken = m.media_token;
@@ -957,6 +966,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     ui.nowTitle = el('div', { class: 'now-title' });
     ui.nowMeta = el('div', { class: 'now-meta muted' });
     ui.search = buildSearch();
+    ui.shorts = shortsBar({ start: (topic) => send({ t: 'shorts', topic }), step: stepShort, end: () => send({ t: 'shorts_end' }) });
 
     ui.queueList = el('ol', { class: 'queue' });
     ui.chatList = el('div', { class: 'chat-list', role: 'log', 'aria-live': 'polite' });
@@ -1010,7 +1020,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       el('div', { class: 'main' },
         el('section', { class: 'stage' },
           playerRoot,
-          el('div', { class: 'note mint now' }, ui.nowTitle, ui.nowMeta)),
+          el('div', { class: 'note mint now' }, ui.nowTitle, ui.nowMeta, ui.shorts.root)),
         el('div', { class: 'side-col' }, el('aside', { class: 'side sheet' }, ui.tabs, ui.panels), footer({ compact: true })))),
     ui.dialog, ui.kickDialog);
     showTab('queue');
@@ -1032,6 +1042,7 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     const p = st.player;
     p.reactContent = buildReactions;
     p.btnReact.classList.toggle('hidden', !st.emotes.size);
+    bindGestures(p, { active: () => !!st.shorts?.topic, step: stepShort });
     p.on('play', () => send({ t: 'play' }));
     p.on('pause', () => send({ t: 'pause' }));
     p.on('next', () => send({ t: 'next' }));
@@ -1088,7 +1099,25 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
     window.addEventListener('pageshow', onVisible, { signal: view.signal });
   }
 
+  function stepShort(back) {
+    if (st.current) send({ t: 'shorts_step', from: st.current.video, back });
+  }
+
+  function slideShort(video) {
+    const known = st.shortsSeen.indexOf(video);
+    if (known >= 0) st.shortsSeen.length = known;
+    st.shortsSeen.push(video);
+    st.player?.slide(known >= 0);
+  }
+
+  function renderShorts() {
+    if (!st.shorts?.topic) st.shortsSeen = [];
+    st.ui.shorts.render(st.shorts);
+    st.player?.setPortrait(!!st.shorts?.topic);
+  }
+
   function renderAll() {
+    renderShorts();
     renderNow();
     renderQueue();
     renderMembers();
@@ -1195,7 +1224,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       ui.nowMeta.textContent = 'Such oben nach einem Video oder füge einen YouTube-Link ein.';
     } else {
       ui.nowTitle.textContent = st.current.title;
-      ui.nowMeta.textContent = `${formatTime(st.current.duration)} · hinzugefügt von ${st.current.added_by}`;
+      ui.nowMeta.textContent = st.shorts?.topic ? 'Wischen, scrollen oder ↑ ↓: Alle sehen dasselbe.'
+        : `${formatTime(st.current.duration)} · hinzugefügt von ${st.current.added_by}`;
     }
     if (st.player) st.player.setNotice(st.current ? waitingText(st.members, st.you, st.playback.playing) : '');
     clear(ui.online).append(icon('users'), String(st.members.length), el('span', {}, 'online'));
@@ -1587,7 +1617,10 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       return false;
     }
     if (p.loaded === cur.video) return true;
-    if (!playable(statusOf(cur.video)) || loading) return false;
+    if (!playable(statusOf(cur.video)) || loading) {
+      if (p.loaded) p.video.pause();
+      return false;
+    }
     const failed = st.loadFailed?.video === cur.video ? st.loadFailed : null;
     if (failed && !retry && Date.now() < failed.next) return false;
     loading = true;
@@ -1656,6 +1689,8 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       st.sync.seeked(now, d, pb.playing);
       p.setRate(1);
       v.currentTime = Math.min(exp + d.lead, pb.duration || Infinity);
+      // a Short that starts over had ended, and ending pauses
+      if (pb.playing && v.paused && p.overlay.dataset.kind !== 'play') tryPlay();
     } else if (d.kind === 'rate') {
       p.setRate(d.rate);
     }
@@ -1688,6 +1723,12 @@ export function mount(app, { signal, refresh, changeScene, connection, onLeave }
       case 'ArrowRight':
         ev.preventDefault();
         send({ t: 'seek', pos: pos + 5 });
+        break;
+      case 'ArrowDown':
+      case 'ArrowUp':
+        if (!st.shorts?.topic) return;
+        ev.preventDefault();
+        if (!ev.repeat) stepShort(ev.key === 'ArrowUp');
         break;
       case 'f':
         p.toggleFullscreen();

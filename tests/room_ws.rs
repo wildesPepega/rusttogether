@@ -13,6 +13,7 @@ use rusttogether::media::{MediaService, MediaStatus, VideoMeta};
 use rusttogether::room::actor::JoinInfo;
 use rusttogether::room::protocol::{ClientMsg, ServerMsg};
 use rusttogether::sponsorblock::{SegAction, Segment, SegmentSource};
+use rusttogether::youtube::shorts::ShortsTopic;
 use rusttogether::youtube::{VideoId, YtRef};
 use serde_json::{Value, json};
 use support::*;
@@ -35,11 +36,23 @@ impl MediaService for FakeMedia {
             ]),
         }
     }
-    async fn prepare(&self, _id: &VideoId) -> MediaStatus {
-        self.prepares.fetch_add(1, Ordering::SeqCst);
-        MediaStatus::Streamable
+    async fn shorts(&self, topic: &ShortsTopic, start: usize, count: usize) -> Result<Vec<VideoMeta>, String> {
+        match topic.to_string().as_str() {
+            "#leer" => Ok(Vec::new()),
+            "#fehler" => Err("kaputt".into()),
+            "#defekt" => Ok((1..=count).map(|i| short(&format!("defekt{i:05}"))).collect()),
+            "#zwei" => Ok(["defekt00001", "short000001", "short000002"].map(short).into()),
+            _ => Ok((start..start + count).map(|i| short(&format!("short{i:06}"))).collect()),
+        }
     }
-    fn status(&self, _id: &VideoId) -> MediaStatus {
+    async fn prepare(&self, id: &VideoId) -> MediaStatus {
+        self.prepares.fetch_add(1, Ordering::SeqCst);
+        self.status(id)
+    }
+    fn status(&self, id: &VideoId) -> MediaStatus {
+        if id.as_str().starts_with("defekt") {
+            return MediaStatus::Failed { reason: "kaputt".into() };
+        }
         MediaStatus::Streamable
     }
     fn subscribe(&self) -> broadcast::Receiver<(VideoId, MediaStatus)> {
@@ -49,6 +62,10 @@ impl MediaService for FakeMedia {
         Ok(())
     }
     fn cancel_download(&self, _id: &VideoId) {}
+}
+
+fn short(id: &str) -> VideoMeta {
+    VideoMeta { id: VideoId::parse(id).unwrap(), title: format!("Titel {id}"), duration: 0.0 }
 }
 
 struct FakeSegments;
@@ -1215,4 +1232,135 @@ mod jellyfin_rooms {
         admin.send(json!({"t": "next"})).await;
         admin.expect(3000, playback_of(FIXTURE_ID.to_string())).await;
     }
+}
+
+fn plays(video: &'static str) -> impl Fn(&Value) -> bool {
+    move |v| v["t"] == "playback" && v["playback"]["video"] == video
+}
+
+async fn shorts(c: &mut Client, topic: &str) {
+    c.send(json!({"t": "shorts", "topic": topic})).await;
+}
+
+async fn swipe(c: &mut Client, from: &str, back: bool) {
+    c.send(json!({"t": "shorts_step", "from": from, "back": back})).await;
+}
+
+/// The server ignores a second step within half a second.
+async fn next_step() {
+    tokio::time::sleep(Duration::from_millis(550)).await;
+}
+
+#[tokio::test]
+async fn shorts_scroll_for_everyone_and_the_video_comes_back() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    a.send(json!({"t": "seek", "pos": 30.0})).await;
+    a.expect(1500, |v| playing(v) && pos(v) >= 30.0).await;
+    let mut b = Client::connect(&e, &e.token, "Bob", "cb").await;
+    assert_eq!(b.welcome().await["shorts"], Value::Null);
+
+    shorts(&mut a, "").await;
+    b.expect(1000, |v| v["t"] == "shorts" && v["shorts"]["topic"] == "#shorts" && v["shorts"]["back"] == false).await;
+    let p = b.expect(1000, plays("short000001")).await;
+    assert_eq!(p["current"]["title"], "Titel short000001");
+    let p = b.expect(1000, |v| plays("short000001")(v) && v["playback"]["duration"] == 100.0).await;
+    assert_eq!(p["current"]["duration"], 100.0, "the length follows from the lookup");
+
+    next_step().await;
+    swipe(&mut a, "short000001", false).await;
+    swipe(&mut b, "short000001", false).await;
+    b.expect(1000, plays("short000002")).await;
+    assert!(b.try_expect(300, plays("short000003")).await.is_none(), "two people at the same time move the room by one");
+    next_step().await;
+    swipe(&mut b, "short000001", false).await;
+    assert!(b.try_expect(300, plays("short000003")).await.is_none(), "a step from an old one does not count");
+    swipe(&mut b, "short000002", true).await;
+    b.expect(1000, plays("short000001")).await;
+
+    let mut c = Client::connect(&e, &e.token, "Cem", "cc").await;
+    let w = c.welcome().await;
+    assert_eq!((&w["shorts"]["topic"], &w["current"]["video"]), (&json!("#shorts"), &json!("short000001")));
+    assert!(w["history"].as_array().unwrap().is_empty(), "Shorts stay out of the history");
+
+    a.send(json!({"t": "shorts_end"})).await;
+    let p = c.expect(1000, |v| plays(FIXTURE_ID)(v) && pos(v) >= 30.0).await;
+    assert!(pos(&p) < 32.0, "{p}");
+    c.expect(1000, playing).await;
+    assert_eq!(c.seen.iter().rfind(|v| v["t"] == "shorts").unwrap()["shorts"], Value::Null);
+}
+
+#[tokio::test]
+async fn a_short_repeats_instead_of_ending() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    shorts(&mut a, "#cats").await;
+    a.expect(1500, |v| playing(v) && v["playback"]["duration"] == 100.0).await;
+    a.send(json!({"t": "seek", "pos": 99.5})).await;
+    a.expect(1500, |v| playing(v) && pos(v) > 99.0).await;
+    a.send(json!({"t": "ended", "video": "short000001"})).await;
+    let p = a.expect(1000, playing).await;
+    assert_eq!((&p["playback"]["video"], pos(&p)), (&json!("short000001"), 0.0));
+}
+
+#[tokio::test]
+async fn shorts_without_results_leave_the_room_alone() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    for topic in ["#leer", "#fehler", "a/b"] {
+        shorts(&mut a, topic).await;
+        a.expect(1000, is("error")).await;
+        assert!(a.try_expect(100, is("playback")).await.is_none(), "{topic}");
+    }
+    assert!(a.seen.iter().rfind(|v| v["t"] == "shorts").unwrap()["shorts"].is_null());
+}
+
+#[tokio::test]
+async fn broken_shorts_are_skipped_but_not_forever() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    shorts(&mut a, "#zwei").await;
+    a.expect(1500, plays("short000001")).await;
+    a.expect(1500, playing).await;
+
+    a.seen.clear();
+    shorts(&mut a, "#defekt").await;
+    let err = a.expect(2000, is("error")).await;
+    assert!(err["message"].as_str().unwrap().contains("keine Shorts"), "{err}");
+    a.expect(1000, |v| v["t"] == "playback" && v["current"].is_null()).await;
+    let tried = a.seen.iter().filter(|v| v["t"] == "playback" && v["playback"]["video"].as_str().is_some_and(|v| v.starts_with("defekt"))).count();
+    assert!(tried <= 5, "{tried}");
+}
+
+#[tokio::test]
+async fn playing_from_the_queue_leaves_the_shorts() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    shorts(&mut a, "").await;
+    a.expect(1500, plays("short000001")).await;
+    a.send(json!({"t": "add", "url": FIXTURE_ID})).await;
+    let q = a.expect(1000, |v| v["t"] == "queue" && !v["queue"].as_array().unwrap().is_empty()).await;
+    a.send(json!({"t": "play_now", "entry": q["queue"][0]["id"]})).await;
+    a.expect(1000, |v| v["t"] == "shorts" && v["shorts"].is_null()).await;
+    a.expect(1000, plays(FIXTURE_ID)).await;
+}
+
+#[tokio::test]
+async fn a_restart_goes_back_to_the_normal_video() {
+    let e = env().await;
+    let mut a = Client::connect(&e, &e.token, "Anna", "ca").await;
+    a.welcome().await;
+    add_and_start(&mut a).await;
+    shorts(&mut a, "").await;
+    a.expect(1500, |v| plays("short000001")(v) && playing(v)).await;
+    let id = e.room_id;
+    let row = e.state.db.call(move |c| q::room_by_id(c, id)).await.unwrap().unwrap();
+    assert_eq!(row.current.unwrap().video, FIXTURE_ID);
 }

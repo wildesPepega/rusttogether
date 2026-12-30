@@ -3,6 +3,7 @@ use std::time::Duration;
 use serde::Deserialize;
 
 use super::ids::{PlaylistId, VideoId};
+use super::shorts::ShortsTopic;
 use crate::config::YtdlpConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -645,6 +646,14 @@ impl Ytdlp {
         args.extend(["-J".into(), "--flat-playlist".into(), "--".into(), format!("ytsearch{}:{query}", limit + 4)]);
         let json = self.run_json(args, Duration::from_secs(30)).await?;
         Ok(parse_search(&json, limit))
+    }
+
+    /// `count` Shorts of a topic, from the `start`-th on (counted from 1).
+    pub async fn shorts(&self, topic: &ShortsTopic, start: usize, count: usize) -> Result<Vec<PlaylistItem>, YtdlpError> {
+        let mut args = self.base_args();
+        args.extend(["-J".into(), "--flat-playlist".into(), "--playlist-items".into(), format!("{start}:{}", start + count - 1), topic.url()]);
+        let json = self.run_json(args, Duration::from_secs(60)).await?;
+        Ok(parse_flat_playlist(&json, count))
     }
 
     /// Self-update of the standalone binary; failures are only logged.

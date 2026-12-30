@@ -15,6 +15,8 @@ use super::mpd::{MpdTrack, build_mpd, pick_families};
 use super::probe::{IndexInfo, probe_with};
 use super::{MediaService, MediaStatus, Resolver, VideoMeta};
 use crate::youtube::ytdlp::{SearchItem, StreamFormat, TrackKind, VideoInfo, YtdlpError};
+use crate::youtube::shorts::ShortsTopic;
+use rand::seq::SliceRandom;
 use crate::youtube::{VideoId, YtRef};
 
 pub const NOT_STREAMABLE: &str = "Dieses Video kann gerade nicht gestreamt werden.";
@@ -43,6 +45,18 @@ enum FetchError {
 
 type SharedInfo = Shared<BoxFuture<'static, Result<Arc<VideoInfo>, YtdlpError>>>;
 type SharedStatus = Shared<BoxFuture<'static, MediaStatus>>;
+
+/// About 100 KB each, and a room with Shorts gets a new one every few seconds.
+const MAX_INFOS: usize = 300;
+
+/// The oldest ones (they expire first) make room; whoever still needs one resolves it again.
+fn remember(infos: &mut HashMap<VideoId, Arc<VideoInfo>>, id: VideoId, info: Arc<VideoInfo>) {
+    infos.insert(id, info);
+    while infos.len() > MAX_INFOS {
+        let Some(oldest) = infos.iter().min_by_key(|(_, i)| i.expires_at).map(|(id, _)| id.clone()) else { return };
+        infos.remove(&oldest);
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -133,7 +147,7 @@ impl MediaManager {
                     let handle = tokio::spawn(async move {
                         let res = me.resolver.resolve(&vid).await.map(Arc::new);
                         if let Ok(info) = &res {
-                            lock(&me.infos).insert(vid.clone(), info.clone());
+                            remember(&mut lock(&me.infos), vid.clone(), info.clone());
                         }
                         lock(&me.resolving).remove(&vid);
                         res
@@ -506,6 +520,15 @@ impl MediaService for MediaManager {
                     .collect())
             }
         }
+    }
+
+    async fn shorts(&self, topic: &ShortsTopic, start: usize, count: usize) -> Result<Vec<VideoMeta>, String> {
+        let mut items = self.resolver.shorts(topic, start, count).await.map_err(|e| e.to_string())?;
+        // YouTube lists a hashtag in the same order every time; a channel starts with its newest
+        if matches!(topic, ShortsTopic::Hashtag(_)) {
+            items.shuffle(&mut rand::rng());
+        }
+        Ok(items.into_iter().map(|i| VideoMeta { id: i.id, title: i.title, duration: i.duration.unwrap_or(0.0) }).collect())
     }
 
     async fn prepare(&self, id: &VideoId) -> MediaStatus {

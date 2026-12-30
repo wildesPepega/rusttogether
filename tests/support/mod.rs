@@ -13,6 +13,7 @@ use axum::routing::get;
 use rusttogether::config::Config;
 use rusttogether::media::Resolver;
 use rusttogether::youtube::ytdlp::{Chapter, PlaylistItem, SearchItem, Storyboard, Subtitle, VideoInfo, YtdlpError, parse_info_json};
+use rusttogether::youtube::shorts::ShortsTopic;
 use rusttogether::youtube::{PlaylistId, VideoId};
 
 pub mod jellyfin;
@@ -228,6 +229,11 @@ impl Resolver for FakeResolver {
             SearchItem { id: VideoId::parse(FIXTURE_ID).unwrap(), title: format!("Treffer für {query}"), duration: Some(19.0), channel: Some("jawed".into()), views: Some(1) },
             SearchItem { id: VideoId::parse("ccccccccccc").unwrap(), title: "Zweiter".into(), duration: None, channel: None, views: None },
         ])
+    }
+
+    async fn shorts(&self, topic: &ShortsTopic, start: usize, count: usize) -> Result<Vec<PlaylistItem>, YtdlpError> {
+        let _ = topic;
+        Ok((start..start + count).map(|i| PlaylistItem { id: VideoId::parse(&format!("short{i:06}")).unwrap(), title: format!("Short {i}"), duration: None }).collect())
     }
 
     async fn playlist(&self, _id: &PlaylistId) -> Result<Vec<PlaylistItem>, YtdlpError> {

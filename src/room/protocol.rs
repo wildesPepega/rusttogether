@@ -60,6 +60,15 @@ pub enum ClientMsg {
     RefreshToken,
     /// This viewer picked another Jellyfin audio track and reloads: everyone waits for them.
     AudioSwitch,
+    /// Starts the Shorts for everyone, or changes their topic (`#tag`, `@channel`, empty for `#shorts`).
+    Shorts { topic: String },
+    /// `from` is the Short the sender saw: if the room has moved on, somebody else was faster.
+    ShortsStep {
+        from: String,
+        #[serde(default)]
+        back: bool,
+    },
+    ShortsEnd,
 }
 
 /// An entry of the room's ban list (only owners and admins get it).
@@ -139,6 +148,16 @@ pub struct HistoryItem {
     pub duration: f64,
 }
 
+/// `None` in the messages: the room does not watch Shorts.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ShortsInfo {
+    /// `None` while the first ones are on their way.
+    pub topic: Option<String>,
+    pub loading: bool,
+    /// There is one before the current one.
+    pub back: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct MediaEntry {
     pub video: String,
@@ -175,6 +194,7 @@ pub enum ServerMsg {
         bans: Option<Vec<BanInfo>>,
         /// Only for owners and admins.
         join_code: Option<String>,
+        shorts: Option<ShortsInfo>,
     },
     Pong { c: f64, s: f64 },
     Playback { playback: Playback, current: Option<QueueEntry> },
@@ -198,6 +218,7 @@ pub enum ServerMsg {
     PasswordRequired { wrong: bool },
     Bans { bans: Vec<BanInfo> },
     Deleted,
+    Shorts { shorts: Option<ShortsInfo> },
     /// What the room needs to know about Jellyfin; `enabled` is only ever true for site admins.
     Jellyfin { enabled: bool, audio_per_viewer: bool },
     Error { message: String },
