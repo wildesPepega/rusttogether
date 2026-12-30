@@ -1115,3 +1115,50 @@ async fn only_admins_change_jellyfin() {
     assert_eq!(r.status, StatusCode::FORBIDDEN);
     assert!(e.state.live.jellyfin().is_none());
 }
+
+#[tokio::test]
+async fn admin_stores_youtube_cookies_and_they_never_come_back() {
+    let e = env(&[], ADMIN).await;
+    let admin = login(&e).await;
+    let secret = "cookieQ7xZ9secretSECRET42";
+    let export = format!(
+        "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t4102444800\tSAPISID\t{secret}\n.bank.example\tTRUE\t/\tTRUE\t4102444800\tpin\t1234\n"
+    );
+    let set = |v: &str| call(&e, "PATCH", "/api/admin/settings", Some(&admin), Some(ORIGIN), Some(json!({ "youtube_cookies": v })));
+
+    let r = set(&export).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(!String::from_utf8_lossy(&r.body).contains(secret), "cookies in the PATCH reply");
+    assert_eq!(
+        r.json()["settings"]["youtube_cookies"],
+        json!({"stored": {"count": 1, "login": true, "expires": 4102444800u64}, "file": false})
+    );
+    let page = call(&e, "GET", "/api/admin", Some(&admin), None, None).await;
+    assert!(!String::from_utf8_lossy(&page.body).contains(secret), "cookies in the overview");
+
+    let reloaded = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    let stored = reloaded.youtube_cookies().unwrap();
+    assert!(stored.contains(secret) && !stored.contains("bank"), "only YouTube and Google are stored");
+
+    for bad in ["", "SAPISID=abc"] {
+        let r = set(bad).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{bad:?}");
+    }
+    assert_eq!(e.state.live.youtube_cookies().unwrap(), stored, "a refused text keeps the stored cookies");
+
+    let r = set("-").await;
+    assert_eq!(r.json()["settings"]["youtube_cookies"]["stored"], Value::Null);
+    assert!(e.state.live.youtube_cookies().is_none());
+    let reloaded = rusttogether::settings::LiveSettings::load(&e.state.cfg, &e.state.db).await.unwrap();
+    assert!(reloaded.youtube_cookies().is_none());
+}
+
+#[tokio::test]
+async fn only_admins_change_youtube_cookies() {
+    let e = env_open(&[], FRIEND).await;
+    let friend = login(&e).await;
+    let text = ".youtube.com\tTRUE\t/\tTRUE\t4102444800\tSAPISID\tx";
+    let r = call(&e, "PATCH", "/api/admin/settings", Some(&friend), Some(ORIGIN), Some(json!({"youtube_cookies": text}))).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN);
+    assert!(e.state.live.youtube_cookies().is_none());
+}

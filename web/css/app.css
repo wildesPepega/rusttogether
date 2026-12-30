@@ -329,7 +329,8 @@ dialog.admin-modal {
 .admin-form { display: grid; gap: 1rem; margin: 1rem 0; }
 .admin-form label { display: grid; gap: .3rem; font-weight: 600; }
 .admin-form label .muted { font-weight: 400; }
-.admin-form input { width: 100%; font-weight: 400; }
+.admin-form input, .admin-form textarea { width: 100%; font-weight: 400; }
+.admin-form textarea { resize: vertical; font: .8rem/1.4 ui-monospace, monospace; }
 .admin-form input[type=number] { width: 8rem; }
 .admin-form select { min-width: 0; flex: 1; font-weight: 400; }
 .limits { display: grid; gap: .7rem; }

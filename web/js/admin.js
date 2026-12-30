@@ -240,6 +240,53 @@ function rateLimits({ settings }) {
       + 'Umgebungsvariablen, .env oder Startargumente legen ein Limit fest. Dann ist es hier gesperrt.'));
 }
 
+function youtubeCookies({ settings }) {
+  const state = el('span', { class: 'badge' });
+  const text = el('textarea', { name: 'youtube_cookies', rows: 5, autocomplete: 'off', spellcheck: false, required: true,
+    placeholder: '# Netscape HTTP Cookie File' });
+  const file = el('input', { type: 'file', accept: '.txt,text/plain' });
+  const save = el('button', { class: 'primary', type: 'submit' }, icon('check'), 'Speichern');
+  const remove = el('button', { class: 'ghost', type: 'button' }, icon('trash'), 'Löschen');
+  const form = el('form', { class: 'admin-form' },
+    el('label', {}, 'Datei cookies.txt', file), el('label', {}, 'oder Inhalt einfügen', text),
+    el('div', { class: 'row' }, save, remove));
+  const show = ({ stored, file: configured }) => {
+    const until = stored?.expires ? ` (bis ${new Date(stored.expires * 1000).toLocaleDateString('de-DE')})` : '';
+    clear(state).append(icon(stored?.login ? 'check' : 'info'), stored
+      ? (stored.login ? `Anmeldung gespeichert${until}` : 'Ohne gültige Anmeldung')
+      : configured ? 'Datei aus RT_YTDLP_COOKIES' : 'Keine Cookies');
+    remove.hidden = !stored;
+  };
+  show(settings.youtube_cookies);
+  const send = async (value) => {
+    save.disabled = remove.disabled = true;
+    try {
+      const { youtube_cookies: now } = (await api('api/admin/settings', { method: 'PATCH', body: { youtube_cookies: value } })).settings;
+      show(now);
+      form.reset();
+      if (now.stored && !now.stored.login) toast('Gespeichert, aber ohne YouTube-Anmeldung. Melde dich vor dem Export bei YouTube an.', { kind: 'error', timeout: 9000 });
+      else toast(now.stored ? 'Cookies gespeichert' : 'Cookies gelöscht');
+    } catch (e) { toast(e.message, { kind: 'error' }); }
+    finally { save.disabled = remove.disabled = false; }
+  };
+  file.addEventListener('change', async () => {
+    if (file.files[0]) text.value = await file.files[0].text();
+  });
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    send(text.value);
+  });
+  remove.addEventListener('click', async () => {
+    if (await confirmDialog({ title: 'YouTube-Cookies löschen?', text: 'YouTube-Videos werden dann wieder ohne Konto geladen.', confirm: 'Löschen', danger: true, iconName: 'trash' })) send('-');
+  });
+  return card('peach', 'key', 'YouTube-Cookies', state,
+    el('p', {}, 'Hilft, wenn YouTube den Server blockiert („Anmeldung erforderlich“) oder Videos eine Altersprüfung haben.'), form,
+    el('p', { class: 'small muted' },
+      'Cookies sind wie ein Passwort: Nimm ein Zweitkonto, YouTube kann es sperren. Öffne ein privates Fenster, melde dich bei YouTube an, '
+      + 'exportiere mit einem Add-on wie „Get cookies.txt LOCALLY“ und schließ das Fenster, ohne dich abzumelden. '
+      + 'Gespeichert werden nur Cookies von YouTube und Google. Sie bleiben auf dem Server und werden hier nie wieder angezeigt.'));
+}
+
 function gifs({ settings }) {
   const key = el('input', { name: 'klipy_key', maxlength: 100, autocomplete: 'off', spellcheck: false,
     value: settings.klipy_key, placeholder: 'App-Key von KLIPY' });
@@ -479,7 +526,7 @@ function emotes(data) {
 async function fill(container, read = api) {
   try {
     const data = await read('api/admin');
-    clear(container).append(watchmasters(data), rooms(data), cleanup(data), rateLimits(data), siteName(data), events(data), jellyfin(data), emotes(data), gifs(data));
+    clear(container).append(watchmasters(data), rooms(data), cleanup(data), rateLimits(data), siteName(data), events(data), youtubeCookies(data), jellyfin(data), emotes(data), gifs(data));
   } catch (e) {
     clear(container).append(el('p', { class: 'error center' }, e.message));
   }

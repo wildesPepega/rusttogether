@@ -125,6 +125,10 @@ pub(crate) async fn payload(st: &AppState) -> anyhow::Result<Value> {
             "cloudflared": st.live.cloudflared(),
             // set in the configuration under this name
             "cloudflared_fixed": st.cfg.cloudflared.map(|_| "RT_CLOUDFLARED"),
+            "youtube_cookies": {
+                "stored": st.live.youtube_cookies().map(|c| crate::youtube::cookies::summary(&c, now_unix())),
+                "file": cfg.ytdlp.cookies.is_some(),
+            },
             "jellyfin": {
                 "url": jf.url,
                 "key_set": !jf.key.is_empty(),
@@ -256,6 +260,8 @@ struct UpdateSettings {
     jellyfin_audio: Option<String>,
     /// Mbit/s.
     jellyfin_bitrate: Option<u64>,
+    /// Text of a `cookies.txt`, "-" deletes the stored one.
+    youtube_cookies: Option<String>,
     /// Seasonal events to switch on or off.
     #[serde(default)]
     events: HashMap<String, bool>,
@@ -442,6 +448,14 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
     if tunnel.is_some() && st.cfg.cloudflared.is_some() {
         return json_error(StatusCode::BAD_REQUEST, "Der Tunnel ist in der Serverkonfiguration festgelegt (RT_CLOUDFLARED)");
     }
+    let cookies = match body.youtube_cookies.as_deref().map(str::trim) {
+        None => None,
+        Some("-") => Some(None),
+        Some(text) => match crate::youtube::cookies::clean(text, now_unix()) {
+            Some(c) => Some(Some(c)),
+            None => return json_error(StatusCode::BAD_REQUEST, "Darin stehen keine gültigen YouTube-Cookies. Gebraucht wird der Inhalt einer cookies.txt im Netscape-Format."),
+        },
+    };
     let limits = match parse_limits(&st, &body.rate_limits) {
         Ok(l) => l,
         Err(m) => return json_error(StatusCode::BAD_REQUEST, &m),
@@ -494,6 +508,11 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
             if let Some(on) = tunnel {
                 q::set_setting(&tx, KEY_CLOUDFLARED, if on { "true" } else { "false" })?;
             }
+            match &cookies {
+                Some(Some(text)) => q::set_setting(&tx, crate::settings::KEY_YT_COOKIES, text)?,
+                Some(None) => q::delete_setting(&tx, crate::settings::KEY_YT_COOKIES)?,
+                None => {}
+            }
             for (d, v) in &limits {
                 match v {
                     Some(v) => q::set_setting(&tx, &d.db_key(), &v.to_string())?,
@@ -501,6 +520,10 @@ async fn update_settings(State(st): State<AppState>, _admin: AdminUser, Json(bod
                 }
             }
             tx.commit()?;
+            if let Some(c) = cookies {
+                tracing::info!("YouTube-Cookies {}", if c.is_some() { "gespeichert" } else { "gelöscht" });
+                live.set_youtube_cookies(c);
+            }
             if let Some(on) = tunnel {
                 live.set_cloudflared(on);
             }

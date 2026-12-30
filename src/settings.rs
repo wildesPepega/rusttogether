@@ -15,6 +15,8 @@ pub const KEY_CLOUDFLARED: &str = "cloudflared";
 pub const KEY_LOGIN_RESTRICTED: &str = "login_watchmasters_only";
 /// JSON: event id to on/off, as far as the admin changed it.
 pub const KEY_EVENTS: &str = "events";
+/// Text of a `cookies.txt`. It is a login to a Google account and never leaves the server.
+pub const KEY_YT_COOKIES: &str = "youtube_cookies";
 pub const KEY_ROOM_CREATION: &str = "room_creation";
 pub const KEY_KLIPY: &str = "klipy_key";
 /// Shown instead of "rusttogether" in the page; empty = the default.
@@ -130,6 +132,7 @@ pub struct LiveSettings {
     /// Discord client id and secret from the setup (used only when the configuration has none).
     discord_app: RwLock<(String, String)>,
     jellyfin: RwLock<JellyfinSettings>,
+    youtube_cookies: RwLock<Option<String>>,
 }
 
 pub fn parse_ids(s: &str) -> Vec<u64> {
@@ -146,7 +149,7 @@ fn stored(db_value: Option<String>, default: u64, max: u64) -> u64 {
 impl LiveSettings {
     /// Database values where present, else the configured defaults.
     pub async fn load(cfg: &Config, db: &Db) -> anyhow::Result<LiveSettings> {
-        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret, app_name, tunnel, events, restricted), jf) = db
+        let ((ttl, idle, wm, creation, klipy, sets), (admins, app_id, app_secret, app_name, tunnel, events, restricted), jf, cookies) = db
             .call(|c| {
                 Ok((
                     (
@@ -174,6 +177,7 @@ impl LiveSettings {
                         q::setting(c, KEY_JF_BITRATE)?,
                         q::setting(c, KEY_JF_USER_NAME)?,
                     ),
+                    q::setting(c, KEY_YT_COOKIES)?,
                 ))
             })
             .await?;
@@ -203,7 +207,16 @@ impl LiveSettings {
                 bitrate: stored(jf.4, DEFAULT_JF_BITRATE, MAX_JF_BITRATE).max(1),
                 user_name: jf.5.unwrap_or_default(),
             }),
+            youtube_cookies: RwLock::new(cookies),
         })
+    }
+
+    pub fn youtube_cookies(&self) -> Option<String> {
+        self.youtube_cookies.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub fn set_youtube_cookies(&self, text: Option<String>) {
+        *self.youtube_cookies.write().unwrap_or_else(|e| e.into_inner()) = text;
     }
 
     pub fn jellyfin_settings(&self) -> JellyfinSettings {

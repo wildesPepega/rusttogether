@@ -39,7 +39,7 @@ It is a single Linux binary with the web interface and SQLite built in. It runs 
 - **Rooms.** Every room has an invite link and a 6-character join code. Rooms can be listed publicly, protected with a password (Argon2id) or shared with other room creators.
 - **Moderation.** The owner (and the admin) can kick or ban people, with an optional reason. Bans cover the browser and, if logged in, the Discord account.
 - **Guests need no account.** They type or roll a name. Creating rooms needs a Discord login by default; the admin can change that.
-- **Admin page** (`/admin`). Manage who may create rooms, emote sets, GIFs, cleanup times and the site name without a restart.
+- **Admin page** (`/admin`). Manage who may create rooms, emote sets, GIFs, YouTube cookies, cleanup times and the site name without a restart.
 - **Your own name.** Optionally replace "rusttogether" in the logo, the window title and the footer with a name of your choice.
 - **Seasonal events.** Snow at Christmas, lights in Advent, a New Year countdown with fireworks, hidden Easter eggs and more. Admins switch and try them on the admin page, every visitor can turn them off in the footer.
 - **Jellyfin (admins).** Connect a Jellyfin server on the admin page. Admins then browse and search its movies and series in the room and add them to the queue; everyone in the room watches.
@@ -124,7 +124,7 @@ yt-dlp updates itself at every start and once a day while running. The release a
 
 ## Running with Docker
 
-The image `ghcr.io/wildespepega/rusttogether` (x86_64) contains the server, yt-dlp, deno and ffmpeg. Each release has a tag such as `0.3.8`; `latest` is the newest one.
+The image `ghcr.io/wildespepega/rusttogether` (x86_64) contains the server, yt-dlp, deno and ffmpeg. Each release has a tag such as `0.3.9`; `latest` is the newest one.
 
 ```sh
 docker run -d --name rusttogether --restart unless-stopped -p 8080:8080 \
@@ -369,7 +369,7 @@ map $http_upgrade $connection_upgrade {
 
 YouTube sometimes blocks data-center IPs ("Sign in to confirm you're not a bot"). Things that help:
 
-- **Cookies.** Export a `cookies.txt` of a (secondary) Google account with a browser add-on such as "Get cookies.txt LOCALLY", put it into the server folder and set `RT_YTDLP_COOKIES=cookies.txt`.
+- **Cookies.** Export a `cookies.txt` of a (secondary) Google account with a browser add-on such as "Get cookies.txt LOCALLY", and enter it on the admin page under **YouTube-Cookies**. It applies at once. Log in to YouTube in a private window, export, and close the window without logging out, otherwise YouTube soon replaces the cookies. The server keeps only cookies of YouTube and Google, stores them in its database (`data/`) and never shows them again. Alternatively, put the file into the server folder and set `RT_YTDLP_COOKIES=cookies.txt`; cookies from the admin page win.
 - **Other clients.** `RT_YTDLP_EXTRA_ARGS`, e.g. `--extractor-args "youtube:player_client=default,mweb"`.
 - **A current yt-dlp.** The bundled one updates itself at start and daily. A yt-dlp from your distribution's packages cannot update itself; update it with the package manager or run `install-tools.sh`.
 

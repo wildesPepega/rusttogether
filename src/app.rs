@@ -57,7 +57,8 @@ impl AppState {
         let cache = ChunkCache::open(cfg.cache_dir.clone(), cfg.cache_max_bytes).await?;
         let access = Arc::new(AccessList::new(Some(cache.clone())));
         let limits = Arc::new(crate::limits::Limits::load(cfg.limits, &db).await?);
-        let ytdlp = Ytdlp::new(cfg.ytdlp.clone()).with_limits(limits.clone());
+        let live = Arc::new(crate::settings::LiveSettings::load(&cfg, &db).await?);
+        let ytdlp = Ytdlp::new(cfg.ytdlp.clone()).with_limits(limits.clone()).with_live(live.clone());
         let resolver: Arc<dyn Resolver> = match ov.resolver {
             Some(r) => r,
             None => Arc::new(YtdlpResolver { ytdlp: ytdlp.clone(), max_height: cfg.max_height }),
@@ -75,7 +76,6 @@ impl AppState {
             Some(s) => s,
             None => Arc::new(SponsorBlock { http: http.clone(), base: cfg.sponsorblock_api.clone(), db: db.clone() }),
         };
-        let live = Arc::new(crate::settings::LiveSettings::load(&cfg, &db).await?);
         let jellyfin = Arc::new(crate::jellyfin::Jellyfin::new(http.clone()));
         let jf_media = Arc::new(crate::jellyfin::media::JellyfinMedia::new(jellyfin.clone(), live.clone()));
         let routed = crate::jellyfin::media::RoutedMedia { youtube: ov.media.unwrap_or_else(|| media.clone()), jellyfin: jf_media.clone() };

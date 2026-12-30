@@ -323,3 +323,63 @@ async fn unused_download_expires() {
     assert_eq!(v, vid());
     assert!(matches!(s, MediaStatus::NotStreamable { .. }), "{s:?}");
 }
+
+/// Lookup and download both get the stored cookies in a file of their own, which is gone afterwards.
+#[tokio::test]
+async fn cookies_from_the_admin_page_reach_ytdlp() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let seen = dir.path().join("seen");
+    let script = dir.path().join("yt-dlp");
+    std::fs::write(
+        &script,
+        format!(
+            r#"#!/bin/sh
+while [ $# -gt 0 ]; do
+  if [ "$1" = --cookies ]; then
+    echo "$2 $(stat -c %a "$2") $(cat "$2")" >> "{0}"
+    echo overwritten > "$2"
+  fi
+  shift
+done
+exit 1
+"#,
+            seen.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = test_config(dir.path(), &[]);
+    let live = Arc::new(rusttogether::settings::LiveSettings::load(&cfg, &ready_db()).await.unwrap());
+    let configured = dir.path().join("configured.txt");
+    std::fs::write(&configured, "from-config").unwrap();
+    let y = Ytdlp::new(YtdlpConfig {
+        path: script,
+        js_runtime: "node".into(),
+        cookies: Some(configured),
+        extra_args: vec![],
+        tmp_dir: dir.path().join("tmp"),
+    })
+    .with_live(live.clone());
+    let d = Downloads::new(y.clone(), "ffmpeg".into(), dir.path().join("downloads"), 1080, None);
+    let id = VideoId::parse("jNQXAC9IVRw").unwrap();
+
+    live.set_youtube_cookies(Some("from-admin".into()));
+    let _ = y.resolve(&id, 1080).await;
+    let (tx, rx) = mpsc::unbounded_channel();
+    d.start(&id, tx).unwrap();
+    collect(rx).await;
+    live.set_youtube_cookies(None);
+    let _ = y.resolve(&id, 1080).await;
+
+    let seen = std::fs::read_to_string(seen).unwrap();
+    let runs: Vec<Vec<&str>> = seen.lines().map(|l| l.split(' ').collect()).collect();
+    assert_eq!(runs.len(), 3, "{seen}");
+    assert_ne!(runs[0][0], runs[1][0]);
+    for r in &runs[..2] {
+        assert_eq!(r[1..], ["600", "from-admin"]);
+        assert!(!Path::new(r[0]).exists(), "{} was left behind", r[0]);
+    }
+    assert_eq!(runs[2][2], "from-config");
+}

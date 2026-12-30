@@ -501,6 +501,15 @@ impl YtdlpRun {
         self.group = child.id().and_then(|p| i32::try_from(p).ok());
     }
 
+    /// A file only we can read, removed together with the run.
+    fn private_file(&self, name: &str, content: &str) -> std::io::Result<std::path::PathBuf> {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = self.dir.as_ref().ok_or(std::io::ErrorKind::NotFound)?.join(name);
+        std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&path)?.write_all(content.as_bytes())?;
+        Ok(path)
+    }
+
     /// The process exited by itself (and was reaped): nothing to kill any more.
     pub fn finished(&mut self) {
         self.group = None;
@@ -526,15 +535,22 @@ pub struct Ytdlp {
     pub cfg: YtdlpConfig,
     /// How many lookups and downloads may run at once; without it there is no limit.
     pub limits: Option<std::sync::Arc<crate::limits::Limits>>,
+    /// Holds the cookies from the admin page.
+    pub live: Option<std::sync::Arc<crate::settings::LiveSettings>>,
 }
 
 impl Ytdlp {
     pub fn new(cfg: YtdlpConfig) -> Self {
-        Ytdlp { cfg, limits: None }
+        Ytdlp { cfg, limits: None, live: None }
     }
 
     pub fn with_limits(mut self, limits: std::sync::Arc<crate::limits::Limits>) -> Self {
         self.limits = Some(limits);
+        self
+    }
+
+    pub fn with_live(mut self, live: std::sync::Arc<crate::settings::LiveSettings>) -> Self {
+        self.live = Some(live);
         self
     }
 
@@ -560,12 +576,25 @@ impl Ytdlp {
 
     pub fn base_args(&self) -> Vec<String> {
         let mut a: Vec<String> = vec!["--ignore-config".into(), "--no-warnings".into(), "--js-runtimes".into(), self.cfg.js_runtime.clone()];
-        if let Some(c) = &self.cfg.cookies {
-            a.push("--cookies".into());
-            a.push(c.to_string_lossy().into_owned());
-        }
         a.extend(self.cfg.extra_args.iter().cloned());
         a
+    }
+
+    /// Cookies for this run: those from the admin page, else the configured file.
+    pub fn cookie_args(&self, run: &YtdlpRun) -> Vec<String> {
+        let file = match self.live.as_ref().and_then(|l| l.youtube_cookies()) {
+            // yt-dlp writes its cookie file back when it exits. With a file per run, parallel runs cannot
+            // damage each other's, and a login YouTube rejects does not replace the stored one.
+            Some(text) => match run.private_file("cookies.txt", &text) {
+                Ok(p) => Some(p),
+                Err(e) => {
+                    tracing::warn!("Cookies für yt-dlp nicht schreibbar: {e}");
+                    None
+                }
+            },
+            None => self.cfg.cookies.clone(),
+        };
+        file.map(|f| vec!["--cookies".into(), f.to_string_lossy().into_owned()]).unwrap_or_default()
     }
 
     async fn run_json(&self, args: Vec<String>, timeout: Duration) -> Result<String, YtdlpError> {
@@ -574,7 +603,8 @@ impl Ytdlp {
             None => None,
         };
         let (mut cmd, mut run) = self.command();
-        cmd.args(&args)
+        cmd.args(self.cookie_args(&run))
+            .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -920,7 +950,7 @@ mod tests {
     }
 
     #[test]
-    fn base_args_include_runtime_and_cookies() {
+    fn args_include_runtime_and_configured_cookies() {
         let y = Ytdlp::new(YtdlpConfig {
             path: "bin/yt-dlp".into(),
             js_runtime: "node".into(),
@@ -930,7 +960,8 @@ mod tests {
         });
         assert_eq!(
             y.base_args(),
-            vec!["--ignore-config", "--no-warnings", "--js-runtimes", "node", "--cookies", "cookies.txt", "--foo"]
+            vec!["--ignore-config", "--no-warnings", "--js-runtimes", "node", "--foo"]
         );
+        assert_eq!(y.cookie_args(&YtdlpRun { dir: None, group: None }), vec!["--cookies", "cookies.txt"]);
     }
 }

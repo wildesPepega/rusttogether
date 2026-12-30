@@ -378,6 +378,7 @@ impl Downloads {
         ]);
         let (mut cmd, mut run) = self.ytdlp.command();
         let mut child = cmd
+            .args(self.ytdlp.cookie_args(&run))
             .args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
