@@ -61,6 +61,8 @@ pub struct FakeStats {
     fail_next: AtomicUsize,
     /// Like YouTube's TV client URLs: 403 before this unix time.
     pub not_before: std::sync::atomic::AtomicU64,
+    stall_next: AtomicUsize,
+    stall_itag: Mutex<Option<String>>,
 }
 
 impl FakeStats {
@@ -72,6 +74,12 @@ impl FakeStats {
     }
     pub fn fail_next(&self, n: usize) {
         self.fail_next.store(n, Ordering::SeqCst);
+    }
+    pub fn stall_itag(&self, itag: &str) {
+        *self.stall_itag.lock().unwrap() = Some(itag.into());
+    }
+    pub fn stall_next(&self, n: usize) {
+        self.stall_next.store(n, Ordering::SeqCst);
     }
 }
 
@@ -89,6 +97,13 @@ async fn videoplayback(State(u): State<Arc<Upstream>>, Query(q): Query<HashMap<S
     if u.stats.fail_next.load(Ordering::SeqCst) > 0 {
         u.stats.fail_next.fetch_sub(1, Ordering::SeqCst);
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if u.stats.stall_itag.lock().unwrap().as_ref() == Some(&itag) {
+        std::future::pending::<()>().await;
+    }
+    if u.stats.stall_next.load(Ordering::SeqCst) > 0 {
+        u.stats.stall_next.fetch_sub(1, Ordering::SeqCst);
+        std::future::pending::<()>().await;
     }
     let Some(file) = u.files.get(&itag) else { return StatusCode::NOT_FOUND.into_response() };
     let total = file.len();

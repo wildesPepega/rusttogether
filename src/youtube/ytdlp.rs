@@ -6,7 +6,7 @@ use super::ids::{PlaylistId, VideoId};
 use super::shorts::ShortsTopic;
 use crate::config::YtdlpConfig;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TrackKind {
     Video,
     Audio,
